@@ -135,6 +135,7 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: $(SKINNY_BUNDLE_ID).QuickLook
         PRODUCT_MODULE_NAME: SkinnyDipQuickLook
         GENERATE_INFOPLIST_FILE: YES
+        INFOPLIST_KEY_CFBundleDisplayName: Skinny
         # Debug builds otherwise replace the appex executable with a stub. Quick Look
         # loads that executable as an XPC service, so keep the real binary.
         ENABLE_DEBUG_DYLIB: NO
@@ -147,6 +148,7 @@ targets:
     info:
       path: SkinnyDipQuickLook/Info.plist
       properties:
+        CFBundleDisplayName: Skinny
         CFBundleShortVersionString: $(MARKETING_VERSION)
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
         NSExtension:
