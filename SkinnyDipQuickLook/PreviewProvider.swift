@@ -22,7 +22,8 @@ final class PreviewProvider: QLPreviewProvider, QLPreviewingController {
             truncated: source.truncated,
             css: try Self.textResource(named: "theme", ext: "css"),
             light: try Self.theme("paper"),
-            dark: try Self.theme("ink")
+            dark: try Self.theme("ink"),
+            script: try Self.textResource(named: "highlight.min", ext: "js")
         )
         let html = Data(page.utf8)
         return QLPreviewReply(dataOfContentType: .html, contentSize: Self.contentSize) { reply in

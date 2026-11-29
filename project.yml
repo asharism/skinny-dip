@@ -121,6 +121,8 @@ targets:
       - path: SkinnyDipQuickLook
       - path: SkinnyDip/Resources/theme.css
         buildPhase: resources
+      - path: SkinnyDip/Resources/highlight.min.js
+        buildPhase: resources
       - path: SkinnyDip/Resources/themes/paper.json
         buildPhase: resources
       - path: SkinnyDip/Resources/themes/ink.json
