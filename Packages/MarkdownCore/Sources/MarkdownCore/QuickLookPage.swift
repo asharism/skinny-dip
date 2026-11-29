@@ -11,9 +11,12 @@ public enum QuickLookPage {
 
     /// Bytes to Markdown Source, plus whether the file was cut to fit `limit`.
     /// Cuts back to the last line ending, then to a UTF-8 character boundary.
-    /// A line ending is LF, a standalone CR, or CRLF (one ending, cut after the LF).
+    /// A line ending is LF, a standalone CR, or a CRLF whose LF is inside the
+    /// limit (one ending, cut after the LF). A CR whose LF sits at or past the
+    /// limit is not an ending. The kept range never grows past `limit`.
     /// Every index is relative to `data.startIndex`, so a slice does not trap.
     /// Invalid bytes decode lossily, so a preview never fails over encoding.
+    /// A file longer than `limit` is always truncated.
     public static func source(from data: Data, limit: Int = byteLimit) -> (text: String, truncated: Bool) {
         guard data.count > limit else {
             return (String(decoding: data, as: UTF8.self), false)
@@ -24,12 +27,13 @@ public enum QuickLookPage {
         }
         end = utf8Boundary(in: data, end: end)
         let kept = data[data.startIndex..<end]
-        return (String(decoding: kept, as: UTF8.self), end < data.endIndex)
+        return (String(decoding: kept, as: UTF8.self), true)
     }
 
-    /// Index just after the last line ending in `data[startIndex..<limitEnd]`.
-    /// When a CR sits at the end of that range and the next byte is LF, the cut
-    /// includes the LF.
+    /// Index just after the last complete line ending in `data[startIndex..<limitEnd]`.
+    /// A CRLF counts only when its LF is inside that range. When the CR is the
+    /// last byte before the limit and the LF is at or past it, that pair is
+    /// skipped and the previous complete ending stands.
     private static func lastLineEnding(in data: Data, before limitEnd: Data.Index) -> Data.Index? {
         var index = data.startIndex
         var cut: Data.Index?
@@ -38,9 +42,9 @@ public enum QuickLookPage {
             if data[index] == 0x0A {
                 cut = next
             } else if data[index] == 0x0D {
-                if next < data.endIndex, data[next] == 0x0A {
+                if next < limitEnd, next < data.endIndex, data[next] == 0x0A {
                     cut = data.index(after: next)
-                } else {
+                } else if next >= data.endIndex || data[next] != 0x0A {
                     cut = next
                 }
             }

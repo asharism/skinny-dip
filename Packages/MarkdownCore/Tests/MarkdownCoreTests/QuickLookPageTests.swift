@@ -87,10 +87,30 @@ struct QuickLookPageTests {
         #expect(paired.truncated)
         #expect(paired.text == "alpha\r\nbeta\r\n")
 
+        // The CR is the last byte inside the limit; its LF is at the limit.
+        // Don't take the LF. No earlier ending, so the cut is the limit itself.
         let split = Data("alpha\r\nbeta".utf8)
-        let between = QuickLookPage.source(from: split, limit: Data("alpha\r".utf8).count)
-        #expect(between.truncated)
-        #expect(between.text == "alpha\r\n")
+        let splitLimit = Data("alpha\r".utf8).count
+        let between = QuickLookPage.source(from: split, limit: splitLimit)
+        #expect(between.truncated == true)
+        #expect(between.text.utf8.count <= splitLimit)
+        #expect(between.text == "alpha\r")
+
+        // Same boundary, with an earlier complete CRLF to fall back to.
+        let earlier = Data("aa\r\nbb\r\ncc".utf8)
+        let earlierLimit = Data("aa\r\nbb\r".utf8).count
+        let fellBack = QuickLookPage.source(from: earlier, limit: earlierLimit)
+        #expect(fellBack.truncated == true)
+        #expect(fellBack.text.utf8.count <= earlierLimit)
+        #expect(fellBack.text == "aa\r\n")
+
+        // Taking the LF would consume the rest of the file. Still truncated.
+        let exact = Data("alpha\r\n".utf8)
+        let exactLimit = Data("alpha\r".utf8).count
+        let exactCut = QuickLookPage.source(from: exact, limit: exactLimit)
+        #expect(exactCut.truncated == true)
+        #expect(exactCut.text.utf8.count <= exactLimit)
+        #expect(exactCut.text == "alpha\r")
     }
 
     @Test func testHTMLContainsPreviewRenderOfMarkdown() throws {
