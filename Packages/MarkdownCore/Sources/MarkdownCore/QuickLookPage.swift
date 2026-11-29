@@ -10,65 +10,108 @@ public enum QuickLookPage {
     public static let truncationNotice = "Preview truncated — open in Skinny to see the whole file."
 
     /// Bytes to Markdown Source, plus whether the file was cut to fit `limit`.
-    /// Cuts back to the last newline, then to a UTF-8 character boundary.
+    /// Cuts back to the last line ending, then to a UTF-8 character boundary.
+    /// A line ending is LF, a standalone CR, or CRLF (one ending, cut after the LF).
+    /// Every index is relative to `data.startIndex`, so a slice does not trap.
     /// Invalid bytes decode lossily, so a preview never fails over encoding.
     public static func source(from data: Data, limit: Int = byteLimit) -> (text: String, truncated: Bool) {
-        let kept: Data
-        let truncated: Bool
-        if data.count <= limit {
-            kept = data
-            truncated = false
-        } else {
-            var end = limit
-            if let newline = data[..<end].lastIndex(of: 0x0A) {
-                end = data.index(after: newline)
-            }
-            end = utf8Boundary(in: data, end: end)
-            kept = data[..<end]
-            truncated = true
+        guard data.count > limit else {
+            return (String(decoding: data, as: UTF8.self), false)
         }
-        return (String(decoding: kept, as: UTF8.self), truncated)
+        var end = data.index(data.startIndex, offsetBy: limit)
+        if let lineEnd = lastLineEnding(in: data, before: end) {
+            end = lineEnd
+        }
+        end = utf8Boundary(in: data, end: end)
+        let kept = data[data.startIndex..<end]
+        return (String(decoding: kept, as: UTF8.self), end < data.endIndex)
+    }
+
+    /// Index just after the last line ending in `data[startIndex..<limitEnd]`.
+    /// When a CR sits at the end of that range and the next byte is LF, the cut
+    /// includes the LF.
+    private static func lastLineEnding(in data: Data, before limitEnd: Data.Index) -> Data.Index? {
+        var index = data.startIndex
+        var cut: Data.Index?
+        while index < limitEnd {
+            let next = data.index(after: index)
+            if data[index] == 0x0A {
+                cut = next
+            } else if data[index] == 0x0D {
+                if next < data.endIndex, data[next] == 0x0A {
+                    cut = data.index(after: next)
+                } else {
+                    cut = next
+                }
+            }
+            index = next
+        }
+        return cut
     }
 
     /// A standalone HTML document. `css` is followed by the light theme's variables
     /// on `:root` and the dark theme's variables inside `prefers-color-scheme: dark`.
-    /// The body is `PreviewHTML.render` inside `<main id="content">`, plus the
-    /// truncation notice when `truncated` is set. No script.
+    /// `html, body` then take that theme's card color, after `css`, so the page
+    /// has a background where the app would have drawn a Card. The body is
+    /// `PreviewHTML.render` inside `<main id="content">`, plus the truncation
+    /// notice when `truncated` is set. `script`, when given, is inlined in
+    /// `<head>` and each fenced code block is passed to `hljs.highlightElement`.
+    /// With `script` nil the page has no script.
     public static func html(
         markdown: String,
         truncated: Bool,
         css: String,
         light: ResolvedTheme,
-        dark: ResolvedTheme
+        dark: ResolvedTheme,
+        script: String? = nil
     ) -> String {
         let rendered = PreviewHTML.render(markdown, options: .default)
         let notice = truncated
             ? "\n<p style=\"color: var(--muted)\">\(escape(truncationNotice))</p>"
             : ""
+        let highlighter = script.map { "<script>\n\(escapeScript($0))\n</script>\n" } ?? ""
+        let runner = script == nil ? "" : """
+
+        <script>
+        document.querySelectorAll("pre code[data-lang]").forEach((block) => {
+          const lang = block.getAttribute("data-lang");
+          if (lang) block.className = "language-" + lang;
+          if (typeof hljs !== "undefined") hljs.highlightElement(block);
+        });
+        </script>
+        """
         return """
         <!doctype html>
         <html lang="en">
         <head>
         <meta charset="utf-8">
+        <meta name="color-scheme" content="light dark">
         <style>
         \(css)
         :root {
         \(declarations(light))
         }
+        html, body { background: \(light.card.css); }
         @media (prefers-color-scheme: dark) {
           :root {
         \(declarations(dark))
           }
+          html, body { background: \(dark.card.css); }
         }
         </style>
-        </head>
+        \(highlighter)</head>
         <body>
         <main id="content">
         \(rendered)\(notice)
-        </main>
+        </main>\(runner)
         </body>
         </html>
         """
+    }
+
+    /// Keeps a `</script` sequence in inlined JavaScript from closing the element.
+    private static func escapeScript(_ source: String) -> String {
+        source.replacingOccurrences(of: "</script", with: "<\\/script", options: .caseInsensitive)
     }
 
     /// `--zoom: 1` plus the theme's variables, keys sorted so the page is deterministic.
@@ -91,18 +134,19 @@ public enum QuickLookPage {
     /// Largest index `<= end` that doesn't split a UTF-8 sequence.
     /// `end` is exclusive. The byte just before a cut is either ASCII, a
     /// complete sequence, or the lead of a sequence that runs past `end`.
-    private static func utf8Boundary(in data: Data, end: Int) -> Int {
-        guard end > 0 else { return 0 }
+    private static func utf8Boundary(in data: Data, end: Data.Index) -> Data.Index {
+        guard end > data.startIndex else { return data.startIndex }
         var index = end
-        while index > 0, isContinuation(data[index - 1]) {
-            index -= 1
+        while index > data.startIndex, isContinuation(data[data.index(before: index)]) {
+            index = data.index(before: index)
         }
         // `index` sits on the first continuation of the trailing sequence, or on
         // `end` when the previous byte is a lead or ASCII. The lead is one back.
-        guard index > 0 else { return 0 }
-        let leadIndex = index - 1
+        guard index > data.startIndex else { return data.startIndex }
+        let leadIndex = data.index(before: index)
         let needed = sequenceLength(data[leadIndex])
-        if leadIndex + needed <= end {
+        let sequenceEnd = data.index(leadIndex, offsetBy: needed, limitedBy: data.endIndex) ?? data.endIndex
+        if sequenceEnd <= end {
             return end
         }
         return leadIndex

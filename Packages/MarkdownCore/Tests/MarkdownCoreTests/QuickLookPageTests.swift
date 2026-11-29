@@ -53,6 +53,46 @@ struct QuickLookPageTests {
         #expect(cut.text == "hi\u{FFFD}\n")
     }
 
+    @Test func testSourceOverLimitWorksOnDataSlice() {
+        let text = "alpha\nbeta\ngamma\n"
+        let limit = Data("alpha\nbeta\ng".utf8).count
+        let padding = Data(repeating: 0x58, count: limit + 8)
+        let slice = (padding + Data(text.utf8)).dropFirst(padding.count)
+        #expect(slice.startIndex > limit)
+        let result = QuickLookPage.source(from: slice, limit: limit)
+        #expect(result.truncated)
+        #expect(result.text == "alpha\nbeta\n")
+
+        let cafe = Data("café".utf8)
+        let waved = (Data(repeating: 0x59, count: 6) + cafe).dropFirst(6)
+        #expect(waved.startIndex != 0)
+        let cut = QuickLookPage.source(from: waved, limit: cafe.count - 1)
+        #expect(cut.truncated)
+        #expect(cut.text == "caf")
+        #expect(!cut.text.contains("\u{FFFD}"))
+    }
+
+    @Test func testSourceOverLimitCutsAtCarriageReturnOnlyLineEnding() {
+        let text = "alpha\rbeta\rgamma\r"
+        let data = Data(text.utf8)
+        let limit = Data("alpha\rbeta\rg".utf8).count
+        let result = QuickLookPage.source(from: data, limit: limit)
+        #expect(result.truncated)
+        #expect(result.text == "alpha\rbeta\r")
+        #expect(result.text.utf8.count <= limit)
+
+        let crlf = Data("alpha\r\nbeta\r\ngamma\r\n".utf8)
+        let crlfLimit = Data("alpha\r\nbeta\r\ng".utf8).count
+        let paired = QuickLookPage.source(from: crlf, limit: crlfLimit)
+        #expect(paired.truncated)
+        #expect(paired.text == "alpha\r\nbeta\r\n")
+
+        let split = Data("alpha\r\nbeta".utf8)
+        let between = QuickLookPage.source(from: split, limit: Data("alpha\r".utf8).count)
+        #expect(between.truncated)
+        #expect(between.text == "alpha\r\n")
+    }
+
     @Test func testHTMLContainsPreviewRenderOfMarkdown() throws {
         let markdown = "# Title\n\nHello **there**.\n"
         let html = QuickLookPage.html(
@@ -120,7 +160,35 @@ struct QuickLookPageTests {
         #expect(cut.contains("<p style=\"color: var(--muted)\">\(QuickLookPage.truncationNotice)</p>"))
     }
 
-    @Test func testHTMLHasNoScriptTag() throws {
+    @Test func testHTMLSetsBackgroundForLightAndDark() throws {
+        let light = try theme("paper")
+        let dark = try theme("ink")
+        let css = "html, body { background: transparent; }"
+        let html = QuickLookPage.html(
+            markdown: "x",
+            truncated: false,
+            css: css,
+            light: light,
+            dark: dark
+        )
+        #expect(html.contains("<meta name=\"color-scheme\" content=\"light dark\">"))
+
+        let marker = "@media (prefers-color-scheme: dark)"
+        let parts = html.components(separatedBy: marker)
+        #expect(parts.count == 2)
+        let outside = parts[0]
+        let inside = parts[1]
+
+        #expect(outside.contains("html, body { background: \(light.card.css); }"))
+        #expect(!outside.contains(dark.card.css))
+        #expect(inside.contains("html, body { background: \(dark.card.css); }"))
+
+        let cssEnd = try #require(html.range(of: css)).upperBound
+        let background = try #require(html.range(of: "background: \(light.card.css)")).lowerBound
+        #expect(cssEnd < background)
+    }
+
+    @Test func testHTMLHasNoScriptWithoutHighlighter() throws {
         let markdown = "<script>alert(1)</script>\n\n```js\nconsole.log(1)\n```\n"
         let html = QuickLookPage.html(
             markdown: markdown,
@@ -131,6 +199,35 @@ struct QuickLookPageTests {
         )
         #expect(!html.lowercased().contains("<script"))
         #expect(!html.lowercased().contains("</script"))
+    }
+
+    @Test func testHTMLInlinesHighlighterAndRunsItOnCodeBlocks() throws {
+        let markdown = "```js\nconsole.log(1)\n```\n"
+        let highlighter = "function hljs(){}\n</script><script>alert(1)"
+        let html = QuickLookPage.html(
+            markdown: markdown,
+            truncated: false,
+            css: "p{}",
+            light: try theme("paper"),
+            dark: try theme("ink"),
+            script: highlighter
+        )
+        let rendered = PreviewHTML.render(markdown, options: .default)
+        #expect(rendered.contains("data-lang=\"js\""))
+        #expect(html.contains(rendered))
+
+        let head = html.components(separatedBy: "</head>")[0]
+        #expect(head.contains("<script>"))
+        #expect(head.contains("function hljs(){}"))
+        #expect(head.contains(#"<\/script><script>alert(1)"#))
+        #expect(!head.contains("</script><script>alert(1)"))
+
+        let afterMain = html.components(separatedBy: "</main>")[1]
+        #expect(afterMain.contains("<script>"))
+        #expect(afterMain.contains("pre code[data-lang]"))
+        #expect(afterMain.contains("\"language-\" + lang"))
+        #expect(afterMain.contains("hljs.highlightElement(block)"))
+        #expect(afterMain.contains("typeof hljs"))
     }
 
     private func theme(_ name: String) throws -> ResolvedTheme {
