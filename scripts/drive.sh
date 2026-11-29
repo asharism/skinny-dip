@@ -32,7 +32,7 @@ tmp="$container/tmp"
 if [[ $build == 1 || ! -d $app ]]; then
   command -v xcodegen >/dev/null && xcodegen generate >/dev/null
   xcodebuild build -scheme SkinnyDip -destination 'platform=macOS,arch=arm64' \
-    -derivedDataPath "$derived" PRODUCT_BUNDLE_IDENTIFIER="$bundle_id" -quiet
+    -derivedDataPath "$derived" SKINNY_BUNDLE_ID="$bundle_id" -quiet
 fi
 
 if pgrep -f "$binary" >/dev/null; then
