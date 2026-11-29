@@ -36,6 +36,11 @@ targets:
       - package: MarkdownCore
       - package: Sparkle
         platformFilters: [macOS]
+      - target: SkinnyDipQuickLook
+        embed: true
+        link: false
+        codeSign: true
+        destinationFilters: [macOS]
     settings:
       base:
         # The app is "Skinny"; the bundle ID, target and Swift module keep the
@@ -107,6 +112,49 @@ targets:
         # XcodeGen derives an iOS-style path from the multiplatform app target.
         TEST_HOST: $(BUILT_PRODUCTS_DIR)/Skinny.app/Contents/MacOS/Skinny
         BUNDLE_LOADER: $(TEST_HOST)
+
+  # Quick Look preview for .md files (issue #112). Mac only; embedded in Skinny.app.
+  SkinnyDipQuickLook:
+    type: app-extension
+    platform: macOS
+    sources:
+      - path: SkinnyDipQuickLook
+      - path: SkinnyDip/Resources/theme.css
+        buildPhase: resources
+      - path: SkinnyDip/Resources/themes/paper.json
+        buildPhase: resources
+      - path: SkinnyDip/Resources/themes/ink.json
+        buildPhase: resources
+    dependencies:
+      - package: MarkdownCore
+      - sdk: QuickLookUI.framework
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: $(SKINNY_BUNDLE_ID).QuickLook
+        PRODUCT_MODULE_NAME: SkinnyDipQuickLook
+        GENERATE_INFOPLIST_FILE: YES
+        # Debug builds otherwise replace the appex executable with a stub. Quick Look
+        # loads that executable as an XPC service, so keep the real binary.
+        ENABLE_DEBUG_DYLIB: NO
+        ENABLE_HARDENED_RUNTIME: NO
+        CODE_SIGN_ENTITLEMENTS: SkinnyDipQuickLook/SkinnyDipQuickLook.entitlements
+        ENABLE_APP_SANDBOX: YES
+        CODE_SIGN_STYLE: Automatic
+        CODE_SIGN_IDENTITY: "-"
+        SWIFT_VERSION: "6.0"
+    info:
+      path: SkinnyDipQuickLook/Info.plist
+      properties:
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.quicklook.preview
+          NSExtensionPrincipalClass: $(PRODUCT_MODULE_NAME).PreviewProvider
+          NSExtensionAttributes:
+            QLIsDataBasedPreview: true
+            QLSupportedContentTypes:
+              - net.daringfireball.markdown
+            QLSupportsSearchableItems: false
 
 schemes:
   SkinnyDip:

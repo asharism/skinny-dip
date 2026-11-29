@@ -66,6 +66,7 @@ Packages/MarkdownCore/
 - **Scroll sync** (ADR-0006): one-way, Editor → Preview, through `data-source-line` anchors that only `PreviewHTML` emits.
 - **Documents:** `DocumentGroup` + `FileDocument` with UTType `net.daringfireball.markdown`. Never show a save prompt (ADR-0007): saved files autosave in place; never-saved documents are Scratch Documents stored under Application Support, restored on launch (text and placement; undo history lives in memory only); closing one moves it to Recently Closed.
 - **Distribution** (ADR-0009): GitHub Releases + Sparkle 2. `SUFeedURL` is `releases/latest/download/appcast.xml`; Debug builds don't start the updater. Keep the Mac rpath `@executable_path/../Frameworks` in `project.yml` or Sparkle fails to load at launch.
+- **Quick Look** ships inside the Mac app as `SkinnyDipQuickLook.appex`: a data-based preview of `.md` files (the first 512 KB, cut on a newline) using `PreviewHTML` and the default themes, Paper in light and Ink in dark, sandboxed with no network, no syntax highlighting, and no thumbnail.
 - Wrap first-generation 26 SwiftUI APIs (today, the iOS `TextEditor` in `ContentView`) behind protocols so they can fall back to `UITextView`.
 
 ## Agent ownership
