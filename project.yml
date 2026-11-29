@@ -158,6 +158,8 @@ targets:
             QLIsDataBasedPreview: true
             QLSupportedContentTypes:
               - net.daringfireball.markdown
+              - public.markdown
+              - net.ia.markdown
             QLSupportsSearchableItems: false
 
 schemes:
