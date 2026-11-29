@@ -62,7 +62,7 @@ if [[ $build == 1 ]]; then
   echo "Building $bundle_id into $derived ..."
   xcodebuild build -scheme SkinnyDip -configuration Release \
     -destination 'platform=macOS,arch=arm64' -derivedDataPath "$derived" \
-    PRODUCT_BUNDLE_IDENTIFIER="$bundle_id" \
+    SKINNY_BUNDLE_ID="$bundle_id" \
     'SWIFT_ACTIVE_COMPILATION_CONDITIONS=$(inherited) DEBUG' -quiet
   binary="$(cd "$(dirname "$app")" && pwd)/Skinny.app/Contents/MacOS/Skinny"
 fi

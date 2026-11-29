@@ -26,7 +26,7 @@ Implement GitHub issue #<n> in asharism/skinny-dip. Issue body:
 - Branch `feat/<n>-<slug>` from current `origin/main`.
 - PR base is ALWAYS `main`: `gh pr create --base main`. Never base a PR on another feature branch.
 - TDD per AGENTS.md: write failing tests first, then code until green.
-- Build and test only with `-derivedDataPath .build/agent PRODUCT_BUNDLE_IDENTIFIER=com.hitesh.SkinnyDipAgent` (AGENTS.md Commands). Never use the user's bundle ID.
+- Build and test only with `-derivedDataPath .build/agent SKINNY_BUNDLE_ID=com.hitesh.SkinnyDipAgent` (AGENTS.md Commands). Never use the user's bundle ID. Pass `SKINNY_BUNDLE_ID`, not `PRODUCT_BUNDLE_IDENTIFIER`: that override renames the embedded Quick Look extension too.
 - Editor changes: also run the `-only-testing:SkinnyDipTests/NativeEditorTests` command from AGENTS.md.
 - After adding or moving files, edit `project.yml` (never the generated project) and run `xcodegen generate`.
 - If a `drive-app` skill or `scripts/drive.sh` exists, verify the change in the running app with it.

@@ -113,7 +113,7 @@ if [[ $SKIP_TESTS == 0 ]]; then
   step "Running tests"
   swift test --package-path Packages/MarkdownCore --quiet
   quiet_xcodebuild test -scheme "$SCHEME" -destination 'platform=macOS,arch=arm64' \
-    -derivedDataPath "$ROOT/.build/xcode" -quiet
+    -derivedDataPath "$ROOT/.build/agent" SKINNY_BUNDLE_ID=com.hitesh.SkinnyDipAgent -quiet
 fi
 
 step "Building $APP_NAME $VERSION (Release)"
