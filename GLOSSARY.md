@@ -88,6 +88,10 @@ Shifting every heading down one level on copy so a document's top heading doesn'
 Printing the Preview's rendering of the whole document in a paper style that ignores the Theme and Zoom; Save as PDF comes with it through the system print dialog.
 _Avoid_: export, Print Preview
 
+**Quick Look**:
+Skinny's rendering of a Markdown file in the system's Quick Look (Space in Finder, Spotlight and elsewhere): read-only, in the default Theme, with nothing to copy.
+_Avoid_: quick view, Finder preview
+
 **Selection Copy**:
 A copy of only the selected part of a document, rendered as if the selection were a document of its own. In the Preview, the selection widens to the whole blocks it touches.
 _Avoid_: partial copy
