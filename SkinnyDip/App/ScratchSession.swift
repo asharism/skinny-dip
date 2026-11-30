@@ -228,12 +228,8 @@ final class ScratchSession: ObservableObject {
             (window.windowController?.document as? NSDocument)?.updateChangeCount(.changeCleared)
             return
         }
-        if let document = window.windowController?.document as? NSDocument,
-           let url = document.fileURL,
-           document.isDocumentEdited {
-            try? document.write(to: url, ofType: document.fileType ?? "net.daringfireball.markdown")
-            document.updateChangeCount(.changeCleared)
-        }
+        // A saved file stays with AppKit's close. Writing it here and then
+        // clearing the change count drops the edit when that write fails.
     }
 
     /// Records the close on the next turn, after AppKit has finished this one.
@@ -303,6 +299,12 @@ final class ScratchSession: ObservableObject {
     /// scratch flushes and Recently Closed; both apply again.
     func resumeAfterCancelledQuit() {
         isTerminating = false
+        // A scratch debounce that expired during the review returned without
+        // writing. Send anything the store does not already have.
+        let saved = Dictionary(uniqueKeysWithValues: ((try? store.open()) ?? []).map { ($0.id, $0.text) })
+        for (id, live) in lives where (saved[id] ?? "") != live.text {
+            flush(id: id)
+        }
     }
 
     /// An untitled document's change count. Scratch text is stored by us, so
@@ -551,9 +553,22 @@ final class ScratchSession: ObservableObject {
 
     /// A file the user already has, not an autosave or scratch copy.
     private func isDurableUserFile(_ url: URL) -> Bool {
-        guard isUserFile(url), !url.path.contains("Autosave Information") else { return false }
+        guard isUserFile(url), !isAutosaveCopy(url) else { return false }
         var directory: ObjCBool = false
         return FileManager.default.fileExists(atPath: url.path, isDirectory: &directory) && !directory.boolValue
+    }
+
+    /// AppKit's autosave directory, not any folder that happens to use its name.
+    private func isAutosaveCopy(_ url: URL) -> Bool {
+        guard let directory = try? FileManager.default.url(
+            for: .autosavedInformationDirectory,
+            in: .userDomainMask,
+            appropriateFor: nil,
+            create: false
+        ) else { return false }
+        let file = Self.resolvedPath(url)
+        let root = Self.resolvedPath(directory)
+        return file == root || file.hasPrefix(root + "/")
     }
 
     func discardScratch(id: UUID) {

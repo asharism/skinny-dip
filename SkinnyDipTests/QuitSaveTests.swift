@@ -599,6 +599,91 @@ struct QuitSaveTests {
         #expect(cleared)
     }
 
+    /// Closing a saved file whose write cannot finish has to leave it edited,
+    /// so AppKit can still ask about that document.
+    @Test func closingASavedFileLeavesItEditedWhenTheWriteCannotFinish() async throws {
+        let url = try Self.makeFile("before\n")
+        let document = try await Self.open(url)
+        defer { Self.cleanup(document: document, url: url) }
+        try await Self.replaceText(in: document, with: "cannot-close\n")
+        var marked = false
+        for _ in 0..<25 {
+            if document.isDocumentEdited || document.hasUnautosavedChanges {
+                marked = true
+                break
+            }
+            try await Task.sleep(for: .milliseconds(40))
+        }
+        try #require(marked)
+        try FileManager.default.removeItem(at: url)
+        try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+        let window = try #require(document.windowControllers.compactMap(\.window).first)
+        ScratchSession.shared.prepareForClose(window: window)
+        #expect(document.isDocumentEdited)
+    }
+
+    /// The scratch debounce that expired during quit is retried when the user
+    /// cancels, without another keystroke.
+    @Test func aCancelledQuitRetriesTheScratchWriteQuitSkipped() async throws {
+        let (document, scratchID) = try await Self.openScratch()
+        defer { Self.cleanupScratch(document, scratchID) }
+        let window = try #require(document.windowControllers.compactMap(\.window).first)
+        try await Self.replaceText(in: document, with: "skipped-scratch\n")
+        var noted = false
+        for _ in 0..<20 {
+            if ScratchSession.shared.isUnflushed(window) {
+                noted = true
+                break
+            }
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        try #require(noted)
+        ScratchSession.shared.isTerminating = true
+        try await Task.sleep(for: .milliseconds(1200))
+        #expect((try? ScratchSession.shared.store.open())?.first { $0.id == scratchID }?.text != "skipped-scratch\n")
+
+        ScratchSession.shared.resumeAfterCancelledQuit()
+
+        var saved = false
+        for _ in 0..<20 {
+            if (try? ScratchSession.shared.store.open())?.first(where: { $0.id == scratchID })?.text == "skipped-scratch\n" {
+                saved = true
+                break
+            }
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        #expect(saved)
+        #expect(!ScratchSession.shared.isTerminating)
+    }
+
+    /// A user file inside a folder named like AppKit's autosave directory is
+    /// still that file. Quit autosaves it in place.
+    @Test func aDraftBesideAFolderNamedAutosaveInformationStaysTheUserFile() async throws {
+        let folder = FileManager.default.temporaryDirectory
+            .appendingPathComponent("quit-\(UUID().uuidString)", isDirectory: true)
+            .appendingPathComponent("Autosave Information", isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let url = folder.appendingPathComponent("notes.md")
+        try Data("notes\n".utf8).write(to: url)
+        let document = try await Self.open(url)
+        let before = Set((try? ScratchSession.shared.store.open())?.map(\.id) ?? [])
+        defer {
+            Self.discardScratches(createdAfter: before)
+            Self.cleanup(document: document, url: url)
+            try? FileManager.default.removeItem(at: folder.deletingLastPathComponent())
+        }
+        _ = try await Self.editor(in: document)
+        document.isDraft = true
+        try await Self.replaceText(in: document, with: "notes-edited\n")
+
+        _ = ScratchSession.shared.terminate()
+
+        #expect(document.fileURL == url)
+        #expect(!document.isDraft)
+        #expect(ScratchSession.shared.scratchID(for: document) == nil)
+        #expect(try String(contentsOf: url, encoding: .utf8) == "notes-edited\n")
+    }
+
     private static func makeFile(_ text: String) throws -> URL {
         let url = FileManager.default.temporaryDirectory
             .appendingPathComponent("quit-\(UUID().uuidString).md")
