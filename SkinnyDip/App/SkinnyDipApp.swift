@@ -33,7 +33,14 @@ private final class SkinnyDipAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        ScratchSession.shared.terminate()
+        let reply = ScratchSession.shared.terminate()
+        // A cancel reply never reaches the document review. `.terminateLater` stays
+        // terminating until `reply(toApplicationShouldTerminate:)`; that reply is
+        // not used. A review the user cancels returns from `NSApplication.terminate`.
+        if reply == .terminateCancel {
+            ScratchSession.shared.resumeAfterCancelledQuit()
+        }
+        return reply
     }
 
     func applicationWillFinishLaunching(_ notification: Notification) {

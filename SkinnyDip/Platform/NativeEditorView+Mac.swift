@@ -251,9 +251,10 @@ struct NativeEditorView: NSViewRepresentable {
             guard hadPending, let textView else { return }
             let newText = textView.string
             lastEditorText = newText
-            if parent.text != newText {
-                parent.text = newText
-            }
+            // An undo that lands before the debounce leaves the binding as it was.
+            // Marking that schedules an autosave of a file that did not change.
+            guard parent.text != newText else { return }
+            parent.text = newText
             ScratchSession.shared.noteCommittedEdit(in: textView.window)
         }
 
@@ -288,10 +289,15 @@ struct NativeEditorView: NSViewRepresentable {
                 try? await Task.sleep(nanoseconds: NativeEditorView.editDebounceNanoseconds)
                 guard !Task.isCancelled, let self else { return }
                 self.isBindingSyncPending = false
-                if self.parent.text != newText {
-                    self.parent.text = newText
-                }
-                ScratchSession.shared.noteCommittedEdit(in: self.textView?.window)
+                guard let textView = self.textView else { return }
+                // Read the view, not the text captured when this edit started. An
+                // undo before the debounce leaves that capture stale and the
+                // binding already holding the restored text.
+                let current = textView.string
+                self.lastEditorText = current
+                guard self.parent.text != current else { return }
+                self.parent.text = current
+                ScratchSession.shared.noteCommittedEdit(in: textView.window)
             }
         }
 

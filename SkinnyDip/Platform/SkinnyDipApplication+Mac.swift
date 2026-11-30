@@ -15,9 +15,17 @@ final class SkinnyDipApplication: NSApplication {
     override func terminate(_ sender: Any?) {
         prepareForTermination()
         #if DEBUG
-        guard Self.continuesTermination else { return }
-        #endif
+        if Self.continuesTermination {
+            super.terminate(sender)
+        }
+        #else
         super.terminate(sender)
+        #endif
+        // A successful quit does not return. Getting here means the user cancelled
+        // the review, or the delegate replied `.terminateCancel` (a `.terminateLater`
+        // reply that is later cancelled returns the same way). Scratch autosave and
+        // Recently Closed have to work again.
+        ScratchSession.shared.resumeAfterCancelledQuit()
     }
 
     /// The save `terminate` runs before AppKit's unsaved-document review.

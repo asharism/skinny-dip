@@ -470,6 +470,135 @@ struct QuitSaveTests {
         #expect(ScratchSession.shared.scratchID(for: document) != nil)
     }
 
+    /// A failed scratch save cancels the review. Edits after that still flush,
+    /// and closing the Tab moves it to Recently Closed.
+    @Test func aCancelledQuitResumesScratchAutosaveAndRecentlyClosed() async throws {
+        let (document, scratchID) = try await Self.openScratch()
+        defer { Self.cleanupScratch(document, scratchID) }
+        try await Self.replaceText(in: document, with: "before-cancel\n")
+        ScratchSession.shared.failingScratchSaves = [scratchID]
+        let app = try #require(NSApp as? SkinnyDipApplication)
+        SkinnyDipApplication.continuesTermination = false
+
+        app.terminate(nil)
+
+        #expect(!ScratchSession.shared.isTerminating)
+        ScratchSession.shared.failingScratchSaves = []
+        try await Self.replaceText(in: document, with: "after-cancel\n")
+        var flushed = false
+        for _ in 0..<40 {
+            if (try? ScratchSession.shared.store.open())?.first(where: { $0.id == scratchID })?.text == "after-cancel\n" {
+                flushed = true
+                break
+            }
+            try await Task.sleep(for: .milliseconds(100))
+        }
+        #expect(flushed)
+        let window = try #require(document.windowControllers.compactMap(\.window).first)
+        ScratchSession.shared.windowWillClose(window)
+        #expect(ScratchSession.shared.recentlyClosed.contains { $0.id == scratchID })
+    }
+
+    /// An empty recovered draft is registered in memory and not written. Typing
+    /// after a cancelled quit flushes that same scratch.
+    @Test func terminationRegistersAnEmptyRecoveredDraftForLaterEdits() async throws {
+        let url = try Self.makeFile("")
+        let document = try await Self.open(url)
+        let before = Set((try? ScratchSession.shared.store.open())?.map(\.id) ?? [])
+        defer {
+            Self.discardScratches(createdAfter: before)
+            Self.cleanup(document: document, url: url)
+        }
+        _ = try await Self.editor(in: document)
+        try FileManager.default.removeItem(at: url)
+        document.isDraft = true
+
+        _ = ScratchSession.shared.terminate()
+
+        let id = try #require(ScratchSession.shared.scratchID(for: document))
+        #expect(document.fileURL == nil)
+        #expect(!document.isDraft)
+        let created = (try? ScratchSession.shared.store.open())?.filter { !before.contains($0.id) } ?? []
+        #expect(created.isEmpty)
+        ScratchSession.shared.isTerminating = false
+        try await Self.replaceText(in: document, with: "typed-after\n")
+        var saved = false
+        for _ in 0..<40 {
+            if (try? ScratchSession.shared.store.open())?.first(where: { $0.id == id })?.text == "typed-after\n" {
+                saved = true
+                break
+            }
+            try await Task.sleep(for: .milliseconds(100))
+        }
+        #expect(saved)
+    }
+
+    /// Typing and undoing before the binding updates must not mark the file or
+    /// send it through autosave. Covers the flush path and the debounce path.
+    @Test func anUndoneEditDoesNotMarkOrAutosaveTheFile() async throws {
+        let original = "original\n"
+        let url = try Self.makeFile(original)
+        let document = try await Self.open(url)
+        defer { Self.cleanup(document: document, url: url) }
+        let editor = try await Self.editor(in: document)
+        let coordinator = try #require(editor.editorCoordinator)
+        let whole = NSRange(location: 0, length: (editor.string as NSString).length)
+
+        editor.insertText("changed\n", replacementRange: whole)
+        editor.undoManager?.undo()
+        #expect(editor.string == original)
+        coordinator.flushPendingEdit()
+        #expect(!document.isDocumentEdited)
+        #expect(!document.hasUnautosavedChanges)
+
+        let again = NSRange(location: 0, length: (editor.string as NSString).length)
+        editor.insertText("changed-again\n", replacementRange: again)
+        editor.undoManager?.undo()
+        #expect(editor.string == original)
+        try await Task.sleep(for: .milliseconds(400))
+        #expect(!document.isDocumentEdited)
+        #expect(!document.hasUnautosavedChanges)
+        try await Task.sleep(for: .milliseconds(1200))
+        #expect(try String(contentsOf: url, encoding: .utf8) == original)
+        #expect(!document.isDocumentEdited)
+    }
+
+    /// After an idle autosave the Tab model drops the edited dot without another edit.
+    @Test func autosaveClearsTheTabEditedIndicator() async throws {
+        let edited = "before\nindicator\n"
+        let url = try Self.makeFile("before\n")
+        let document = try await Self.open(url)
+        defer { Self.cleanup(document: document, url: url) }
+        let window = try #require(document.windowControllers.compactMap(\.window).first)
+        let model = WindowTabModel()
+        model.attach(window)
+        try await Self.replaceText(in: document, with: edited)
+        var marked = false
+        for _ in 0..<25 {
+            if document.isDocumentEdited || document.hasUnautosavedChanges {
+                marked = true
+                break
+            }
+            try await Task.sleep(for: .milliseconds(40))
+        }
+        try #require(marked)
+        model.refresh()
+        let id = ObjectIdentifier(window)
+        #expect(model.items.first { $0.id == id }?.isEdited == true)
+
+        var cleared = false
+        for _ in 0..<50 {
+            if !document.isDocumentEdited, !document.hasUnautosavedChanges,
+               (try? String(contentsOf: url, encoding: .utf8)) == edited,
+               model.items.first { $0.id == id }?.isEdited == false {
+                cleared = true
+                break
+            }
+            try await Task.sleep(for: .milliseconds(100))
+        }
+        #expect(cleared)
+    }
+
     private static func makeFile(_ text: String) throws -> URL {
         let url = FileManager.default.temporaryDirectory
             .appendingPathComponent("quit-\(UUID().uuidString).md")

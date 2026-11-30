@@ -289,8 +289,20 @@ final class ScratchSession: ObservableObject {
             guard !Task.isCancelled, let document else { return }
             guard document.isDocumentEdited || document.hasUnautosavedChanges else { return }
             guard let url = document.fileURL, !document.isDraft, self.isUserFile(url) else { return }
-            document.autosave(withImplicitCancellability: true) { _ in }
+            document.autosave(withImplicitCancellability: true) { _ in
+                // AppKit clears the change count before this runs. The next turn
+                // is when the Tab dot and the footer can read the clean state.
+                DispatchQueue.main.async {
+                    NotificationCenter.default.post(name: .tabsDidChange, object: nil)
+                }
+            }
         }
+    }
+
+    /// The user cancelled AppKit's quit review. `prepareForQuit` had stopped
+    /// scratch flushes and Recently Closed; both apply again.
+    func resumeAfterCancelledQuit() {
+        isTerminating = false
     }
 
     /// An untitled document's change count. Scratch text is stored by us, so
@@ -393,6 +405,11 @@ final class ScratchSession: ObservableObject {
             document.fileURL = nil
             document.isDraft = false
             document.updateChangeCount(.changeCleared)
+            guard let window, let id = scratchByWindow[ObjectIdentifier(window)] else { continue }
+            // After the URL change, so the Tab's document binding still accepts the id.
+            DispatchQueue.main.async {
+                NotificationCenter.default.post(name: .adoptScratchDocument, object: window, userInfo: ["id": id])
+            }
         }
     }
 
@@ -422,13 +439,17 @@ final class ScratchSession: ObservableObject {
 
     /// Stores a draft that has no file as a Scratch Document for this window, and
     /// registers it so later edits and quits keep writing that same file.
-    /// Empty text is nothing to lose. A failed write of real text returns false.
+    /// Empty text is nothing to store, but the Tab still has to be a Scratch
+    /// Document or a later edit never flushes. A failed write of real text returns false.
     @discardableResult
     private func adoptRecoveredScratch(_ text: String, window: NSWindow?) -> Bool {
-        if text.isEmpty { return true }
-        guard let window else { return false }
+        guard let window else { return text.isEmpty }
         let id = UUID()
         let now = Date()
+        if text.isEmpty {
+            rememberScratch(id: id, text: "", window: window, createdAt: now)
+            return true
+        }
         let placement = placement(of: window)
         do {
             try store.save(
@@ -444,7 +465,15 @@ final class ScratchSession: ObservableObject {
         } catch {
             return false
         }
-        lives[id] = Live(text: text, createdAt: now, controller: nil, window: window)
+        rememberScratch(id: id, text: text, window: window, createdAt: now)
+        return true
+    }
+
+    /// Keeps a recovered draft on its window. Does not write; the caller saved
+    /// any text worth keeping. The adopt notification is posted by the caller
+    /// after the document has dropped its draft URL, so the Tab takes the id.
+    private func rememberScratch(id: UUID, text: String, window: NSWindow, createdAt: Date) {
+        lives[id] = Live(text: text, createdAt: createdAt, controller: nil, window: window)
         let key = ObjectIdentifier(window)
         scratchByWindow[key] = id
         if var open = openDocuments[key] {
@@ -455,8 +484,6 @@ final class ScratchSession: ObservableObject {
         } else {
             openDocuments[key] = OpenDocument(text: text, fileName: nil, suggested: "", scratchID: id)
         }
-        NotificationCenter.default.post(name: .adoptScratchDocument, object: window, userInfo: ["id": id])
-        return true
     }
 
     private func scratchHasCurrentText(_ id: UUID, text: String) -> Bool {
