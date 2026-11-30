@@ -1,7 +1,7 @@
 #!/bin/bash
 # Run a drive script (SKINNYDIP_DRIVE) in the agent build of Skinny and print the result.
 #
-#   scripts/drive.sh <steps.json> [--no-build] [--keep-open]
+#   scripts/drive.sh <steps.json> [--no-build] [--keep-open] [--keep-scratch] [--open file.md]
 #
 # Builds Debug into .build/agent under bundle ID com.hitesh.SkinnyDipAgent (never the real
 # one: it shares the user's Scratch Documents), copies the steps into that container's tmp,
@@ -11,13 +11,20 @@ set -euo pipefail
 
 [[ $# -ge 1 && -f $1 ]] || { sed -n '2,9p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
 steps=$(cd "$(dirname "$1")" && pwd)/$(basename "$1"); shift
-build=1; keep=0
-for arg in "$@"; do
-  case $arg in
+build=1; keep=0; keep_scratch=0; open_path=""
+while [[ $# -gt 0 ]]; do
+  case $1 in
     --no-build) build=0 ;;
     --keep-open) keep=1 ;;
-    *) echo "Unknown option $arg" >&2; exit 2 ;;
+    --keep-scratch) keep_scratch=1 ;;
+    --open)
+      shift
+      [[ $# -ge 1 && -f $1 ]] || { echo "--open needs a file" >&2; exit 2; }
+      open_path=$1
+      ;;
+    *) echo "Unknown option $1" >&2; exit 2 ;;
   esac
+  shift
 done
 
 bundle_id=com.hitesh.SkinnyDipAgent
@@ -47,10 +54,17 @@ result="$tmp/$name.result.json"
 rm -f "$result"
 
 # Start from no Scratch Documents and no saved windows, in this bundle's container only.
-rm -rf "$container/Library/Application Support/Skinny Dip/Scratch" \
-       "$container/Library/Saved Application State/$bundle_id.savedState"
+# --keep-scratch leaves them: another agent build shares this container.
+if [[ $keep_scratch == 0 ]]; then
+  rm -rf "$container/Library/Application Support/Skinny Dip/Scratch" \
+         "$container/Library/Saved Application State/$bundle_id.savedState"
+fi
 
-open -n -F --env "SKINNYDIP_DRIVE=$tmp/$name" "$app"
+if [[ -n $open_path ]]; then
+  open -n -F --env "SKINNYDIP_DRIVE=$tmp/$name" "$app" --args "$open_path"
+else
+  open -n -F --env "SKINNYDIP_DRIVE=$tmp/$name" "$app"
+fi
 pid=""
 for _ in $(seq 60); do
   pid=$(pgrep -f "$binary" | head -1 || true)

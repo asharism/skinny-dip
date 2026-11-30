@@ -5,15 +5,16 @@ import Testing
 
 /// Quit writes edited documents before AppKit reviews them (ADR-0007).
 /// These open a real document in the test host, the same `NSDocument` quit sees.
+/// Serialized: every test mutates the shared quit flag, scratch store, and document controller.
 @MainActor
+@Suite(.serialized)
 struct QuitSaveTests {
     @Test func terminationSavesEditedUserFileAndLeavesItClean() async throws {
         let edited = "before\nquit-save-marker\n"
         let url = try Self.makeFile("before\n")
         let document = try await Self.open(url)
         defer { Self.cleanup(document: document, url: url) }
-        let editor = try await Self.editor(in: document)
-        editor.insertText(edited, replacementRange: NSRange(location: 0, length: (editor.string as NSString).length))
+        try await Self.replaceText(in: document, with: edited)
 
         let reply = ScratchSession.shared.terminate()
 
@@ -21,7 +22,8 @@ struct QuitSaveTests {
         #expect(try String(contentsOf: url, encoding: .utf8) == edited)
         #expect(!document.isDocumentEdited)
         #expect(!document.hasUnautosavedChanges)
-        // AppKit's file presenter can write the old checkpoint back on the next turn.
+        // The save goes through NSDocument, so its file presenter must not write
+        // the previous checkpoint back on the next turn.
         try await Task.sleep(for: .milliseconds(300))
         #expect(try String(contentsOf: url, encoding: .utf8) == edited)
     }
@@ -29,13 +31,8 @@ struct QuitSaveTests {
     @Test func terminationLeavesAUserFileEditedWhenTheWriteFails() async throws {
         let url = try Self.makeFile("before\n")
         let document = try await Self.open(url)
-        defer {
-            document.close()
-            ScratchSession.shared.isTerminating = false
-            try? FileManager.default.removeItem(at: url)
-        }
-        let editor = try await Self.editor(in: document)
-        editor.insertText("before\ncannot save\n", replacementRange: NSRange(location: 0, length: (editor.string as NSString).length))
+        defer { Self.cleanup(document: document, url: url) }
+        try await Self.replaceText(in: document, with: "before\ncannot save\n")
         try FileManager.default.removeItem(at: url)
         try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
 
@@ -44,56 +41,196 @@ struct QuitSaveTests {
         #expect(document.isDocumentEdited)
     }
 
-    @Test func terminationSavesScratchTextBeforeTheFlushDelay() async throws {
-        let marker = "scratch-quit-\(UUID().uuidString)"
-        let beforeIDs = Set((try ScratchSession.shared.store.open()).map(\.id))
-        let beforeWindows = Set(NSApp.windows.map(ObjectIdentifier.init))
-        DocumentTabs.newDocument(in: nil)
-        defer {
-            // Still quitting, so close does not file the scratch under Recently Closed.
-            for window in NSApp.windows where !beforeWindows.contains(ObjectIdentifier(window)) {
-                (window.windowController?.document as? NSDocument)?.close()
-            }
-            Self.discardScratches(createdAfter: beforeIDs)
-            ScratchSession.shared.isTerminating = false
-        }
-        var editor: NativeEditorTextView?
-        for _ in 0..<50 {
-            for window in NSApp.windows where !beforeWindows.contains(ObjectIdentifier(window)) {
-                if let found = Self.findEditor(in: window), found.editorCoordinator != nil {
-                    editor = found
-                }
-            }
-            if editor != nil { break }
-            try await Task.sleep(for: .milliseconds(100))
-        }
-        let textView = try #require(editor)
-        textView.insertText(marker, replacementRange: NSRange(location: 0, length: (textView.string as NSString).length))
+    @Test func terminationDoesNotOverwriteAnExternalChange() async throws {
+        let url = try Self.makeFile("loaded\n")
+        let document = try await Self.open(url)
+        defer { Self.cleanup(document: document, url: url) }
+        _ = try await Self.editor(in: document)
+        let outside = "changed outside \(UUID().uuidString)\n"
+        try Data(outside.utf8).write(to: url)
+        try FileManager.default.setAttributes([.posixPermissions: 0o444], ofItemAtPath: url.path)
 
         _ = ScratchSession.shared.terminate()
 
-        let opened = try ScratchSession.shared.store.open()
-        #expect(opened.contains { !beforeIDs.contains($0.id) && $0.text == marker })
+        #expect(!document.isDocumentEdited)
+        #expect(try String(contentsOf: url, encoding: .utf8) == outside)
+    }
+
+    @Test func terminateSavesBeforeAppKitReviewsDocuments() async throws {
+        let edited = "before\nseam-quit\n"
+        let url = try Self.makeFile("before\n")
+        let document = try await Self.open(url)
+        defer { Self.cleanup(document: document, url: url) }
+        try await Self.replaceText(in: document, with: edited)
+        let app = try #require(NSApp as? SkinnyDipApplication)
+        SkinnyDipApplication.continuesTermination = false
+
+        app.terminate(nil)
+
+        #expect(NSApp.isRunning)
+        #expect(try String(contentsOf: url, encoding: .utf8) == edited)
+        #expect(!document.isDocumentEdited)
+    }
+
+    @Test func terminationSavesScratchTextBeforeTheFlushDelay() async throws {
+        let (document, scratchID) = try await Self.openScratch()
+        defer { Self.cleanupScratch(document, scratchID) }
+        let marker = "scratch-quit-\(scratchID.uuidString)"
+        try await Self.replaceText(in: document, with: marker)
+
+        _ = ScratchSession.shared.terminate()
+
+        let saved = try ScratchSession.shared.store.open().first { $0.id == scratchID }
+        #expect(saved?.text == marker)
+    }
+
+    @Test func terminationKeepsAScratchDraftDirtyWhenItsSaveFails() async throws {
+        let (document, scratchID) = try await Self.openScratch()
+        defer { Self.cleanupScratch(document, scratchID) }
+        let marker = "scratch-draft-\(scratchID.uuidString)"
+        try await Self.replaceText(in: document, with: marker)
+        document.isDraft = true
+        ScratchSession.shared.failingScratchSaves = [scratchID]
+
+        _ = ScratchSession.shared.terminate()
+
+        #expect(document.isDraft)
+        #expect(document.isDocumentEdited)
+        let saved = try ScratchSession.shared.store.open().first { $0.id == scratchID }
+        #expect(saved?.text != marker)
     }
 
     @Test func terminationKeepsDraftTextAndClearsTheDraft() async throws {
         let edited = "before\ndraft-on-quit\n"
         let url = try Self.makeFile("before\n")
         let document = try await Self.open(url)
-        let before = Set((try? ScratchSession.shared.store.open())?.map(\.id) ?? [])
-        defer {
-            Self.cleanup(document: document, url: url)
-            Self.discardScratches(createdAfter: before)
-        }
-        let editor = try await Self.editor(in: document)
-        editor.insertText(edited, replacementRange: NSRange(location: 0, length: (editor.string as NSString).length))
+        defer { Self.cleanup(document: document, url: url) }
+        // A draft is already a draft when the user edits it. Flipping the flag
+        // after an uncommitted keystroke rebuilds the editor and drops that keystroke.
+        _ = try await Self.editor(in: document)
         document.isDraft = true
+        try await Self.replaceText(in: document, with: edited)
 
         _ = ScratchSession.shared.terminate()
 
         #expect(!document.isDraft)
         #expect(!document.isDocumentEdited)
-        #expect(try String(contentsOf: url, encoding: .utf8) == edited)
+        let onDisk = try? String(contentsOf: url, encoding: .utf8)
+        #expect(FileManager.default.fileExists(atPath: url.path))
+        #expect(onDisk == edited)
+    }
+
+    @Test func terminationLeavesAnUnreadableDraftEdited() async throws {
+        let document = UnreadableDocument()
+        document.fileType = "net.daringfireball.markdown"
+        document.isDraft = true
+        NSDocumentController.shared.addDocument(document)
+        let before = Set((try ScratchSession.shared.store.open()).map(\.id))
+        defer {
+            NSDocumentController.shared.removeDocument(document)
+            Self.discardScratches(createdAfter: before)
+            Self.endQuit()
+        }
+
+        _ = ScratchSession.shared.terminate()
+
+        #expect(document.isDraft)
+        #expect(document.isDocumentEdited)
+        let opened = try ScratchSession.shared.store.open()
+        let emptied = opened.contains { !before.contains($0.id) && $0.text.isEmpty }
+        #expect(!emptied)
+    }
+
+    @Test func terminationRecoversADraftAtItsWindowPlacement() async throws {
+        let hostURL = try Self.makeFile("host\n")
+        let draftURL = try Self.makeFile("draft-body\n")
+        let host = try await Self.open(hostURL)
+        let draft = try await Self.openTab(draftURL, on: host)
+        let before = Set((try ScratchSession.shared.store.open()).map(\.id))
+        defer {
+            Self.discardScratches(createdAfter: before)
+            Self.close(host)
+            Self.close(draft)
+            Self.cleanupFiles([hostURL, draftURL])
+            Self.endQuit()
+        }
+        let window = try #require(draft.windowControllers.compactMap(\.window).first)
+        let hostWindow = try #require(host.windowControllers.compactMap(\.window).first)
+        if window.tabGroup !== hostWindow.tabGroup || (window.tabGroup?.windows.count ?? 0) < 2 {
+            hostWindow.addTabbedWindow(window, ordered: .above)
+        }
+        if let group = window.tabGroup,
+           (group.windows.firstIndex(where: { $0 === window }) ?? 0) == 0,
+           group.windows.count > 1 {
+            group.removeWindow(window)
+            group.insertWindow(window, at: group.windows.count)
+        }
+        let tabIndex = window.tabGroup?.windows.firstIndex(where: { $0 === window }) ?? 0
+        try #require(tabIndex > 0)
+        try FileManager.default.removeItem(at: draftURL)
+        draft.isDraft = true
+
+        _ = ScratchSession.shared.terminate()
+
+        let recovered = try #require(
+            ScratchSession.shared.store.open().first { !before.contains($0.id) && $0.text == "draft-body\n" }
+        )
+        #expect(recovered.meta.tabIndex == tabIndex)
+        ScratchSession.shared.discardScratch(id: recovered.id)
+    }
+
+    @Test func editingASavedFileMarksItEditedAndAutosaves() async throws {
+        let edited = "before\nautosaved\n"
+        let url = try Self.makeFile("before\n")
+        let document = try await Self.open(url)
+        defer { Self.cleanup(document: document, url: url) }
+        try await Self.replaceText(in: document, with: edited)
+
+        var marked = false
+        for _ in 0..<25 {
+            if document.isDocumentEdited || document.hasUnautosavedChanges {
+                marked = true
+                break
+            }
+            try await Task.sleep(for: .milliseconds(100))
+        }
+        #expect(marked)
+
+        var saved = false
+        for _ in 0..<40 {
+            if (try? String(contentsOf: url, encoding: .utf8)) == edited {
+                saved = true
+                break
+            }
+            try await Task.sleep(for: .milliseconds(200))
+        }
+        #expect(saved)
+    }
+
+    @Test func terminationDoesNotRewriteAFileChangedOutsideAfterAutosave() async throws {
+        let edited = "before\nautosaved-then-outside\n"
+        let url = try Self.makeFile("before\n")
+        let document = try await Self.open(url)
+        defer { Self.cleanup(document: document, url: url) }
+        try await Self.replaceText(in: document, with: edited)
+        var autosaved = false
+        for _ in 0..<40 {
+            if (try? String(contentsOf: url, encoding: .utf8)) == edited,
+               !document.isDocumentEdited, !document.hasUnautosavedChanges {
+                autosaved = true
+                break
+            }
+            try await Task.sleep(for: .milliseconds(200))
+        }
+        try #require(autosaved)
+        let outside = "vscode \(UUID().uuidString)\n"
+        try Data(outside.utf8).write(to: url)
+        try FileManager.default.setAttributes([.posixPermissions: 0o444], ofItemAtPath: url.path)
+
+        _ = ScratchSession.shared.terminate()
+
+        #expect(!document.isDocumentEdited)
+        #expect(try String(contentsOf: url, encoding: .utf8) == outside)
     }
 
     private static func makeFile(_ text: String) throws -> URL {
@@ -115,16 +252,56 @@ struct QuitSaveTests {
         }
     }
 
-    private static func editor(in document: NSDocument) async throws -> NativeEditorTextView {
+    /// The document `DocumentTabs` opens as a tab of `host`. Identified once, here.
+    private static func openTab(_ url: URL, on host: NSDocument) async throws -> NSDocument {
+        let hostWindow = try #require(host.windowControllers.compactMap(\.window).first)
+        let before = Set(NSDocumentController.shared.documents.map(ObjectIdentifier.init))
+        DocumentTabs.open([url], in: hostWindow, at: 1)
         for _ in 0..<50 {
-            for window in document.windowControllers.compactMap(\.window) {
-                if let editor = findEditor(in: window), editor.editorCoordinator != nil {
-                    return editor
-                }
+            if let document = NSDocumentController.shared.documents.first(where: {
+                !before.contains(ObjectIdentifier($0))
+            }) {
+                _ = try await editor(in: document)
+                return document
             }
             try await Task.sleep(for: .milliseconds(100))
         }
         throw CocoaError(.fileReadUnknown)
+    }
+
+    /// A new Scratch Document, identified by the id ScratchSession assigned it.
+    private static func openScratch() async throws -> (NSDocument, UUID) {
+        let before = Set(NSDocumentController.shared.documents.map(ObjectIdentifier.init))
+        DocumentTabs.newDocument(in: nil)
+        for _ in 0..<50 {
+            for document in NSDocumentController.shared.documents where !before.contains(ObjectIdentifier(document)) {
+                guard findEditor(in: document)?.editorCoordinator != nil,
+                      let id = ScratchSession.shared.scratchID(for: document) else { continue }
+                return (document, id)
+            }
+            try await Task.sleep(for: .milliseconds(100))
+        }
+        throw CocoaError(.fileReadUnknown)
+    }
+
+    private static func replaceText(in document: NSDocument, with text: String) async throws {
+        let editor = try await editor(in: document)
+        editor.insertText(text, replacementRange: NSRange(location: 0, length: (editor.string as NSString).length))
+    }
+
+    private static func editor(in document: NSDocument) async throws -> NativeEditorTextView {
+        for _ in 0..<50 {
+            if let editor = findEditor(in: document), editor.editorCoordinator != nil { return editor }
+            try await Task.sleep(for: .milliseconds(100))
+        }
+        throw CocoaError(.fileReadUnknown)
+    }
+
+    private static func findEditor(in document: NSDocument) -> NativeEditorTextView? {
+        for window in document.windowControllers.compactMap(\.window) {
+            if let editor = findEditor(in: window) { return editor }
+        }
+        return nil
     }
 
     private static func findEditor(in window: NSWindow) -> NativeEditorTextView? {
@@ -140,9 +317,34 @@ struct QuitSaveTests {
     }
 
     private static func cleanup(document: NSDocument, url: URL) {
-        document.close()
-        ScratchSession.shared.isTerminating = false
+        close(document)
+        endQuit()
+        try? FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: url.path)
         try? FileManager.default.removeItem(at: url)
+    }
+
+    private static func cleanupScratch(_ document: NSDocument, _ scratchID: UUID) {
+        close(document)
+        ScratchSession.shared.discardScratch(id: scratchID)
+        endQuit()
+    }
+
+    private static func cleanupFiles(_ urls: [URL]) {
+        for url in urls {
+            try? FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: url.path)
+            try? FileManager.default.removeItem(at: url)
+        }
+    }
+
+    private static func close(_ document: NSDocument) {
+        if document.isDocumentEdited { document.updateChangeCount(.changeCleared) }
+        document.close()
+    }
+
+    private static func endQuit() {
+        ScratchSession.shared.isTerminating = false
+        ScratchSession.shared.failingScratchSaves = []
+        SkinnyDipApplication.continuesTermination = true
     }
 
     private static func discardScratches(createdAfter before: Set<UUID>) {
@@ -150,6 +352,12 @@ struct QuitSaveTests {
         for item in opened where !before.contains(item.id) {
             ScratchSession.shared.discardScratch(id: item.id)
         }
+    }
+}
+
+private final class UnreadableDocument: NSDocument {
+    override func data(ofType typeName: String) throws -> Data {
+        throw CocoaError(.fileReadCorruptFile)
     }
 }
 #endif

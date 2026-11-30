@@ -3,12 +3,28 @@ import AppKit
 
 /// Intercepts Writing Tools menu actions so the editor can prepare its selection first (MarkEdit `Application.swift`).
 final class SkinnyDipApplication: NSApplication {
+    #if DEBUG
+    /// Tests set this to false so `terminate` can run the quit save and return
+    /// before `super.terminate`, which is where AppKit reviews unsaved documents.
+    static var continuesTermination = true
+    #endif
+
     /// AppKit reviews unsaved documents inside `super.terminate` before it asks the
     /// delegate, so the quit save has to finish before that review or the save panel
     /// is already on screen (ADR-0007).
     override func terminate(_ sender: Any?) {
-        ScratchSession.shared.prepareForQuit()
+        prepareForTermination()
+        #if DEBUG
+        guard Self.continuesTermination else { return }
+        #endif
         super.terminate(sender)
+    }
+
+    /// The save `terminate` runs before AppKit's unsaved-document review.
+    /// Tests call it (or `terminate` with `continuesTermination == false`) so
+    /// they don't have to quit the test host.
+    func prepareForTermination() {
+        ScratchSession.shared.prepareForQuit()
     }
 
     override func sendAction(_ action: Selector, to target: Any?, from sender: Any?) -> Bool {

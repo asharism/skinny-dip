@@ -243,13 +243,19 @@ struct NativeEditorView: NSViewRepresentable {
         /// Pushes the text view into the document binding immediately. Quit cannot
         /// wait out the edit debounce, or the last keystrokes never reach the file.
         func flushPendingEdit() {
+            let hadPending = isBindingSyncPending
             debounceTask?.cancel()
             isBindingSyncPending = false
             guard let textView else { return }
             let newText = textView.string
+            let bindingChanged = parent.text != newText
             lastEditorText = newText
-            if parent.text != newText {
+            if bindingChanged {
                 parent.text = newText
+            }
+            // A pending debounce is a local edit that has not been committed yet.
+            if hadPending || bindingChanged {
+                ScratchSession.shared.noteUserFileEdit(in: textView.window)
             }
         }
 
@@ -282,6 +288,9 @@ struct NativeEditorView: NSViewRepresentable {
                 if self.parent.text != newText {
                     self.parent.text = newText
                 }
+                // AppKit autosaves a saved file only once the document is edited.
+                // The text view keeps its own undo manager, so this is the signal.
+                ScratchSession.shared.noteUserFileEdit(in: self.textView?.window)
             }
         }
 
