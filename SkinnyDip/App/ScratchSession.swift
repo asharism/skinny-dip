@@ -333,12 +333,41 @@ final class ScratchSession: ObservableObject {
         // there must not clear a change count `saveAll` just set.
         isTerminating = true
         flushEditors()
-        // The binding update reaches the FileDocument on the main queue. One
-        // pass lets NSDocument save that text instead of its previous checkpoint.
-        RunLoop.current.run(mode: .default, before: Date(timeIntervalSinceNow: 0.01))
+        // `flushPendingEdit` writes the binding directly. SwiftUI may still
+        // publish that value onto the document snapshot on a later turn, and a
+        // run loop spun from inside the turn that started quit cannot be relied
+        // on to do it. Autosave only runs once the snapshot matches the editor.
+        commitEditorTextBeforeAutosave()
         saveAll()
         preserveDrafts()
         autosaveEditedUserFiles()
+    }
+
+    /// Saved files whose document snapshot does not yet hold the editor text.
+    /// Autosaving one of them writes the previous text and clears the change count.
+    private func commitEditorTextBeforeAutosave() {
+        let deadline = Date().addingTimeInterval(1)
+        while Date() < deadline, !documentsWaitingForEditorText().isEmpty {
+            RunLoop.current.run(mode: .default, before: Date(timeIntervalSinceNow: 0.01))
+        }
+    }
+
+    private func documentsWaitingForEditorText() -> [NSDocument] {
+        NSDocumentController.shared.documents.filter { document in
+            guard let url = document.fileURL, !document.isDraft, isUserFile(url) else { return false }
+            guard document.isDocumentEdited || document.hasUnautosavedChanges else { return false }
+            guard let editorText = text(of: document) else { return false }
+            return snapshotText(of: document) != editorText
+        }
+    }
+
+    /// What AppKit would write. Nil when the document cannot produce a wrapper.
+    private func snapshotText(of document: NSDocument) -> String? {
+        guard let type = document.fileType,
+              let wrapper = try? document.fileWrapper(ofType: type),
+              let data = wrapper.regularFileContents,
+              let text = String(data: data, encoding: .utf8) else { return nil }
+        return text
     }
 
     /// Writes every Scratch Document with its placement, the way quit does.
@@ -390,6 +419,9 @@ final class ScratchSession: ObservableObject {
             }
             if let scratchID {
                 if scratchHasCurrentText(scratchID, text: text) {
+                    // A temporary or missing URL must not stay attached, or the
+                    // next edit autosaves there and ⌘S treats it as the file.
+                    document.fileURL = nil
                     document.isDraft = false
                     document.updateChangeCount(.changeCleared)
                 } else {
@@ -424,6 +456,12 @@ final class ScratchSession: ObservableObject {
         for document in NSDocumentController.shared.documents {
             guard let url = document.fileURL, !document.isDraft, isUserFile(url) else { continue }
             guard document.isDocumentEdited || document.hasUnautosavedChanges else { continue }
+            // The snapshot still has the previous text. Leave the document
+            // edited so AppKit asks instead of saving that text and clearing it.
+            guard snapshotText(of: document) == text(of: document) else {
+                if !document.isDocumentEdited { document.updateChangeCount(.changeDone) }
+                continue
+            }
             let wait = QuitSaveWait()
             document.autosave(withImplicitCancellability: false) { error in
                 wait.error = error

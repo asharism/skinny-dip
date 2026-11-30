@@ -599,6 +599,57 @@ struct QuitSaveTests {
         #expect(cleared)
     }
 
+    /// Quit starts from a main-queue callback while the edit is still in the
+    /// debounce. The file has to receive that text, not the previous snapshot.
+    @Test func quitFromAMainQueueCallbackSavesTheDebouncedEdit() async throws {
+        let url = try Self.makeFile("A\n")
+        let document = try await Self.open(url)
+        defer { Self.cleanup(document: document, url: url) }
+        let editor = try await Self.editor(in: document)
+        editor.insertText(
+            "B-from-async\n",
+            replacementRange: NSRange(location: 0, length: (editor.string as NSString).length)
+        )
+        let probe = QuitProbe()
+        DispatchQueue.main.async {
+            _ = ScratchSession.shared.terminate()
+            probe.done = true
+        }
+        for _ in 0..<50 where !probe.done {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        try #require(probe.done)
+        #expect(try String(contentsOf: url, encoding: .utf8) == "B-from-async\n")
+        #expect(!document.isDocumentEdited)
+    }
+
+    /// A Scratch Document that is also an AppKit draft keeps a temporary URL.
+    /// Once its scratch copy is current, quit drops that URL.
+    @Test func terminationDetachesATemporaryURLFromARegisteredScratch() async throws {
+        let (document, scratchID) = try await Self.openScratch()
+        defer { Self.cleanupScratch(document, scratchID) }
+        try await Self.replaceText(in: document, with: "scratch-body\n")
+        var stored = false
+        for _ in 0..<40 {
+            if (try? ScratchSession.shared.store.open())?.first(where: { $0.id == scratchID })?.text == "scratch-body\n" {
+                stored = true
+                break
+            }
+            try await Task.sleep(for: .milliseconds(100))
+        }
+        try #require(stored)
+        let temp = FileManager.default.temporaryDirectory
+            .appendingPathComponent("draft-\(UUID().uuidString).md")
+        document.fileURL = temp
+        document.isDraft = true
+
+        _ = ScratchSession.shared.terminate()
+
+        #expect(document.fileURL == nil)
+        #expect(!document.isDraft)
+        #expect(!FileManager.default.fileExists(atPath: temp.path))
+    }
+
     /// Closing a saved file whose write cannot finish has to leave it edited,
     /// so AppKit can still ask about that document.
     @Test func closingASavedFileLeavesItEditedWhenTheWriteCannotFinish() async throws {
@@ -804,6 +855,10 @@ struct QuitSaveTests {
             ScratchSession.shared.discardScratch(id: item.id)
         }
     }
+}
+
+private final class QuitProbe: @unchecked Sendable {
+    var done = false
 }
 
 private final class UnreadableDocument: NSDocument {
