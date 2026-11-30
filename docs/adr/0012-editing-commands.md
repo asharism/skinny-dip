@@ -9,7 +9,7 @@ The rules every Editing Command follows:
 - **Only when asked.** Never on open, save, paste of our own copy, or a timer. No normalizing bullets, emphasis markers or numbering.
 - **One undo step**, and undo restores both the text and the selection. A command that would change nothing declines and leaves no undo step.
 - **Minimal edit.** It replaces only the span that changes, so spell-check marks, highlighting and the scroll position stay put.
-- **Falls through when unsure.** Several selections, marked text (IME, dictation) and an active Writing Tools session get AppKit's default behavior.
+- **Falls through when unsure.** Marked text (IME, dictation) and an active Writing Tools session get AppKit's default behavior. Several selections are a Multi-Selection (ADR-0013): the command runs once per selection, or once on the union of touched lines for line commands, combined into one edit; a decline at any selection declines for all and the fall-through is the Multi-Selection's plain typing, not AppKit's single-selection default (#120).
 
 How it's built: each command is a pure function `(EditorState) -> TextEdit?` in `MarkdownCore/MarkdownEditing`, in UTF-16 offsets, where `nil` means "not mine". The app only maps a key or menu item to the function and applies the edit through `NativeEditorTextView.apply(_:)`. Commands with a menu item live in the Format menu.
 
@@ -18,7 +18,7 @@ We considered and rejected:
 - **Renumbering the following ordered items** when one is inserted or removed: it edits lines the user didn't ask about. Markdown renders `1.`, `1.`, `1.` as 1, 2, 3 anyway, so the Preview and the paste are right without it.
 
 Out of scope:
-- **True multi-cursor.** `NSTextView` can hold several selections but can't type into them, and fighting TextKit for it isn't worth it. ⌘D "select next occurrence" may come later.
+- **True multi-cursor.** Superseded by ADR-0013 (Multi-Selection on NSTextView): the spike (#115) proved extra carets and typing interception work on `NSTextView`, and #116–#121 ship them. ⌘D "select next occurrence" shipped with #117.
 - **⌘/ toggle comment.** Bare HTML escapes raw HTML (ADR-0001), so `<!-- -->` would show as literal text in the Preview and in the paste.
 
 ## Consequences

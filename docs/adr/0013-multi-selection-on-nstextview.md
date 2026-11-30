@@ -1,0 +1,21 @@
+# Multi-Selection on NSTextView
+
+Amends ADR-0010 (the native editor) and ADR-0012 (Editing Commands). The Editor holds a **Multi-Selection** (GLOSSARY.md): several places the user edits at once, each a selected range or an empty caret. Mac only; iPad with a hardware keyboard may adopt it in P6; iPhone never does.
+
+The #115 spike proved the approach on `NSTextView` (TextKit 2) before building it: extra carets draw and blink in sync at every Zoom, with soft wrap and scrolling; typing at N carets is one undo step whose undo restores every caret; spell check, highlighting, the current-line band and the gutter keep working; marked text collapses to the primary first. Verdict: **go**. The engine stays `NSTextView` — STTextView is GPL and CodeMirror was removed for speed and memory (ADR-0010); nothing here swaps the engine.
+
+## Decision
+
+- **State.** AppKit drops zero-length ranges from `selectedRanges`, so extra empty carets live in our own state (`multiExtras`, UTF-16 offsets) while the **primary** selection stays in `selectedRange`: spell check, Writing Tools and accessibility keep seeing a normal single selection. All-range selections (⌥-drag column, find's Select All, ⌘D occurrences) stay in AppKit's `selectedRanges`. Together they form one Multi-Selection; the primary is the selection added last.
+- **Model.** The rules are pure functions in `MarkdownCore/MarkdownEditing` (#116): `EditorState` carries `selections` + `primaryIndex`; `TextEdit` carries N minimal `(range, replacement)` spans plus the resulting selections; `applied(to:)` runs spans bottom-up, `inverse(from:)` composes the undo edit. Selections that overlap or touch merge after every change; a merged selection keeps primary status if either part had it. Esc collapses to the primary.
+- **Drawing.** Extra carets are `NSTextInsertionIndicator` subviews — the system caret view, so blinking stays in sync and the Theme's caret color applies. Extra selected ranges paint in `drawBackground`. The current-line band (#77) and the gutter's current-line number cover every caret line; the Editor Card footer shows "N selections" while N > 1.
+- **Editing.** Typing, deleting and moving apply to every selection as **one edit with N minimal spans**, one undo step, undo restoring every selection (ADR-0012's minimal-edit rule generalized). AppKit's own undo is withheld during the combined change (it registers a phantom step even with `allowsUndo` off); one inverse edit is registered instead. Consecutive typing at unchanged carets coalesces into one undo step until a caret move. Moves run AppKit's own per-caret semantics; marked text (IME, dictation) and an active Writing Tools session collapse to the primary first.
+- **Building selections.** ⌘D adds the next occurrence (whole word from a caret, substring from a selection, case-sensitive, wrapping), ⇧⌘L selects all occurrences, ⌘U undoes the last selection step (#117, Selection menu). ⌥⌘↑/⌥⌘↓ add a caret above/below at the same column, clamped; ⌥-click adds/removes a caret; ⌥-drag keeps AppKit's column selection and typing acts on every row (#119). Find's Select All selects every match (#118).
+- **Editing Commands** run once per selection, or once on the union of touched lines for line commands, combined into one edit (#120). All or nothing: a decline at any selection declines for all; the fall-through is the Multi-Selection's plain typing (Enter inserts a newline at each caret), never AppKit's single-selection default.
+- **Copy and paste** join the ranges with newlines and distribute clipboard lines when the counts match (#121, amends ADR-0011).
+
+## Consequences
+
+- Every Multi-Selection change needs a `MarkdownCore` test table in caret notation (`EditFixture`, with `‖`/`‹…›` marking the primary) and a `NativeEditorTests` case driving its real key.
+- Known limitations: vertical moves use each caret's current x (no shared goal column); the pure model's shift-extend has no anchor memory (the view uses AppKit's per-caret moves, which keep anchors); word targets use linguistic boundaries.
+- We considered and rejected: swapping the editor engine (GPL / speed / memory, ADR-0010); keeping empty carets in `selectedRanges` (AppKit drops them); letting AppKit register undo for the combined edit (phantom steps, selections not restored).

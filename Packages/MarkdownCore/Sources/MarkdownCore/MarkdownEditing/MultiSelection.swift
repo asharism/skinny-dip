@@ -208,7 +208,7 @@ extension MarkdownEditing {
         return target.start + min(column, target.content.count)
     }
 
-    private static func allLines(in text: String) -> [LineRange] {
+    public static func allLines(in text: String) -> [LineRange] {
         var lines: [LineRange] = []
         var offset = 0
         while true {

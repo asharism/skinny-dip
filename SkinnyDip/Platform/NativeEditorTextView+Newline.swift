@@ -8,6 +8,13 @@ import MarkdownCore
 /// send other selectors and stay AppKit's.
 extension NativeEditorTextView {
     override func insertNewline(_ sender: Any?) {
+        if multiSelections.count > 1, !isShiftReturn {
+            // All or nothing: a decline inserts a plain newline at every caret,
+            // never AppKit's single-selection default.
+            if performMulti(MarkdownEditing.newline) { return }
+            _ = multiInsertText("\n", replacementRange: selectedRange())
+            return
+        }
         if isShiftReturn || !perform(MarkdownEditing.newline) { super.insertNewline(sender) }
     }
 

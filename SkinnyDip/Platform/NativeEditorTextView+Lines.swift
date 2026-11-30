@@ -41,22 +41,27 @@ extension NativeEditorTextView {
     }
 
     @objc func moveLinesUp(_ sender: Any?) {
+        if performMulti({ MarkdownEditing.moveLines($0, up: true) }, lines: true) { return }
         perform { MarkdownEditing.moveLines($0, up: true) }
     }
 
     @objc func moveLinesDown(_ sender: Any?) {
+        if performMulti({ MarkdownEditing.moveLines($0, up: false) }, lines: true) { return }
         perform { MarkdownEditing.moveLines($0, up: false) }
     }
 
     @objc func duplicateLinesUp(_ sender: Any?) {
+        if performMulti({ MarkdownEditing.duplicateLines($0, up: true) }, lines: true) { return }
         perform { MarkdownEditing.duplicateLines($0, up: true) }
     }
 
     @objc func duplicateLinesDown(_ sender: Any?) {
+        if performMulti({ MarkdownEditing.duplicateLines($0, up: false) }, lines: true) { return }
         perform { MarkdownEditing.duplicateLines($0, up: false) }
     }
 
     @objc func deleteLines(_ sender: Any?) {
+        if performMulti(MarkdownEditing.deleteLines, lines: true) { return }
         perform(MarkdownEditing.deleteLines)
     }
 

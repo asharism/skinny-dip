@@ -20,16 +20,21 @@ extension NativeEditorTextView {
     }
 
     override func insertText(_ string: Any, replacementRange: NSRange) {
-        // Multi-Selection (#119): type at every selection.
-        if multiInsertText(string, replacementRange: replacementRange) { return }
         if isTypingFromKeyboard,
            replacementRange.location == NSNotFound || replacementRange == selectedRange(),
            let typed = (string as? String) ?? (string as? NSAttributedString)?.string,
            typed.count == 1, let character = typed.first,
-           MarkdownEditing.wrapPairs[character] != nil,
-           perform({ MarkdownEditing.wrap($0, with: character) }) {
-            return
+           MarkdownEditing.wrapPairs[character] != nil {
+            // #120: wrap each selection, all or nothing; a decline types the
+            // character at every selection instead.
+            if multiSelections.count > 1 {
+                if performMulti({ MarkdownEditing.wrap($0, with: character) }) { return }
+            } else if perform({ MarkdownEditing.wrap($0, with: character) }) {
+                return
+            }
         }
+        // Multi-Selection (#119): type at every selection.
+        if multiInsertText(string, replacementRange: replacementRange) { return }
         // An insert the Multi-Selection declined (autocorrect, marked text):
         // collapse so no stale extra caret survives a single-selection insert.
         if multiSelections.count > 1, !hasMarkedText(), !isWritingToolsActive { multiCollapse() }
@@ -37,10 +42,12 @@ extension NativeEditorTextView {
     }
 
     @objc func skinnyDipToggleBold(_ sender: Any?) {
+        if performMulti({ MarkdownEditing.toggleEmphasis($0, marker: "**") }) { return }
         perform { MarkdownEditing.toggleEmphasis($0, marker: "**") }
     }
 
     @objc func skinnyDipToggleItalic(_ sender: Any?) {
+        if performMulti({ MarkdownEditing.toggleEmphasis($0, marker: "*") }) { return }
         perform { MarkdownEditing.toggleEmphasis($0, marker: "*") }
     }
 }
