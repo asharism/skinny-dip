@@ -2,6 +2,21 @@
 import AppKit
 import SwiftUI
 
+/// `WindowChrome` is inside a SwiftUI update while `updateNSView` runs, and
+/// while `ChromeProbe` is told it moved to a window. Publishing or mutating
+/// the window there logs undefined-behavior warnings (#128).
+@MainActor
+enum WindowChromeUpdate {
+    private static var stack: [WindowTabModel] = []
+
+    static func begin(_ model: WindowTabModel) { stack.append(model) }
+    static func end() { _ = stack.popLast() }
+
+    static func isUpdating(_ model: WindowTabModel) -> Bool {
+        stack.contains { $0 === model }
+    }
+}
+
 struct WindowChrome: NSViewRepresentable {
     var title: String
     var appearance: NSAppearance?
@@ -12,27 +27,48 @@ struct WindowChrome: NSViewRepresentable {
 
     func makeNSView(context: Context) -> NSView {
         let view = ChromeProbe()
-        view.onWindow = { [weak coordinator = context.coordinator] window in
-            coordinator?.apply(window)
+        view.onWindow = { [weak coordinator = context.coordinator, weak view] _ in
+            guard let view else { return }
+            coordinator?.scheduleApply(of: view)
         }
         context.coordinator.parent = self
         return view
     }
 
     func updateNSView(_ nsView: NSView, context: Context) {
+        // SwiftUI is mid-update here. Applying now publishes `items` and mutates
+        // the window (title, opacity, appearance, tab bar) from inside the update (#128).
+        WindowChromeUpdate.begin(model)
+        defer { WindowChromeUpdate.end() }
         context.coordinator.parent = self
-        if let window = nsView.window {
-            context.coordinator.apply(window)
-        }
+        context.coordinator.scheduleApply(of: nsView)
     }
 
+    @MainActor
     final class Coordinator {
         var parent: WindowChrome?
         private var appliedTitle: String?
         private var appliedAppearance: String?
-        @MainActor
+        /// One apply per turn, using whatever `parent` is by then.
+        private var applyPending = false
+
+        /// Hop to the next main-queue turn. A `Task` still runs inside SwiftUI's update.
+        func scheduleApply(of view: NSView) {
+            guard !applyPending else { return }
+            applyPending = true
+            DispatchQueue.main.async { [weak self, weak view] in
+                guard let self else { return }
+                self.applyPending = false
+                guard let view, let window = view.window else { return }
+                self.apply(window)
+            }
+        }
+
         func apply(_ window: NSWindow) {
             guard let parent else { return }
+            if WindowChromeUpdate.isUpdating(parent.model) {
+                parent.model.noteWindowMutationDuringViewUpdate()
+            }
             if appliedTitle != parent.title {
                 appliedTitle = parent.title
                 window.title = parent.title
@@ -60,8 +96,8 @@ private final class ChromeProbe: NSView {
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
         guard let window else { return }
-        let callback = onWindow
-        Task { @MainActor in callback?(window) }
+        // Scheduling only. Applying here lays the hosting view out reentrantly (#128).
+        onWindow?(window)
     }
 }
 #endif

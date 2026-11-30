@@ -109,6 +109,14 @@ final class WindowTabModel: ObservableObject {
 
     /// How many times `refresh` has run; a test proves the model goes quiet when idle.
     private(set) var refreshCount = 0
+    /// `items` assignments while this model's `WindowChrome` was inside a view update (#128).
+    private(set) var itemAssignmentsDuringViewUpdate = 0
+    /// Window title, opacity, appearance, or tab-bar changes from that same update.
+    private(set) var windowMutationsDuringViewUpdate = 0
+
+    func noteWindowMutationDuringViewUpdate() {
+        windowMutationsDuringViewUpdate += 1
+    }
 
     func refresh() {
         // Title and scratch-save tasks call this with no pool of their own.
@@ -135,7 +143,12 @@ final class WindowTabModel: ObservableObject {
                     isSelected: candidate === selected
                 )
             }
-            if next != items { items = next }
+            if next != items {
+                #if DEBUG
+                if WindowChromeUpdate.isUpdating(self) { itemAssignmentsDuringViewUpdate += 1 }
+                #endif
+                items = next
+            }
         }
     }
 
