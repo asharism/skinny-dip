@@ -46,10 +46,12 @@ final class WindowTabModel: ObservableObject {
             // `WindowChrome.updateNSView` when a saved file replaces a blank Tab.
             // A `Task` that touched the window would leave it in the thread's root
             // pool (#123). Publishing the strip here re-enters SwiftUI mid-update.
+            // `noteWindowClosing` reads the document before this returns: a later
+            // turn can find a different document at the same address (#124).
             NotificationCenter.default.addObserver(forName: NSWindow.willCloseNotification, object: window, queue: .main) { [weak self] note in
                 guard let closing = note.object as? NSWindow else { return }
                 MainActor.assumeIsolated {
-                    ScratchSession.shared.windowWillClose(closing)
+                    ScratchSession.shared.noteWindowClosing(closing)
                     DispatchQueue.main.async { [weak self] in
                         self?.refresh()
                     }

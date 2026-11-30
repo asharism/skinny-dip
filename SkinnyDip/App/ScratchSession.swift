@@ -237,14 +237,16 @@ final class ScratchSession: ObservableObject {
         // clearing the change count drops the edit when that write fails.
     }
 
-    /// Records the close on the next turn, after AppKit has finished this one.
+    /// Cancels this window's saved-file autosave while its document is still the
+    /// one closing, then settles the scratch maps. Publications wait until this
+    /// returns and do not retain the window: a task that captured it would leave
+    /// the window in the thread's root pool, and a later turn can find a different
+    /// document at the same address (#123, #124).
     func noteWindowClosing(_ window: NSWindow) {
         if let document = window.windowController?.document as? NSDocument {
             autosaveTasks.removeValue(forKey: ObjectIdentifier(document))?.cancel()
         }
-        Task { @MainActor in
-            self.windowWillClose(window)
-        }
+        windowWillClose(window)
     }
 
     func windowWillClose(_ window: NSWindow) {
