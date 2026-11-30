@@ -90,7 +90,7 @@ extension MenuRoutingTests {
             ("Duplicate Line Up", up, [.option, .shift], #selector(NativeEditorTextView.duplicateLinesUp(_:))),
             ("Duplicate Line Down", down, [.option, .shift], #selector(NativeEditorTextView.duplicateLinesDown(_:))),
             ("Delete Line", "k", [.command, .shift], #selector(NativeEditorTextView.deleteLines(_:))),
-            ("Select Line", "l", .command, #selector(NSResponder.selectLine(_:))),
+            // Select Line (⌘L) moved to the Selection menu (#117).
         ]
         for (title, key, modifiers, action) in expected {
             let item = try #require(menu.items.first { $0.title == title }, "\(title)")

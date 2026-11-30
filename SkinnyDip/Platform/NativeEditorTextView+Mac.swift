@@ -11,6 +11,15 @@ final class NativeEditorTextView: NSTextView, EditorResponder {
     /// Tests point this at a private pasteboard.
     var pasteboard: NSPasteboard = .general
 
+    /// Occurrence session (#117): the term, its matching mode, and the order
+    /// ⌘D added selections (the last is primary). Selections themselves live
+    /// in AppKit's `selectedRanges`.
+    var occurrenceTerm: String?
+    var occurrenceWholeWord = false
+    var occurrenceAdded: [NSRange] = []
+    /// True while the session sets selections itself: no session reset.
+    var occurrenceApplying = false
+
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
         guard let window else { return }
@@ -135,6 +144,7 @@ final class NativeEditorTextView: NSTextView, EditorResponder {
         case EditorResponders.redoSelector:
             return undoManager?.canRedo ?? false
         default:
+            if let action = item.action, let valid = validatesOccurrenceItem(action) { return valid }
             return super.validateUserInterfaceItem(item)
         }
     }

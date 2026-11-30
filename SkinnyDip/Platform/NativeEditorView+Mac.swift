@@ -219,6 +219,8 @@ struct NativeEditorView: NSViewRepresentable {
 
         func textDidChange(_ notification: Notification) {
             guard let textView else { return }
+            // A text edit invalidates the occurrence session's term and ranges.
+            textView.occurrenceSessionEndedByExternalSelection()
             linesDidChange()
             refreshCurrentLine()
             highlighter?.textDidChange()

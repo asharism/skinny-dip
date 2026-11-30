@@ -56,6 +56,8 @@ struct DriveStepResult: Codable, Equatable {
     var note: String?
     var text: String?
     var selection: [Int]?
+    /// Every selected range, as [location, length] pairs (Multi-Selection).
+    var selections: [[Int]]?
     var keyWindow: Bool?
     var firstResponder: String?
 }
@@ -174,6 +176,7 @@ final class DriveExecutor {
             record.text = textView.string
             let range = textView.selectedRange()
             record.selection = [range.location, range.length]
+            record.selections = textView.selectedRanges.map { [$0.rangeValue.location, $0.rangeValue.length] }
         }
     }
 

@@ -44,8 +44,7 @@ struct FormatCommands: Commands {
                 .keyboardShortcut(.downArrow, modifiers: [.option, .shift])
             Button("Delete Line") { send(#selector(NativeEditorTextView.deleteLines(_:))) }
                 .keyboardShortcut("k", modifiers: [.command, .shift])
-            Button("Select Line") { send(#selector(NSResponder.selectLine(_:))) }
-                .keyboardShortcut("l")
+            // Select Line (⌘L) moved to the Selection menu (#117).
         }
     }
 
