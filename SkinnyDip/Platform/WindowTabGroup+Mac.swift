@@ -37,10 +37,10 @@ final class WindowTabModel: ObservableObject {
         observers.forEach { NotificationCenter.default.removeObserver($0) }
         observers = [
             NotificationCenter.default.addObserver(forName: NSWindow.didBecomeKeyNotification, object: nil, queue: .main) { [weak self] _ in
-                Task { @MainActor in self?.refreshDrainingPool() }
+                Task { @MainActor in self?.refresh() }
             },
             NotificationCenter.default.addObserver(forName: .tabsDidChange, object: nil, queue: .main) { [weak self] _ in
-                Task { @MainActor in self?.refreshDrainingPool() }
+                Task { @MainActor in self?.refresh() }
             },
             // Runs inside `performClose`, which can itself run inside
             // `WindowChrome.updateNSView` when a saved file replaces a blank Tab.
@@ -85,13 +85,6 @@ final class WindowTabModel: ObservableObject {
         }
     }
 
-    /// `refresh` from a Swift task. The task has no pool of its own, so AppKit's
-    /// autoreleases would stick in the thread's root pool and keep a closed
-    /// window alive (#123).
-    private func refreshDrainingPool() {
-        autoreleasepool { refresh() }
-    }
-
     private var groupChangePending = false
     /// True while `refresh` itself is hiding the system tab bar.
     private static var isHidingTabBar = false
@@ -116,27 +109,32 @@ final class WindowTabModel: ObservableObject {
     private(set) var refreshCount = 0
 
     func refresh() {
-        guard let window else { return }
-        refreshCount += 1
-        if window.tabGroup?.isTabBarVisible == true {
-            Self.isHidingTabBar = true
-            window.toggleTabBar(nil)
-            Self.isHidingTabBar = false
+        // Title and scratch-save tasks call this with no pool of their own.
+        // The tab group's window list is autoreleased; without a pool here those
+        // windows stay alive after close (#123).
+        autoreleasepool {
+            guard let window else { return }
+            refreshCount += 1
+            if window.tabGroup?.isTabBarVisible == true {
+                Self.isHidingTabBar = true
+                window.toggleTabBar(nil)
+                Self.isHidingTabBar = false
+            }
+            let windows = window.tabGroup?.windows ?? [window]
+            let selected = window.tabGroup?.selectedWindow ?? window
+            let next = windows.map { candidate in
+                let document = candidate.windowController?.document as? NSDocument
+                let edited = (document?.isDocumentEdited ?? false) || ScratchSession.shared.isUnflushed(candidate)
+                let title = candidate.title.isEmpty ? "Untitled" : candidate.title
+                return Item(
+                    id: ObjectIdentifier(candidate),
+                    title: title,
+                    isEdited: edited,
+                    isSelected: candidate === selected
+                )
+            }
+            if next != items { items = next }
         }
-        let windows = window.tabGroup?.windows ?? [window]
-        let selected = window.tabGroup?.selectedWindow ?? window
-        let next = windows.map { candidate in
-            let document = candidate.windowController?.document as? NSDocument
-            let edited = (document?.isDocumentEdited ?? false) || ScratchSession.shared.isUnflushed(candidate)
-            let title = candidate.title.isEmpty ? "Untitled" : candidate.title
-            return Item(
-                id: ObjectIdentifier(candidate),
-                title: title,
-                isEdited: edited,
-                isSelected: candidate === selected
-            )
-        }
-        if next != items { items = next }
     }
 
     func select(_ id: ObjectIdentifier) {

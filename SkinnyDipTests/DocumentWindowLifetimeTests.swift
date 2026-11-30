@@ -10,13 +10,36 @@ import XCTest
 ///
 /// The close runs inside an autorelease pool that pops before the check.
 /// AppKit autoreleases the window onto that pool; checking first still sees it.
+/// An edit's spell checking lets go of the text view on a later turn, same
+/// bound as `tabCloseReleasesTextView`. Preview is forced on so a host with
+/// "Show Preview in new documents" off still builds a `PreviewWebView`.
 final class DocumentWindowLifetimeTests: XCTestCase {
     @MainActor
     func testClosingADocumentWindowReleasesTheEditorAndPreview() {
+        let defaults = UserDefaults.standard
+        let key = PreviewVisibility.inNewDocuments
+        let previous = defaults.object(forKey: key)
+        defaults.set(true, forKey: key)
+        defer {
+            if let previous {
+                defaults.set(previous, forKey: key)
+            } else {
+                defaults.removeObject(forKey: key)
+            }
+        }
         let held = HeldViews()
         autoreleasepool { closeNewDocument(held) }
-        let detail = autoreleasepool { held.snapshot() }
-        XCTAssertEqual(detail, "gone", detail)
+        // Same bound as tabCloseReleasesTextView: spell checking lets go on a
+        // later turn, after the close's own pool has popped.
+        let settled = expectation(description: "settled")
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3) { settled.fulfill() }
+        wait(for: [settled], timeout: 4)
+        let gone = autoreleasepool { () -> (Bool, Bool, Bool) in
+            (held.window == nil, held.editor == nil, held.preview == nil)
+        }
+        XCTAssertTrue(gone.0, "window is still alive")
+        XCTAssertTrue(gone.1, "editor is still alive")
+        XCTAssertTrue(gone.2, "preview is still alive")
     }
 
     @MainActor
@@ -56,6 +79,32 @@ final class DocumentWindowLifetimeTests: XCTestCase {
         wait(for: [ready], timeout: 5)
         XCTAssertTrue(opened, "new document did not open a window with an editor and Preview")
 
+        let typed = expectation(description: "typed")
+        DispatchQueue.main.async {
+            autoreleasepool {
+                held.editor?.insertText("Hello edited tab", replacementRange: NSRange(location: 0, length: 0))
+            }
+            typed.fulfill()
+        }
+        wait(for: [typed], timeout: 2)
+        // The editor publishes the text after 200ms. The title task then refreshes
+        // the strip at 300ms, and the scratch-save task refreshes it again at 1s.
+        let refreshed = expectation(description: "refreshed")
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
+            refreshed.fulfill()
+        }
+        wait(for: [refreshed], timeout: 3)
+        var editorHoldsTheEdit = false
+        let sawEdit = expectation(description: "saw edit")
+        DispatchQueue.main.async {
+            editorHoldsTheEdit = autoreleasepool {
+                held.editor?.string.contains("Hello edited tab") == true
+            }
+            sawEdit.fulfill()
+        }
+        wait(for: [sawEdit], timeout: 2)
+        XCTAssertTrue(editorHoldsTheEdit, "the edit never reached the editor")
+
         let closed = expectation(description: "closed")
         DispatchQueue.main.async {
             autoreleasepool { held.window?.performClose(nil) }
@@ -85,31 +134,51 @@ struct BlankScratchReplacementTests {
         try "opened file\n".write(to: url, atomically: true, encoding: .utf8)
         defer { try? FileManager.default.removeItem(at: url) }
 
-        let hits = PublicationCount()
-        let sessionSink = ScratchSession.shared.objectWillChange.sink { hits.value += 1 }
-        let modelSink = model.objectWillChange.sink { hits.value += 1 }
-        _ = (sessionSink, modelSink)
+        await nextTurn {
+            blank.makeKeyAndOrderFront(nil)
+            blank.tabGroup?.selectedWindow = blank
+        }
 
-        let inline = await withCheckedContinuation { (continuation: CheckedContinuation<Int, Never>) in
+        let result = await withCheckedContinuation { (continuation: CheckedContinuation<ReplacementResult, Never>) in
             NSDocumentController.shared.openDocument(withContentsOf: url, display: true) { document, _, _ in
                 MainActor.assumeIsolated {
-                    let opened = document?.windowControllers.first?.window
+                    guard let opened = document?.windowControllers.first?.window else {
+                        continuation.resume(returning: ReplacementResult(
+                            opened: false, measured: false, inline: 0, blankLeftTheGroup: false, fileURLMatches: false
+                        ))
+                        return
+                    }
+                    let blankWasOpen = autoreleasepool { blank.windowController != nil }
+                    let hits = PublicationCount()
+                    let sessionSink = ScratchSession.shared.objectWillChange.sink { hits.value += 1 }
+                    let modelSink = model.objectWillChange.sink { hits.value += 1 }
                     hits.value = 0
-                    if let opened {
+                    if blankWasOpen {
                         DocumentTabs.adoptIfNeeded(opened)
-                    } else if blank.isVisible {
-                        blank.closeDocumentWindow()
                     }
                     let during = hits.value
+                    let left = blank.leftTheTabGroup(of: opened)
+                    let matches = autoreleasepool {
+                        (opened.windowController?.document as? NSDocument)?.fileURL?.path == url.path
+                    }
+                    _ = (sessionSink, modelSink)
                     DispatchQueue.main.async {
-                        continuation.resume(returning: during)
+                        continuation.resume(returning: ReplacementResult(
+                            opened: true,
+                            measured: blankWasOpen,
+                            inline: during,
+                            blankLeftTheGroup: left,
+                            fileURLMatches: matches
+                        ))
                     }
                 }
             }
         }
-        #expect(inline == 0)
-        await nextTurn {}
-        #expect(blank.windowController == nil || blank.isVisible == false)
+        #expect(result.opened, "the saved file did not open")
+        #expect(result.measured, "the blank Tab was replaced before publications could be measured")
+        #expect(result.inline == 0)
+        #expect(result.fileURLMatches)
+        #expect(result.blankLeftTheGroup, "the blank Tab is still in the group")
     }
 
     private func blankScratchWindow() async throws -> NSWindow {
@@ -165,16 +234,24 @@ private final class HeldViews {
         if editor == nil { editor = first(NativeEditorTextView.self, in: window) }
         if preview == nil { preview = first(PreviewWebView.self, in: window) }
     }
+}
 
-    func snapshot() -> String {
+private struct ReplacementResult: Sendable {
+    var opened: Bool
+    var measured: Bool
+    var inline: Int
+    var blankLeftTheGroup: Bool
+    var fileURLMatches: Bool
+}
+
+private extension NSWindow {
+    /// Closed and no longer a member of `other`'s tab group or its own. A Tab
+    /// that was only hidden is still in the group.
+    func leftTheTabGroup(of other: NSWindow) -> Bool {
         autoreleasepool {
-            guard let window else { return "gone" }
-            let document = window.windowController?.document as? NSDocument
-            let ours = document.map(ObjectIdentifier.init)
-            let stillListed = ours.map { id in
-                NSDocumentController.shared.documents.contains { ObjectIdentifier($0) == id }
-            }
-            return "visible=\(window.isVisible) releasedWhenClosed=\(window.isReleasedWhenClosed) controller=\(window.windowController != nil) content=\(window.contentView != nil) edited=\(document?.isDocumentEdited as Any) listedDoc=\(stillListed as Any) docs=\(NSDocumentController.shared.documents.count)"
+            let inOpened = other.tabGroup?.windows.contains { $0 === self } == true
+            let inOwn = tabGroup?.windows.contains { $0 === self } == true
+            return windowController == nil && !inOpened && !inOwn
         }
     }
 }
