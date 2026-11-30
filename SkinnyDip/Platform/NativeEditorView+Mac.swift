@@ -240,6 +240,29 @@ struct NativeEditorView: NSViewRepresentable {
             multiSuppressAppKitUndo ? nil : undoManager
         }
 
+        /// Pushes a local edit into the document binding immediately. Quit cannot
+        /// wait out the debounce, or the last keystrokes never reach the file.
+        /// A binding that moved without a pending edit is an external reload the
+        /// text view has not drawn yet; copying the view back would drop it.
+        func flushPendingEdit() {
+            let hadPending = isBindingSyncPending
+            debounceTask?.cancel()
+            isBindingSyncPending = false
+            guard hadPending, let textView else { return }
+            let newText = textView.string
+            lastEditorText = newText
+            // An undo that lands before the debounce leaves the binding as it was.
+            // Marking that schedules an autosave of a file that did not change.
+            guard parent.text != newText else { return }
+            parent.text = newText
+            ScratchSession.shared.noteCommittedEdit(in: textView.window)
+        }
+
+        /// The document binding changed from outside the text view (a reload).
+        func replaceBindingFromOutside(_ text: String) {
+            parent.text = text
+        }
+
         func textDidChange(_ notification: Notification) {
             guard let textView else { return }
             // A text edit invalidates the occurrence session's term and ranges.
@@ -266,9 +289,15 @@ struct NativeEditorView: NSViewRepresentable {
                 try? await Task.sleep(nanoseconds: NativeEditorView.editDebounceNanoseconds)
                 guard !Task.isCancelled, let self else { return }
                 self.isBindingSyncPending = false
-                if self.parent.text != newText {
-                    self.parent.text = newText
-                }
+                guard let textView = self.textView else { return }
+                // Read the view, not the text captured when this edit started. An
+                // undo before the debounce leaves that capture stale and the
+                // binding already holding the restored text.
+                let current = textView.string
+                self.lastEditorText = current
+                guard self.parent.text != current else { return }
+                self.parent.text = current
+                ScratchSession.shared.noteCommittedEdit(in: textView.window)
             }
         }
 

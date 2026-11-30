@@ -30,6 +30,9 @@ struct ContentView: View {
     @State private var wordTask: Task<Void, Never>?
     @State private var titleTask: Task<Void, Never>?
     @State private var scratchTask: Task<Void, Never>?
+    /// Bumped when a Tab's edited state may have changed without a text edit,
+    /// so the footer rereads `isDocumentEdited` after an autosave.
+    @State private var saveStateEpoch = 0
     // Per Tab: seeded from Settings › General, toggled only in this Tab.
     @State private var showPreview = PreviewVisibility.initial()
     @AppStorage("previewLeadingFraction") private var previewLeadingFraction: Double = 0.5
@@ -147,6 +150,12 @@ struct ContentView: View {
             guard let window, note.object as? NSWindow === window else { return }
             showPreview.toggle()
         }
+        .onReceive(NotificationCenter.default.publisher(for: .adoptScratchDocument)) { note in
+            guard let host = note.object as? NSWindow, host === window else { return }
+            guard let id = note.userInfo?["id"] as? UUID else { return }
+            document.scratchID = id
+            window?.isRestorable = false
+        }
         .onReceive(NotificationCenter.default.publisher(for: .duplicateDocument)) { _ in
             guard window?.isKeyWindow == true else { return }
             guard let window else { return }
@@ -165,6 +174,9 @@ struct ContentView: View {
         .onReceive(NotificationCenter.default.publisher(for: .selectTab)) { note in
             guard window?.isKeyWindow == true, let number = note.object as? Int else { return }
             tabs.selectIndex(number)
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .tabsDidChange)) { _ in
+            saveStateEpoch += 1
         }
     }
 
@@ -428,6 +440,7 @@ struct ContentView: View {
     }
 
     private var saveState: String {
+        _ = saveStateEpoch
         guard isUserFile(fileURL) else { return "Not saved" }
         let edited = (window?.windowController?.document as? NSDocument)?.isDocumentEdited ?? false
         return edited ? "Edited" : "Saved"
@@ -489,8 +502,7 @@ struct ContentView: View {
     }
 
     private func isUserFile(_ url: URL?) -> Bool {
-        guard let url else { return false }
-        if url.path.contains("/Scratch/") { return false }
+        guard let url, !ScratchSession.shared.isScratchFile(url) else { return false }
         if let document = window?.windowController?.document as? NSDocument, document.isDraft { return false }
         return true
     }
@@ -510,19 +522,26 @@ struct ContentView: View {
     }
 
     private func noteScratchEdit() {
+        let scratchID = scratchIDForEdit()
+        if document.scratchID == nil, let scratchID {
+            document.scratchID = scratchID
+        }
         ScratchSession.shared.noteText(
-            scratchID: document.scratchID,
+            scratchID: scratchID,
             window: window,
             text: document.source,
             suggested: computedTitle(),
             fileName: isUserFile(fileURL) ? fileURL?.lastPathComponent : nil
         )
-        guard let id = document.scratchID else { return }
+        guard let id = scratchID else { return }
         clearEdited()
         scratchTask?.cancel()
         scratchTask = Task { @MainActor in
             try? await Task.sleep(nanoseconds: 1_000_000_000)
             guard !Task.isCancelled else { return }
+            // Quit's `saveAll` is the write for this document. A clear here
+            // would undo a failed quit save while another tab's autosave runs.
+            guard !ScratchSession.shared.isTerminating else { return }
             ScratchSession.shared.flush(id: id)
             clearEdited()
             tabs.refresh()
@@ -553,11 +572,24 @@ struct ContentView: View {
         tabs.refresh()
     }
 
+    /// The in-memory scratch for this Tab. A recovered draft is registered on
+    /// the window before the document binding hears about it.
+    private func scratchIDForEdit() -> UUID? {
+        if let id = document.scratchID { return id }
+        guard let nsDocument = window?.windowController?.document as? NSDocument else { return nil }
+        return ScratchSession.shared.scratchID(for: nsDocument)
+    }
+
     private func clearEdited() {
+        // Only an untitled document, and never during quit. A draft of a real
+        // file is still edited until quit writes it; clearing that flag first
+        // drops the edit. A failed scratch write has to stay dirty too.
+        guard let document = window?.windowController?.document as? NSDocument else { return }
+        ScratchSession.shared.clearUntitledEdits(of: document)
         let window = window
         DispatchQueue.main.async {
-            guard let document = window?.windowController?.document as? NSDocument, document.fileURL == nil || document.isDraft else { return }
-            document.updateChangeCount(.changeCleared)
+            guard let document = window?.windowController?.document as? NSDocument else { return }
+            ScratchSession.shared.clearUntitledEdits(of: document)
         }
     }
 

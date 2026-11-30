@@ -44,9 +44,11 @@ final class WindowTabModel: ObservableObject {
             },
             NotificationCenter.default.addObserver(forName: NSWindow.willCloseNotification, object: window, queue: .main) { [weak self] note in
                 guard let closing = note.object as? NSWindow else { return }
-                Task { @MainActor in
-                    ScratchSession.shared.windowWillClose(closing)
-                    self?.refresh()
+                // Capture the document before this returns. A later turn can find
+                // a different document at the same address.
+                MainActor.assumeIsolated {
+                    ScratchSession.shared.noteWindowClosing(closing)
+                    Task { @MainActor in self?.refresh() }
                 }
             },
         ]

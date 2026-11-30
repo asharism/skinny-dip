@@ -9,6 +9,7 @@ private final class SkinnyDipAppDelegate: NSObject, NSApplicationDelegate {
     private var didFinishLaunch = false
     /// Launched by opening files (Finder, Dock, `open`): no empty Tab beside them.
     private var openedFilesAtLaunch = false
+    private var launchURLs: [URL] = []
     /// The launch Untitled waits for both: AppKit restores windows after launch
     /// finishes when there is state to restore, and before it when there is none.
     private var didLaunch = false
@@ -32,7 +33,14 @@ private final class SkinnyDipAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        ScratchSession.shared.terminate()
+        let reply = ScratchSession.shared.terminate()
+        // A cancel reply never reaches the document review. `.terminateLater` stays
+        // terminating until `reply(toApplicationShouldTerminate:)`; that reply is
+        // not used. A review the user cancels returns from `NSApplication.terminate`.
+        if reply == .terminateCancel {
+            ScratchSession.shared.resumeAfterCancelledQuit()
+        }
+        return reply
     }
 
     func applicationWillFinishLaunching(_ notification: Notification) {
@@ -82,6 +90,11 @@ private final class SkinnyDipAppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         ScratchSession.shared.openRestoredDocuments()
+        let urls = launchURLs
+        launchURLs = []
+        for url in urls {
+            Self.show(url)
+        }
         didLaunch = true
         openUntitledIfNothingOpened()
         // AppKit posts this whether or not it restored anything; a fallback in case it doesn't.
@@ -108,9 +121,25 @@ private final class SkinnyDipAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func application(_ application: NSApplication, open urls: [URL]) {
-        if !didFinishLaunch { openedFilesAtLaunch = true }
+        if !didFinishLaunch {
+            openedFilesAtLaunch = true
+            launchURLs.append(contentsOf: urls)
+        }
         for url in urls {
             _ = url.startAccessingSecurityScopedResource()
+            if didFinishLaunch { Self.show(url) }
+        }
+    }
+
+    /// The file from `open` is the document the user asked for. Restored Scratch
+    /// Documents must not stay in front of it.
+    private static func show(_ url: URL) {
+        if let open = NSDocumentController.shared.document(for: url) {
+            open.windowControllers.first?.window?.makeKeyAndOrderFront(nil)
+            return
+        }
+        NSDocumentController.shared.openDocument(withContentsOf: url, display: true) { document, _, _ in
+            document?.windowControllers.first?.window?.makeKeyAndOrderFront(nil)
         }
     }
 }

@@ -37,7 +37,7 @@ public enum ScratchStoreError: Error, Equatable {
 /// Recently Closed under `<root>/Closed/`. The root and the clock are injected
 /// so tests use a temporary directory. Writes are atomic.
 public final class ScratchStore: @unchecked Sendable {
-    private let root: URL
+    public let root: URL
     private let now: @Sendable () -> Date
     private let lock = NSLock()
     private let encoder: JSONEncoder
