@@ -156,35 +156,27 @@ struct NativeEditorView: NSViewRepresentable {
             debounceTask?.cancel()
             highlighter?.cancel()
             highlighter = nil
-            // The find-bar finder outlives the text view unless it is cancelled
-            // and detached first. Find stays enabled for the view's life.
+            // The find bar's finder outlives the text view unless the bar is
+            // hidden and find support is turned off first. Find stays enabled
+            // for the view's life.
             releaseFindSupport()
             NotificationCenter.default.removeObserver(self)
             textView?.delegate = nil
             textView?.editorCoordinator = nil
         }
 
-        /// Hide the find bar and break the finder's links to the text view and
-        /// scroll view so neither it nor its indicator stays scheduled.
+        /// Hide the find bar and turn find support off so the text view's
+        /// finder and its indicator are released with the view.
         private func releaseFindSupport() {
             guard let textView else { return }
-            let selector = NSSelectorFromString("_textViewFinder")
-            let finder = textView.responds(to: selector)
-                ? textView.perform(selector)?.takeUnretainedValue() as? NSTextFinder
-                : nil
-            finder?.cancelFindIndicator()
             let hide = NSMenuItem()
             hide.tag = Int(NSTextFinder.Action.hideFindInterface.rawValue)
             textView.performFindPanelAction(hide)
-            finder?.performAction(.hideFindInterface)
-            finder?.isIncrementalSearchingEnabled = false
             textView.isIncrementalSearchingEnabled = false
-            let container: (any NSTextFinderBarContainer)? = finder?.findBarContainer ?? textView.enclosingScrollView
-            finder?.findBarContainer = nil
-            finder?.setValue(nil, forKey: "client")
             textView.usesFindBar = false
-            container?.isFindBarVisible = false
-            container?.findBarView = nil
+            let scrollView = textView.enclosingScrollView
+            scrollView?.isFindBarVisible = false
+            scrollView?.findBarView = nil
         }
 
         func highlightNow() {

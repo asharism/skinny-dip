@@ -58,7 +58,59 @@ struct FindEditorTests {
             container.findBarView = nil
         }
         finder.findBarContainer = nil
-        finder.setValue(nil, forKey: "client")
+        finder.client = nil
+    }
+
+    @Test func teardownFreesTheTextView() async throws {
+        let released = try textViewAfterTeardown(showFindBar: false)
+        #expect(await waitUntilReleased(released))
+    }
+
+    @Test func teardownFreesTheTextViewAfterTheFindBarWasShown() async throws {
+        let released = try textViewAfterTeardown(showFindBar: true)
+        #expect(await waitUntilReleased(released))
+    }
+
+    /// Holds only a weak reference. The text view's last strong references
+    /// live inside `textViewAfterTeardown` and are gone before this returns.
+    private final class ReleasedEditor {
+        weak var textView: NativeEditorTextView?
+    }
+
+    private func textViewAfterTeardown(showFindBar: Bool) throws -> ReleasedEditor {
+        let released = ReleasedEditor()
+        try autoreleasepool {
+            let harness = NativeEditorHarness(text: "cat cat")
+            let editor = try harness.focus()
+            released.textView = editor
+            if showFindBar {
+                let item = NSMenuItem(title: "Find…", action: NSSelectorFromString("performFindPanelAction:"), keyEquivalent: "")
+                item.tag = Int(NSTextFinder.Action.showFindInterface.rawValue)
+                editor.performFindPanelAction(item)
+                let shown = Date(timeIntervalSinceNow: 0.5)
+                while editor.enclosingScrollView?.isFindBarVisible != true, Date() < shown {
+                    RunLoop.current.run(mode: .default, before: Date(timeIntervalSinceNow: 0.01))
+                }
+                #expect(editor.enclosingScrollView?.isFindBarVisible == true)
+            }
+            harness.teardown()
+        }
+        return released
+    }
+
+    /// AppKit drops the text view on a later main-queue pass (spell checking),
+    /// same bound as `tabCloseReleasesTextView`. The weak load stays inside
+    /// `isReleased`, so this wait does not keep the view alive.
+    private func waitUntilReleased(_ released: ReleasedEditor) async -> Bool {
+        let deadline = Date().addingTimeInterval(4)
+        while !isReleased(released), Date() < deadline {
+            try? await Task.sleep(nanoseconds: 20_000_000)
+        }
+        return isReleased(released)
+    }
+
+    private func isReleased(_ released: ReleasedEditor) -> Bool {
+        released.textView == nil
     }
 
     @Test func findBarSelectAllGivesEveryMatch() throws {
