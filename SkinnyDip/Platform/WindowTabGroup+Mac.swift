@@ -42,13 +42,19 @@ final class WindowTabModel: ObservableObject {
             NotificationCenter.default.addObserver(forName: .tabsDidChange, object: nil, queue: .main) { [weak self] _ in
                 Task { @MainActor in self?.refresh() }
             },
+            // Runs inside `performClose`, which can itself run inside
+            // `WindowChrome.updateNSView` when a saved file replaces a blank Tab.
+            // A `Task` that touched the window would leave it in the thread's root
+            // pool (#123). Publishing the strip here re-enters SwiftUI mid-update.
+            // `noteWindowClosing` reads the document before this returns: a later
+            // turn can find a different document at the same address (#124).
             NotificationCenter.default.addObserver(forName: NSWindow.willCloseNotification, object: window, queue: .main) { [weak self] note in
                 guard let closing = note.object as? NSWindow else { return }
-                // Capture the document before this returns. A later turn can find
-                // a different document at the same address.
                 MainActor.assumeIsolated {
                     ScratchSession.shared.noteWindowClosing(closing)
-                    Task { @MainActor in self?.refresh() }
+                    DispatchQueue.main.async { [weak self] in
+                        self?.refresh()
+                    }
                 }
             },
         ]
@@ -61,20 +67,22 @@ final class WindowTabModel: ObservableObject {
         groupWatch = [
             window.observe(\.tabGroup, options: [.new]) { [weak self] _, _ in
                 Task { @MainActor in
-                    self?.watchGroup()
-                    self?.groupChanged()
+                    autoreleasepool {
+                        self?.watchGroup()
+                        self?.groupChanged()
+                    }
                 }
             },
         ]
         if let group = window.tabGroup {
             groupWatch.append(group.observe(\.windows, options: [.new]) { [weak self] _, _ in
-                Task { @MainActor in self?.groupChanged() }
+                Task { @MainActor in autoreleasepool { self?.groupChanged() } }
             })
             groupWatch.append(group.observe(\.isTabBarVisible, options: [.new]) { [weak self] group, _ in
                 // Our own `toggleTabBar` reports the bar visible again from inside the call.
                 // Reacting to that toggled again forever and pinned the main thread.
                 guard group.isTabBarVisible, !MainActor.assumeIsolated({ WindowTabModel.isHidingTabBar }) else { return }
-                Task { @MainActor in self?.groupChanged() }
+                Task { @MainActor in autoreleasepool { self?.groupChanged() } }
             })
         }
     }
@@ -103,27 +111,32 @@ final class WindowTabModel: ObservableObject {
     private(set) var refreshCount = 0
 
     func refresh() {
-        guard let window else { return }
-        refreshCount += 1
-        if window.tabGroup?.isTabBarVisible == true {
-            Self.isHidingTabBar = true
-            window.toggleTabBar(nil)
-            Self.isHidingTabBar = false
+        // Title and scratch-save tasks call this with no pool of their own.
+        // The tab group's window list is autoreleased; without a pool here those
+        // windows stay alive after close (#123).
+        autoreleasepool {
+            guard let window else { return }
+            refreshCount += 1
+            if window.tabGroup?.isTabBarVisible == true {
+                Self.isHidingTabBar = true
+                window.toggleTabBar(nil)
+                Self.isHidingTabBar = false
+            }
+            let windows = window.tabGroup?.windows ?? [window]
+            let selected = window.tabGroup?.selectedWindow ?? window
+            let next = windows.map { candidate in
+                let document = candidate.windowController?.document as? NSDocument
+                let edited = (document?.isDocumentEdited ?? false) || ScratchSession.shared.isUnflushed(candidate)
+                let title = candidate.title.isEmpty ? "Untitled" : candidate.title
+                return Item(
+                    id: ObjectIdentifier(candidate),
+                    title: title,
+                    isEdited: edited,
+                    isSelected: candidate === selected
+                )
+            }
+            if next != items { items = next }
         }
-        let windows = window.tabGroup?.windows ?? [window]
-        let selected = window.tabGroup?.selectedWindow ?? window
-        let next = windows.map { candidate in
-            let document = candidate.windowController?.document as? NSDocument
-            let edited = (document?.isDocumentEdited ?? false) || ScratchSession.shared.isUnflushed(candidate)
-            let title = candidate.title.isEmpty ? "Untitled" : candidate.title
-            return Item(
-                id: ObjectIdentifier(candidate),
-                title: title,
-                isEdited: edited,
-                isSelected: candidate === selected
-            )
-        }
-        if next != items { items = next }
     }
 
     func select(_ id: ObjectIdentifier) {

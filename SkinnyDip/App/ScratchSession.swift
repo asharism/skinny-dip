@@ -83,10 +83,15 @@ final class ScratchSession: ObservableObject {
         typealias PerformClose = @convention(c) (AnyObject, Selector, Any?) -> Void
         let perform = unsafeBitCast(original, to: PerformClose.self)
         let block: @convention(block) (NSWindow, Any?) -> Void = { window, sender in
-            if window.tabbingIdentifier == "SkinnyDipDocument" {
-                ScratchSession.shared.prepareForClose(window: window)
+            // `performClose` autoreleases the window onto the caller's pool. Drain
+            // that here so a close from outside the event loop does not leave those
+            // autoreleases in the thread's root pool (#123).
+            autoreleasepool {
+                if window.tabbingIdentifier == "SkinnyDipDocument" {
+                    ScratchSession.shared.prepareForClose(window: window)
+                }
+                perform(window, #selector(NSWindow.performClose(_:)), sender)
             }
-            perform(window, #selector(NSWindow.performClose(_:)), sender)
         }
         method_setImplementation(method, imp_implementationWithBlock(block))
     }
@@ -232,29 +237,40 @@ final class ScratchSession: ObservableObject {
         // clearing the change count drops the edit when that write fails.
     }
 
-    /// Records the close on the next turn, after AppKit has finished this one.
+    /// Cancels this window's saved-file autosave while its document is still the
+    /// one closing, then settles the scratch maps. Publications wait until this
+    /// returns and do not retain the window: a task that captured it would leave
+    /// the window in the thread's root pool, and a later turn can find a different
+    /// document at the same address (#123, #124).
     func noteWindowClosing(_ window: NSWindow) {
         if let document = window.windowController?.document as? NSDocument {
             autosaveTasks.removeValue(forKey: ObjectIdentifier(document))?.cancel()
         }
-        Task { @MainActor in
-            self.windowWillClose(window)
-        }
+        windowWillClose(window)
     }
 
     func windowWillClose(_ window: NSWindow) {
         let key = ObjectIdentifier(window)
-        defer {
-            openDocuments[key] = nil
-            preparedCloses.remove(key)
+        openDocuments[key] = nil
+        preparedCloses.remove(key)
+        // The maps and the scratch file have to be settled while the window
+        // still exists. `unflushed` and Recently Closed publish, so they wait
+        // until this call returns: a blank Tab replaced from a SwiftUI view
+        // update would otherwise publish re-entrantly (#123).
+        let id = scratchByWindow.removeValue(forKey: key)
+        let live = id.flatMap { lives.removeValue(forKey: $0) }
+        var movedToClosed = false
+        if let live, let id, !isTerminating, !live.text.isEmpty {
+            try? store.close(id: id)
+            movedToClosed = true
+        }
+        let hadScratch = id != nil && live != nil
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            if hadScratch, let id { self.unflushed.remove(id) }
+            if movedToClosed { self.refreshClosed() }
             NotificationCenter.default.post(name: .tabsDidChange, object: nil)
         }
-        guard let id = scratchByWindow.removeValue(forKey: key), let live = lives.removeValue(forKey: id) else { return }
-        if !isTerminating, !live.text.isEmpty {
-            try? store.close(id: id)
-            refreshClosed()
-        }
-        unflushed.remove(id)
     }
 
     /// Quit asked the delegate. The save itself already ran from `NSApplication.terminate`

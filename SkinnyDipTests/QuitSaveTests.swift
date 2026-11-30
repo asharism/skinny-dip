@@ -496,7 +496,17 @@ struct QuitSaveTests {
         #expect(flushed)
         let window = try #require(document.windowControllers.compactMap(\.window).first)
         ScratchSession.shared.windowWillClose(window)
-        #expect(ScratchSession.shared.recentlyClosed.contains { $0.id == scratchID })
+        // Recently Closed publishes on the next turn, so a close inside a view
+        // update does not re-enter SwiftUI (#123).
+        var moved = false
+        for _ in 0..<20 {
+            if ScratchSession.shared.recentlyClosed.contains(where: { $0.id == scratchID }) {
+                moved = true
+                break
+            }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        #expect(moved)
     }
 
     /// An empty recovered draft is registered in memory and not written. Typing

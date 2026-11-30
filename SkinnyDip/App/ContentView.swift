@@ -21,7 +21,7 @@ struct ContentView: View {
     @StateObject private var previewState = DocumentPreviewState()
     @StateObject private var editor = EditorController()
     @StateObject private var tabs = WindowTabModel()
-    @State private var window: NSWindow?
+    private var window: NSWindow? { windowAnchor.window }
     @State private var zoomed: CardKind?
     @State private var wordCount = 0
     @State private var displayTitle = DocumentTitle.untitled
@@ -33,6 +33,9 @@ struct ContentView: View {
     /// Bumped when a Tab's edited state may have changed without a text edit,
     /// so the footer rereads `isDocumentEdited` after an autosave.
     @State private var saveStateEpoch = 0
+    /// The shell view is owned by the window. Holding the window strongly here
+    /// keeps a closed window, its Preview, and a display link alive (#123).
+    @StateObject private var windowAnchor = WindowAnchor()
     // Per Tab: seeded from Settings › General, toggled only in this Tab.
     @State private var showPreview = PreviewVisibility.initial()
     @AppStorage("previewLeadingFraction") private var previewLeadingFraction: Double = 0.5
@@ -114,7 +117,7 @@ struct ContentView: View {
             appearance: windowAppearance,
             model: tabs,
             onWindow: { next in
-                if window !== next { window = next }
+                adoptWindow(next)
             }
         ))
         .onAppear {
@@ -145,7 +148,6 @@ struct ContentView: View {
             window?.isRestorable = true
             applyTitle(immediate: true)
         }
-        .onChange(of: window) { registerWindow() }
         .onReceive(NotificationCenter.default.publisher(for: .togglePreview)) { note in
             guard let window, note.object as? NSWindow === window else { return }
             showPreview.toggle()
@@ -557,6 +559,12 @@ struct ContentView: View {
         #endif
     }
 
+    private func adoptWindow(_ next: NSWindow) {
+        guard windowAnchor.window !== next else { return }
+        windowAnchor.window = next
+        registerWindow()
+    }
+
     private func registerWindow() {
         guard let window else { return }
         ScratchSession.shared.attach(
@@ -608,6 +616,12 @@ struct ContentView: View {
 }
 
 #if os(macOS)
+/// Weak on purpose: the view that owns this anchor is inside the window.
+@MainActor
+private final class WindowAnchor: ObservableObject {
+    weak var window: NSWindow?
+}
+
 extension Notification.Name {
     static let editorMenuWillOpen = Notification.Name("skinnyDipEditorMenuWillOpen")
 }
