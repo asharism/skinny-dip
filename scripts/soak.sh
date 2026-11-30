@@ -54,7 +54,7 @@ mkdir -p .build/soak
 stamp=$(date +%Y%m%d-%H%M%S)${label:+-$label}
 csv=.build/soak/$stamp.csv
 app="$derived/Build/Products/Release/Skinny.app"
-binary="$(cd "$(dirname "$app")" 2>/dev/null && pwd)/Skinny.app/Contents/MacOS/Skinny"
+binary=""
 container="$HOME/Library/Containers/$bundle_id/Data"
 log="$container/tmp/soak-$stamp.json"
 

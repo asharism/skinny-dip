@@ -11,6 +11,25 @@ final class NativeEditorTextView: NSTextView, EditorResponder {
     /// Tests point this at a private pasteboard.
     var pasteboard: NSPasteboard = .general
 
+    /// Spike #115: extra selections (UTF-16) held outside `selectedRanges`,
+    /// which drops empty ranges. The primary stays in `selectedRange`.
+    var spikeExtras: [NSRange] = [] {
+        didSet {
+            // An external clear (⌘A, a remote replace) ends any typing run;
+            // the spike's own applies keep the session through spikeApplying.
+            if spikeExtras.isEmpty, !spikeApplying { spikeBreakTyping() }
+            setNeedsDisplay(visibleRect)
+            spikeRefreshCarets()
+        }
+    }
+    /// The indicators the spike owns; AppKit's own subviews are never touched.
+    var spikeIndicators: [NSTextInsertionIndicator] = []
+    /// The open typing run, so consecutive keystrokes stay one undo step.
+    var spikeTypingSession: SpikeTypingSession?
+    /// True while the spike itself sets selections: no session break, no
+    /// selection-change side effects.
+    var spikeApplying = false
+
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
         guard let window else { return }
@@ -35,10 +54,12 @@ final class NativeEditorTextView: NSTextView, EditorResponder {
     }
 
     @objc func skinnyDipUndo(_ sender: Any?) {
+        spikeBreakTyping()
         undoManager?.undo()
     }
 
     @objc func skinnyDipRedo(_ sender: Any?) {
+        spikeBreakTyping()
         undoManager?.redo()
     }
 
@@ -60,9 +81,11 @@ final class NativeEditorTextView: NSTextView, EditorResponder {
     }
 
     private func insertAsOneUndoStep(_ text: String) {
+        spikeBreakTyping()
         breakUndoCoalescing()
         insertText(text, replacementRange: selectedRange())
         breakUndoCoalescing()
+        spikeBreakTyping()
     }
 
     // MARK: Copy

@@ -21,6 +21,8 @@ struct DriveStep: Codable, Equatable {
     var selector: String?
     var ms: Int?
     var path: String?
+    /// Spike #115: caret offsets for the `spikeCarets` step.
+    var locations: [Int]?
 }
 
 struct DriveScript: Codable, Equatable {
@@ -56,6 +58,8 @@ struct DriveStepResult: Codable, Equatable {
     var note: String?
     var text: String?
     var selection: [Int]?
+    /// Spike #115: the extra selections, as [location, length] pairs.
+    var extras: [[Int]]?
     var keyWindow: Bool?
     var firstResponder: String?
 }
@@ -174,13 +178,16 @@ final class DriveExecutor {
             record.text = textView.string
             let range = textView.selectedRange()
             record.selection = [range.location, range.length]
+            record.extras = textView.spikeExtras.map { [$0.location, $0.length] }
         }
     }
 
     private func focusEditor() throws {
         let (window, textView) = try editor()
         NSApp.activate(ignoringOtherApps: true)
+        if #available(macOS 14.0, *) { NSApp.activate() }
         window.makeKeyAndOrderFront(nil)
+        window.orderFrontRegardless()
         guard window.makeFirstResponder(textView) else { throw Failure("editor refused first responder") }
     }
 
@@ -199,6 +206,23 @@ final class DriveExecutor {
             let range = NSRange(location: location, length: length)
             guard NSMaxRange(range) <= (textView.string as NSString).length else { throw Failure("range outside the text") }
             textView.setSelectedRange(range)
+        case "spikeCarets":
+            try focusEditor()
+            let textView = try editor().textView
+            guard let locations = step.locations else { throw Failure("spikeCarets needs `locations`") }
+            let length = (textView.string as NSString).length
+            guard locations.allSatisfy({ $0 >= 0 && $0 <= length }) else { throw Failure("caret outside the text") }
+            textView.spikeExtras = locations.map { NSRange(location: $0, length: 0) }
+        case "spikeCaretsVisible":
+            // Spike #115: the drive app cannot become key in this environment,
+            // so force the indicators visible to check drawing positions.
+            try focusEditor()
+            let textView = try editor().textView
+            guard let locations = step.locations else { throw Failure("spikeCaretsVisible needs `locations`") }
+            textView.spikeExtras = locations.map { NSRange(location: $0, length: 0) }
+            for indicator in textView.subviews.compactMap({ $0 as? NSTextInsertionIndicator }) {
+                indicator.displayMode = .visible
+            }
         case "focusEditor":
             try focusEditor()
         case "focusPreview":

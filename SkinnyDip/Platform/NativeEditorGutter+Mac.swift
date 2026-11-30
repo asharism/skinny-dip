@@ -77,6 +77,7 @@ struct GutterRow: Equatable {
 extension NativeEditorTextView {
     override func drawBackground(in rect: NSRect) {
         super.drawBackground(in: rect)
+        spikeDrawExtraSelections(in: rect)
         editorCoordinator?.drawGutterBackground(in: rect)
         editorCoordinator?.drawCurrentLine(in: rect, textView: self)
         editorCoordinator?.drawGutter(in: rect, textView: self)

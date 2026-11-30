@@ -19,7 +19,7 @@ extension NativeEditorTextView {
     /// (⌥-drag), marked text (IME, dictation), or an active Writing Tools session.
     var editorState: EditorState? {
         let ranges = selectedRanges.map(\.rangeValue)
-        guard ranges.count == 1, let range = ranges.first, !hasMarkedText(), !isWritingToolsActive else { return nil }
+        guard ranges.count == 1, let range = ranges.first, spikeExtras.isEmpty, !hasMarkedText(), !isWritingToolsActive else { return nil }
         return EditorState(text: string, selection: range.location..<NSMaxRange(range))
     }
 

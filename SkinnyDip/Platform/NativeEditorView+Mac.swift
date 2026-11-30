@@ -139,6 +139,7 @@ struct NativeEditorView: NSViewRepresentable {
                 restyleAll(textView)
                 highlighter?.theme = next
                 highlighter?.highlightNow()
+                textView.spikeRefreshCarets()
             }
             if parent.showsLineNumbers != gutter.isVisible, let textView {
                 gutter.isVisible = parent.showsLineNumbers
@@ -168,6 +169,8 @@ struct NativeEditorView: NSViewRepresentable {
         private func replaceAll(with text: String, in textView: NativeEditorTextView) {
             isApplyingRemoteEdit = true
             defer { isApplyingRemoteEdit = false }
+            // A remote replace invalidates every extra selection.
+            textView.spikeCollapse()
             let whole = NSRange(location: 0, length: (textView.string as NSString).length)
             textView.breakUndoCoalescing()
             if textView.shouldChangeText(in: whole, replacementString: text) {
@@ -213,14 +216,24 @@ struct NativeEditorView: NSViewRepresentable {
 
         // MARK: NSTextViewDelegate
 
+        /// Spike #115: while the spike applies its combined edit, AppKit must
+        /// not register its own undo (it does so even with `allowsUndo` off);
+        /// the spike registers one inverse edit itself.
+        var spikeSuppressAppKitUndo = false
+
         func undoManager(for view: NSTextView) -> UndoManager? {
-            undoManager
+            spikeSuppressAppKitUndo ? nil : undoManager
         }
 
         func textDidChange(_ notification: Notification) {
             guard let textView else { return }
             linesDidChange()
             refreshCurrentLine()
+            // Spike #115: caret positions shift with the text.
+            if !textView.spikeExtras.isEmpty {
+                textView.setNeedsDisplay(textView.visibleRect)
+                textView.spikeRefreshCarets()
+            }
             highlighter?.textDidChange()
             let newText = textView.string
             lastEditorText = newText
@@ -244,8 +257,9 @@ struct NativeEditorView: NSViewRepresentable {
         }
 
         func textViewDidChangeSelection(_ notification: Notification) {
-            guard let textView else { return }
+            guard let textView, !textView.spikeApplying else { return }
             refreshCurrentLine()
+            textView.spikeRefreshCarets()
             let ranges = textView.selectedRanges.map(\.rangeValue)
             let main = ranges.first ?? NSRange(location: 0, length: 0)
             parent.controller.cursorUTF16 = main.location
@@ -306,14 +320,17 @@ struct NativeEditorView: NSViewRepresentable {
         @objc private func frameChanged(_ notification: Notification) {
             invalidateGutter()
             refreshCurrentLine()
+            textView?.spikeRefreshCarets()
         }
 
         @objc private func windowKeyChanged(_ notification: Notification) {
             guard let window = notification.object as? NSWindow, window === textView?.window else { return }
             refreshCurrentLine()
+            textView?.spikeRefreshCarets()
         }
 
         func textViewWritingToolsWillBegin(_ textView: NSTextView) {
+            (textView as? NativeEditorTextView)?.spikeCollapse()
             DispatchQueue.main.async { [weak self] in self?.refreshCurrentLine() }
         }
 

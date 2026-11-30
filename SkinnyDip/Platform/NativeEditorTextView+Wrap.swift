@@ -20,6 +20,8 @@ extension NativeEditorTextView {
     }
 
     override func insertText(_ string: Any, replacementRange: NSRange) {
+        // Spike #115: a Multi-Selection types at every selection.
+        if spikeInsertText(string, replacementRange: replacementRange) { return }
         if isTypingFromKeyboard,
            replacementRange.location == NSNotFound || replacementRange == selectedRange(),
            let typed = (string as? String) ?? (string as? NSAttributedString)?.string,
@@ -28,6 +30,9 @@ extension NativeEditorTextView {
            perform({ MarkdownEditing.wrap($0, with: character) }) {
             return
         }
+        // An insert the spike declined (autocorrect, marked text): collapse so
+        // no stale extra caret survives a single-selection insert.
+        if !spikeExtras.isEmpty, !hasMarkedText(), !isWritingToolsActive { spikeCollapse() }
         super.insertText(string, replacementRange: replacementRange)
     }
 
