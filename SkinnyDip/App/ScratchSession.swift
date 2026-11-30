@@ -83,10 +83,15 @@ final class ScratchSession: ObservableObject {
         typealias PerformClose = @convention(c) (AnyObject, Selector, Any?) -> Void
         let perform = unsafeBitCast(original, to: PerformClose.self)
         let block: @convention(block) (NSWindow, Any?) -> Void = { window, sender in
-            if window.tabbingIdentifier == "SkinnyDipDocument" {
-                ScratchSession.shared.prepareForClose(window: window)
+            // `performClose` autoreleases the window onto the caller's pool. Drain
+            // that here so a close from outside the event loop does not leave those
+            // autoreleases in the thread's root pool (#123).
+            autoreleasepool {
+                if window.tabbingIdentifier == "SkinnyDipDocument" {
+                    ScratchSession.shared.prepareForClose(window: window)
+                }
+                perform(window, #selector(NSWindow.performClose(_:)), sender)
             }
-            perform(window, #selector(NSWindow.performClose(_:)), sender)
         }
         method_setImplementation(method, imp_implementationWithBlock(block))
     }

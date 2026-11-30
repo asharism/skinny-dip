@@ -37,18 +37,19 @@ final class WindowTabModel: ObservableObject {
         observers.forEach { NotificationCenter.default.removeObserver($0) }
         observers = [
             NotificationCenter.default.addObserver(forName: NSWindow.didBecomeKeyNotification, object: nil, queue: .main) { [weak self] _ in
-                Task { @MainActor in self?.refresh() }
+                Task { @MainActor in self?.refreshDrainingPool() }
             },
             NotificationCenter.default.addObserver(forName: .tabsDidChange, object: nil, queue: .main) { [weak self] _ in
-                Task { @MainActor in self?.refresh() }
+                Task { @MainActor in self?.refreshDrainingPool() }
             },
+            // Runs inside `performClose`. A `Task` here would touch the window
+            // after that pool has drained and leave it in the thread's root pool,
+            // which never drains, so the window and its display link stay alive (#123).
             NotificationCenter.default.addObserver(forName: NSWindow.willCloseNotification, object: window, queue: .main) { [weak self] note in
                 guard let closing = note.object as? NSWindow else { return }
-                // Capture the document before this returns. A later turn can find
-                // a different document at the same address.
                 MainActor.assumeIsolated {
-                    ScratchSession.shared.noteWindowClosing(closing)
-                    Task { @MainActor in self?.refresh() }
+                    ScratchSession.shared.windowWillClose(closing)
+                    self?.refresh()
                 }
             },
         ]
@@ -61,22 +62,31 @@ final class WindowTabModel: ObservableObject {
         groupWatch = [
             window.observe(\.tabGroup, options: [.new]) { [weak self] _, _ in
                 Task { @MainActor in
-                    self?.watchGroup()
-                    self?.groupChanged()
+                    autoreleasepool {
+                        self?.watchGroup()
+                        self?.groupChanged()
+                    }
                 }
             },
         ]
         if let group = window.tabGroup {
             groupWatch.append(group.observe(\.windows, options: [.new]) { [weak self] _, _ in
-                Task { @MainActor in self?.groupChanged() }
+                Task { @MainActor in autoreleasepool { self?.groupChanged() } }
             })
             groupWatch.append(group.observe(\.isTabBarVisible, options: [.new]) { [weak self] group, _ in
                 // Our own `toggleTabBar` reports the bar visible again from inside the call.
                 // Reacting to that toggled again forever and pinned the main thread.
                 guard group.isTabBarVisible, !MainActor.assumeIsolated({ WindowTabModel.isHidingTabBar }) else { return }
-                Task { @MainActor in self?.groupChanged() }
+                Task { @MainActor in autoreleasepool { self?.groupChanged() } }
             })
         }
+    }
+
+    /// `refresh` from a Swift task. The task has no pool of its own, so AppKit's
+    /// autoreleases would stick in the thread's root pool and keep a closed
+    /// window alive (#123).
+    private func refreshDrainingPool() {
+        autoreleasepool { refresh() }
     }
 
     private var groupChangePending = false
