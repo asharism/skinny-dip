@@ -19,7 +19,7 @@ extension NativeEditorTextView {
     /// (⌥-drag), marked text (IME, dictation), or an active Writing Tools session.
     var editorState: EditorState? {
         let ranges = selectedRanges.map(\.rangeValue)
-        guard ranges.count == 1, let range = ranges.first, !hasMarkedText(), !isWritingToolsActive else { return nil }
+        guard ranges.count == 1, let range = ranges.first, multiSelections.count == 1, !hasMarkedText(), !isWritingToolsActive else { return nil }
         return EditorState(text: string, selection: range.location..<NSMaxRange(range))
     }
 
@@ -30,6 +30,27 @@ extension NativeEditorTextView {
     func perform(_ command: (EditorState) -> TextEdit?) -> Bool {
         guard let state = editorState, let edit = command(state) else { return false }
         apply(edit)
+        return true
+    }
+
+    /// Runs an Editing Command across the Multi-Selection (#120): once per
+    /// selection, or once on the union of touched lines for line commands.
+    /// All or nothing; one edit, one undo step. Returns false when there is no
+    /// Multi-Selection or the command declines, so the caller falls through.
+    func performMulti(_ command: (EditorState) -> TextEdit?, lines: Bool = false) -> Bool {
+        let selections = multiSelections
+        guard selections.count > 1, !hasMarkedText(), !isWritingToolsActive else { return false }
+        let primary = selections.firstIndex { $0.isPrimary } ?? (selections.count - 1)
+        let state = EditorState(text: string, selections: selections.map { $0.range.location..<NSMaxRange($0.range) }, primaryIndex: primary)
+        let combined = lines ? MarkdownEditing.combineLines(command, in: state) : MarkdownEditing.combine(command, in: state)
+        guard let edit = combined else { return false }
+        let spans = edit.spans.map {
+            MultiSpan(range: NSRange(location: $0.range.lowerBound, length: $0.range.count), replacement: $0.replacement)
+        }
+        let after = edit.selections.enumerated().map {
+            (NSRange(location: $0.element.lowerBound, length: $0.element.count), $0.offset == edit.primaryIndex)
+        }
+        multiApply(spans, after: after)
         return true
     }
 

@@ -33,7 +33,7 @@ extension NativeEditorTextView {
     /// Runs a line command's shortcut while this editor has focus. Unfocused
     /// (the Preview or a Settings field), it leaves the key to the menu.
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
-        if window?.firstResponder === self, let action = Self.lineCommand(for: event) {
+        if window?.firstResponder === self, let action = Self.lineCommand(for: event) ?? Self.occurrenceCommand(for: event) ?? Self.multiCaretCommand(for: event) {
             _ = tryToPerform(action, with: self)
             return true
         }
@@ -41,22 +41,27 @@ extension NativeEditorTextView {
     }
 
     @objc func moveLinesUp(_ sender: Any?) {
+        if performMulti({ MarkdownEditing.moveLines($0, up: true) }, lines: true) { return }
         perform { MarkdownEditing.moveLines($0, up: true) }
     }
 
     @objc func moveLinesDown(_ sender: Any?) {
+        if performMulti({ MarkdownEditing.moveLines($0, up: false) }, lines: true) { return }
         perform { MarkdownEditing.moveLines($0, up: false) }
     }
 
     @objc func duplicateLinesUp(_ sender: Any?) {
+        if performMulti({ MarkdownEditing.duplicateLines($0, up: true) }, lines: true) { return }
         perform { MarkdownEditing.duplicateLines($0, up: true) }
     }
 
     @objc func duplicateLinesDown(_ sender: Any?) {
+        if performMulti({ MarkdownEditing.duplicateLines($0, up: false) }, lines: true) { return }
         perform { MarkdownEditing.duplicateLines($0, up: false) }
     }
 
     @objc func deleteLines(_ sender: Any?) {
+        if performMulti(MarkdownEditing.deleteLines, lines: true) { return }
         perform(MarkdownEditing.deleteLines)
     }
 

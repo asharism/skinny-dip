@@ -1,0 +1,42 @@
+#if os(macOS)
+import AppKit
+import SwiftUI
+
+/// The Selection menu (#117): building a Multi-Selection from occurrences.
+/// ⌘D Add Next Occurrence, ⇧⌘L Select All Occurrences, ⌘U Undo Selection.
+/// Select Line (⌘L) lives here too — it selects, so it reads better under
+/// Selection than under Format (moved from Format in #117). The caret
+/// commands from #119 join this menu later.
+///
+/// Each item sends a selector down the responder chain, so it reaches the
+/// focused `NativeEditorTextView`; the matching rules are pure MarkdownCore.
+struct SelectionCommands: Commands {
+    var body: some Commands {
+        CommandMenu(Self.menuTitle) {
+            Button("Add Next Occurrence") { send(#selector(NativeEditorTextView.skinnyDipAddNextOccurrence(_:))) }
+                .keyboardShortcut("d")
+            Button("Select All Occurrences") { send(#selector(NativeEditorTextView.skinnyDipSelectAllOccurrences(_:))) }
+                .keyboardShortcut("l", modifiers: [.command, .shift])
+            Button("Undo Selection") { send(#selector(NativeEditorTextView.skinnyDipUndoSelection(_:))) }
+                .keyboardShortcut("u")
+
+            // Empty carets (#119)
+            Divider()
+            Button("Add Caret Above") { send(#selector(NativeEditorTextView.skinnyDipAddCaretAbove(_:))) }
+                .keyboardShortcut(.upArrow, modifiers: [.command, .option])
+            Button("Add Caret Below") { send(#selector(NativeEditorTextView.skinnyDipAddCaretBelow(_:))) }
+                .keyboardShortcut(.downArrow, modifiers: [.command, .option])
+
+            Divider()
+            Button("Select Line") { send(#selector(NSResponder.selectLine(_:))) }
+                .keyboardShortcut("l")
+        }
+    }
+
+    private func send(_ action: Selector) {
+        NSApp.sendAction(action, to: nil, from: nil)
+    }
+
+    static let menuTitle = "Selection"
+}
+#endif

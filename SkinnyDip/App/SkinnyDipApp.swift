@@ -144,6 +144,7 @@ struct SkinnyDipApp: App {
         .commands {
             CopyCommands()
             FormatCommands()
+            SelectionCommands()
             TabCommands()
             DocumentCommands()
             ViewCommands()

@@ -10,6 +10,7 @@ extension NativeEditorTextView {
     /// so tests can point it at a private one.
     @objc func skinnyDipInsertLink(_ sender: Any?) {
         let url = MarkdownEditing.linkURL(in: pasteboard.pasteContents)
+        if performMulti({ MarkdownEditing.insertLink($0, clipboardURL: url) }) { return }
         perform { MarkdownEditing.insertLink($0, clipboardURL: url) }
     }
 }

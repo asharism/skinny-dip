@@ -11,6 +11,35 @@ final class NativeEditorTextView: NSTextView, EditorResponder {
     /// Tests point this at a private pasteboard.
     var pasteboard: NSPasteboard = .general
 
+    /// Multi-Selection (#119): extra carets/ranges AppKit cannot hold (it drops
+    /// empty ranges); the primary stays in `selectedRange`.
+    var multiExtras: [NSRange] = [] {
+        didSet {
+            if multiExtras.isEmpty, !multiApplying { multiBreakTyping() }
+            setNeedsDisplay(visibleRect)
+            multiRefreshCarets()
+            editorCoordinator?.textViewDidChangeSelection(Notification(name: NSTextView.didChangeSelectionNotification, object: self))
+        }
+    }
+    /// The indicators the Multi-Selection owns; AppKit's subviews untouched.
+    var multiIndicators: [NSTextInsertionIndicator] = []
+    /// True while the Multi-Selection sets selections itself.
+    var multiApplying = false
+    /// The open typing run, so consecutive keystrokes stay one undo step.
+    var multiTypingSession: MultiTypingSession?
+    /// ⌥-click tracking: where the click landed and the ranges before it.
+    var multiClickLocation: NSPoint?
+    var multiClickRangesBefore: [NSRange] = []
+
+    /// Occurrence session (#117): the term, its matching mode, and the order
+    /// ⌘D added selections (the last is primary). Selections themselves live
+    /// in AppKit's `selectedRanges`.
+    var occurrenceTerm: String?
+    var occurrenceWholeWord = false
+    var occurrenceAdded: [NSRange] = []
+    /// True while the session sets selections itself: no session reset.
+    var occurrenceApplying = false
+
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
         guard let window else { return }
@@ -31,6 +60,22 @@ final class NativeEditorTextView: NSTextView, EditorResponder {
         if !plain, let url = MarkdownEditing.linkURL(in: contents), perform({ MarkdownEditing.pasteLink($0, url: url) }) { return }
         let text = plain ? PasteAsMarkdown.plainText(for: contents) : PasteAsMarkdown.text(for: contents)
         guard let text else { return }
+        // Multi-Selection (#121): one clipboard line per selection when the
+        // counts match, else the whole clipboard at every selection.
+        let selections = multiSanitizedSelections
+        if selections.count > 1 {
+            let parts = MarkdownEditing.pasteParts(text, count: selections.count)
+            let spans = zip(selections, parts).map { MultiSpan(range: $0.0.range, replacement: $0.1) }
+            let editSpans = spans.map { TextEdit.Span(range: $0.range.location..<NSMaxRange($0.range), replacement: $0.replacement) }
+            let after = selections.map { sel -> (NSRange, Bool) in
+                // Caret at the end of the inserted part, rebased past the
+                // earlier replacements.
+                let end = MarkdownEditing.offset(NSMaxRange(sel.range), after: editSpans)
+                return (NSRange(location: end, length: 0), sel.isPrimary)
+            }
+            multiApply(spans, after: after)
+            return
+        }
         insertAsOneUndoStep(text)
     }
 
@@ -83,6 +128,19 @@ final class NativeEditorTextView: NSTextView, EditorResponder {
 
     /// ⌘X follows ⌘C, then deletes the selection as one undo step.
     @objc override func cut(_ sender: Any?) {
+        let selections = multiSanitizedSelections
+        if selections.count > 1 {
+            guard write(.plain) else { return }
+            let spans = selections.filter { $0.range.length > 0 }.map {
+                MultiSpan(range: $0.range, replacement: "")
+            }
+            let editSpans = spans.map { TextEdit.Span(range: $0.range.location..<NSMaxRange($0.range), replacement: $0.replacement) }
+            let after = selections.map {
+                (NSRange(location: MarkdownEditing.offset($0.range.location, after: editSpans), length: 0), $0.isPrimary)
+            }
+            multiApply(spans, after: after)
+            return
+        }
         guard selectedRange().length > 0, write(.plain) else { return }
         breakUndoCoalescing()
         delete(sender)
@@ -99,6 +157,27 @@ final class NativeEditorTextView: NSTextView, EditorResponder {
 
     @discardableResult
     private func write(_ command: CopyCommand) -> Bool {
+        // Multi-Selection (#121): the ranges joined with newlines; rich copy
+        // renders the joined text with the whole document's link definitions.
+        let selections = multiSanitizedSelections
+        if selections.count > 1 {
+            let joined = MarkdownEditing.joinedCopy(selections: selections.map { $0.range.location..<NSMaxRange($0.range) }, in: string)
+            guard !joined.isEmpty else { return false }
+            let clipboard = MacClipboard(pasteboard: pasteboard)
+            let options = RenderSettings.options()
+            switch command {
+            case .plain:
+                clipboard.write(plainText: joined)
+                CopyFeedback.post(.markdown, documentID: documentID)
+            case .richText:
+                clipboard.write(CopyAsRichText.payload(forJoined: joined, in: string, options: options))
+                CopyFeedback.post(.richText, documentID: documentID)
+            case .html:
+                clipboard.write(plainText: CopyAsHTML.text(forJoined: joined, in: string, options: options))
+                CopyFeedback.post(.html, documentID: documentID)
+            }
+            return true
+        }
         let source = copySource()
         if command == .plain, source.selection == nil { return false }
         CopyWriter.write(command, markdown: source.markdown, selection: source.selection, documentID: documentID, clipboard: MacClipboard(pasteboard: pasteboard))
@@ -125,7 +204,7 @@ final class NativeEditorTextView: NSTextView, EditorResponder {
     override func validateUserInterfaceItem(_ item: NSValidatedUserInterfaceItem) -> Bool {
         switch item.action {
         case #selector(cut(_:)), #selector(copy(_:)):
-            return selectedRange().length > 0
+            return multiSelections.contains { $0.range.length > 0 }
         case #selector(skinnyDipCopyRichText(_:)), #selector(skinnyDipCopyHTML(_:)):
             return canCopyRichText
         case #selector(paste(_:)), #selector(pasteAsPlainText(_:)), #selector(pasteAsRichText(_:)):
@@ -135,6 +214,7 @@ final class NativeEditorTextView: NSTextView, EditorResponder {
         case EditorResponders.redoSelector:
             return undoManager?.canRedo ?? false
         default:
+            if let action = item.action, let valid = validatesOccurrenceItem(action) { return valid }
             return super.validateUserInterfaceItem(item)
         }
     }

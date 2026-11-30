@@ -16,3 +16,7 @@ Until now ⌘C was Copy as Rich Text, because pasting into Outlook and Teams is 
 - The change sits above the Editor Backend seam, so both backends get it. Pasting our own copy back into Skinny still uses the Markdown flavor.
 
 We considered keeping ⌘C rich and adding a plain shortcut instead. We rejected it: every other Mac text app trained the user's hands, and the surprise was the reflexive ⌘C, not the lack of a plain-copy key.
+
+## Multi-Selection (#121)
+
+With a Multi-Selection (ADR-0013), ⌘C and ⌘X copy the selected ranges in document order joined with `\n`, as Markdown plain text; empty carets contribute nothing, and with only empty carets ⌘C does nothing. ⌘⇧C and ⌥⌘C render that joined text as one document through Selection Copy, including the full document's link reference definitions. Cut removes every range as one undo step. Paste distributes the clipboard's lines one per selection when the counts match (a trailing newline does not add a line), otherwise every selection gets the whole clipboard; this applies to ⌘V Paste as Markdown and ⌥⇧⌘V plain paste alike, as one undo step. Pasting a Multi-Selection copy back into the same number of carets gives back the original pieces.

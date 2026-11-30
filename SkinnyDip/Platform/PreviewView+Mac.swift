@@ -247,6 +247,34 @@ final class PreviewWebView: WKWebView {
         if isFocused { onCopyStateChange?(hasSelection) }
     }
 
+    /// Find is Editor-only (#118): every find action (⌘F, ⌥⌘F, ⌘G, ⌘E) moves
+    /// focus to the Editor and opens its find bar there. Never WebKit's find.
+    @objc func performFindPanelAction(_ sender: Any?) {
+        guard let window, let editor = Self.editor(in: window) else { return }
+        window.makeFirstResponder(editor)
+        editor.performFindPanelAction(sender)
+    }
+
+    override func validateUserInterfaceItem(_ item: NSValidatedUserInterfaceItem) -> Bool {
+        if item.action == #selector(performFindPanelAction(_:)) {
+            // Let the Editor validate against its own find-bar state, so Find
+            // Next etc. disable when there is nothing to find.
+            guard let editor = window.flatMap(Self.editor(in:)) else { return false }
+            return editor.validateUserInterfaceItem(item)
+        }
+        return super.validateUserInterfaceItem(item)
+    }
+
+    /// The Editor in the same window, for handing find actions over.
+    static func editor(in window: NSWindow) -> NativeEditorTextView? {
+        func find(_ view: NSView) -> NativeEditorTextView? {
+            if let editor = view as? NativeEditorTextView { return editor }
+            for child in view.subviews { if let found = find(child) { return found } }
+            return nil
+        }
+        return window.contentView.flatMap(find)
+    }
+
     @objc func copy(_ sender: Any?) {
         copySelection(.plain)
     }

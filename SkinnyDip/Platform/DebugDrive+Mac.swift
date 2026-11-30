@@ -21,6 +21,10 @@ struct DriveStep: Codable, Equatable {
     var selector: String?
     var ms: Int?
     var path: String?
+    /// Sender tag for the `selector` step (find panel actions read it).
+    var tag: Int?
+    /// Multi-Selection #119: caret offsets for the `multiCarets` step.
+    var locations: [Int]?
 }
 
 struct DriveScript: Codable, Equatable {
@@ -56,6 +60,8 @@ struct DriveStepResult: Codable, Equatable {
     var note: String?
     var text: String?
     var selection: [Int]?
+    /// Every selected range, as [location, length] pairs (Multi-Selection).
+    var selections: [[Int]]?
     var keyWindow: Bool?
     var firstResponder: String?
 }
@@ -174,6 +180,7 @@ final class DriveExecutor {
             record.text = textView.string
             let range = textView.selectedRange()
             record.selection = [range.location, range.length]
+            record.selections = textView.selectedRanges.map { [$0.rangeValue.location, $0.rangeValue.length] }
         }
     }
 
@@ -199,6 +206,13 @@ final class DriveExecutor {
             let range = NSRange(location: location, length: length)
             guard NSMaxRange(range) <= (textView.string as NSString).length else { throw Failure("range outside the text") }
             textView.setSelectedRange(range)
+        case "multiCarets":
+            try focusEditor()
+            let textView = try editor().textView
+            guard let locations = step.locations else { throw Failure("multiCarets needs `locations`") }
+            let length = (textView.string as NSString).length
+            guard locations.allSatisfy({ $0 >= 0 && $0 <= length }) else { throw Failure("caret outside the text") }
+            textView.multiExtras = locations.map { NSRange(location: $0, length: 0) }
         case "focusEditor":
             try focusEditor()
         case "focusPreview":
@@ -219,9 +233,15 @@ final class DriveExecutor {
             try focusEditor()
             guard let name = step.selector else { throw Failure("selector needs `selector`") }
             let selector = Selector(name)
-            if NSApp.sendAction(selector, to: nil, from: nil) {
+            let sender: Any? = step.tag.map { _ in NSMenuItem(title: "", action: nil, keyEquivalent: "") } ?? nil
+            if let item = sender as? NSMenuItem, let tag = step.tag { item.tag = tag }
+            // Tagged actions (find panel) need the sender; without a key window
+            // NSApp.sendAction cannot route them, so perform directly.
+            if step.tag != nil, let window = window(), window.firstResponder?.tryToPerform(selector, with: sender) == true {
+                record.note = "handled by the focused responder (tagged sender)"
+            } else if NSApp.sendAction(selector, to: nil, from: sender) {
                 record.note = "handled"
-            } else if let window = window(), window.firstResponder?.tryToPerform(selector, with: nil) == true {
+            } else if let window = window(), window.firstResponder?.tryToPerform(selector, with: sender) == true {
                 record.note = "handled by the window's responder chain (window not key)"
             } else {
                 throw Failure("no responder handled \(name)")

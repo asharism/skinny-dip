@@ -672,6 +672,11 @@ final class NativeEditorHarness {
             defer: false
         )
         window.isReleasedWhenClosed = false
+        // The order-in/out transform animation leaves a CADisplayLink scheduled
+        // on a background thread after the window is released. Test windows
+        // don't need that animation; enough leaked links stall WebKit later
+        // in this process.
+        window.animationBehavior = .none
         window.orderFrontRegardless()
         scrollView.frame = window.contentView!.bounds
         scrollView.autoresizingMask = [.width, .height]
@@ -735,6 +740,7 @@ final class NativeEditorHarness {
     }
 
     func teardown() {
+        window?.animationBehavior = .none
         coordinator?.tearDown()
         window?.makeFirstResponder(nil)
         window?.contentView?.subviews.forEach { $0.removeFromSuperview() }
