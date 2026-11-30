@@ -95,7 +95,7 @@ final class ScratchSession: ObservableObject {
         // 0 is the default, and it means NSDocument does no periodic autosave.
         // That timer applies to every edited document. An untitled Scratch
         // Document has no file, so the timer fails and asks to save. A saved
-        // file is marked edited when the edit commits and autosaved from there.
+        // file is marked edited on each commit and autosaved from there.
         NSDocumentController.shared.autosavingDelay = 0
         try? store.purgeClosed(olderThan: 30)
         pendingRestore = ((try? store.open()) ?? []).isEmpty == false
@@ -271,14 +271,14 @@ final class ScratchSession: ObservableObject {
     }
 
     /// A committed edit in a saved file. The text view keeps its own undo manager,
-    /// so the document's change count never moves on its own. Mark it and ask
-    /// AppKit to autosave that file. Untitled documents are left for the scratch store.
+    /// so nothing else moves the document's change count. Record every binding
+    /// change, including one that arrives while an autosave of the previous
+    /// change is still writing: AppKit's change-count token is how that save
+    /// tells the later edit apart. Untitled documents stay with the scratch store.
     func noteCommittedEdit(in window: NSWindow?) {
         guard let document = window?.windowController?.document as? NSDocument else { return }
         guard let url = document.fileURL, isUserFile(url) else { return }
-        if !document.isDocumentEdited {
-            document.updateChangeCount(.changeDone)
-        }
+        document.updateChangeCount(.changeDone)
         // A draft of a real file stays edited until quit. Autosaving it while it
         // is still a draft writes the previous checkpoint back.
         guard !document.isDraft else { return }
@@ -293,6 +293,16 @@ final class ScratchSession: ObservableObject {
         }
     }
 
+    /// An untitled document's change count. Scratch text is stored by us, so
+    /// AppKit must not also try to autosave it. A quit in progress leaves the
+    /// count alone: `saveAll` clears it after a successful write, and a failed
+    /// write has to stay dirty until AppKit's review.
+    func clearUntitledEdits(of document: NSDocument) {
+        guard !isTerminating else { return }
+        guard document.fileURL == nil else { return }
+        document.updateChangeCount(.changeCleared)
+    }
+
     func scratchID(for document: NSDocument) -> UUID? {
         for window in document.windowControllers.compactMap(\.window) {
             if let id = scratchByWindow[ObjectIdentifier(window)] { return id }
@@ -305,6 +315,9 @@ final class ScratchSession: ObservableObject {
     /// A saved file is not compared and not written here: AppKit autosaves it
     /// from its own change count.
     func prepareForQuit() {
+        // Before the nested autosave run loop. A scratch debounce that fires
+        // there must not clear a change count `saveAll` just set.
+        isTerminating = true
         flushEditors()
         // The binding update reaches the FileDocument on the main queue. One
         // pass lets NSDocument save that text instead of its previous checkpoint.
@@ -374,6 +387,10 @@ final class ScratchSession: ObservableObject {
                 document.updateChangeCount(.changeDone)
                 continue
             }
+            // The draft's URL is a temporary or missing file. Leaving it set
+            // makes a later edit autosave there, and ⌘S saves there instead of
+            // asking for a permanent place. This tab is an untitled Scratch now.
+            document.fileURL = nil
             document.isDraft = false
             document.updateChangeCount(.changeCleared)
         }

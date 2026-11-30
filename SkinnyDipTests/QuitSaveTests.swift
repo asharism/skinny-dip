@@ -402,6 +402,74 @@ struct QuitSaveTests {
         #expect(try String(contentsOf: url, encoding: .utf8) == edited)
     }
 
+    /// A second binding change while AppKit is still writing the first. Autosave
+    /// captured its change-count token before that edit; finishing the save with
+    /// the token must not drop the newer text.
+    @Test func anEditDuringAnInFlightAutosaveIsStillSaved() async throws {
+        let url = try Self.makeFile("A\n")
+        let document = try await Self.open(url)
+        defer { Self.cleanup(document: document, url: url) }
+        try await Self.replaceText(in: document, with: "B\n")
+        var marked = false
+        for _ in 0..<25 {
+            if document.isDocumentEdited || document.hasUnautosavedChanges {
+                marked = true
+                break
+            }
+            try await Task.sleep(for: .milliseconds(40))
+        }
+        try #require(marked)
+        let token = document.changeCountToken(for: .autosaveInPlaceOperation)
+        let editor = try await Self.editor(in: document)
+        let coordinator = try #require(editor.editorCoordinator)
+        editor.insertText("C\n", replacementRange: NSRange(location: 0, length: (editor.string as NSString).length))
+        coordinator.flushPendingEdit()
+        document.updateChangeCount(withToken: token, for: .autosaveInPlaceOperation)
+        #expect(document.isDocumentEdited || document.hasUnautosavedChanges)
+        _ = ScratchSession.shared.terminate()
+        #expect(try String(contentsOf: url, encoding: .utf8) == "C\n")
+    }
+
+    /// `saveAll` failed, then the scratch debounce's clear runs (the nested
+    /// autosave run loop delivers it). The failed document stays dirty.
+    @Test func aFailedScratchSaveStaysDirtyWhenAClearArrivesDuringQuit() async throws {
+        let (document, scratchID) = try await Self.openScratch()
+        defer { Self.cleanupScratch(document, scratchID) }
+        try await Self.replaceText(in: document, with: "latest-scratch\n")
+        ScratchSession.shared.failingScratchSaves = [scratchID]
+
+        _ = ScratchSession.shared.terminate()
+
+        #expect(document.isDocumentEdited)
+        ScratchSession.shared.clearUntitledEdits(of: document)
+        try await Task.sleep(for: .milliseconds(50))
+        #expect(document.isDocumentEdited)
+        let saved = try ScratchSession.shared.store.open().first { $0.id == scratchID }
+        #expect(saved?.text != "latest-scratch\n")
+    }
+
+    /// A draft whose file is gone is adopted as a Scratch Document and loses the
+    /// temporary URL, so a cancelled quit does not autosave or ⌘S into it.
+    @Test func terminationDetachesARecoveredDraftFromItsFile() async throws {
+        let url = try Self.makeFile("draft-body\n")
+        let document = try await Self.open(url)
+        let before = Set((try? ScratchSession.shared.store.open())?.map(\.id) ?? [])
+        defer {
+            Self.discardScratches(createdAfter: before)
+            Self.cleanup(document: document, url: url)
+        }
+        _ = try await Self.editor(in: document)
+        try #require(document.fileURL != nil)
+        try FileManager.default.removeItem(at: url)
+        document.isDraft = true
+
+        _ = ScratchSession.shared.terminate()
+
+        #expect(document.fileURL == nil)
+        #expect(!document.isDraft)
+        #expect(ScratchSession.shared.scratchID(for: document) != nil)
+    }
+
     private static func makeFile(_ text: String) throws -> URL {
         let url = FileManager.default.temporaryDirectory
             .appendingPathComponent("quit-\(UUID().uuidString).md")

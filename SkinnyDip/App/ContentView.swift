@@ -528,6 +528,9 @@ struct ContentView: View {
         scratchTask = Task { @MainActor in
             try? await Task.sleep(nanoseconds: 1_000_000_000)
             guard !Task.isCancelled else { return }
+            // Quit's `saveAll` is the write for this document. A clear here
+            // would undo a failed quit save while another tab's autosave runs.
+            guard !ScratchSession.shared.isTerminating else { return }
             ScratchSession.shared.flush(id: id)
             clearEdited()
             tabs.refresh()
@@ -559,14 +562,15 @@ struct ContentView: View {
     }
 
     private func clearEdited() {
-        // Only an untitled document. A draft of a real file is still edited
-        // until quit writes it; clearing that flag first drops the edit.
-        guard let document = window?.windowController?.document as? NSDocument, document.fileURL == nil else { return }
-        document.updateChangeCount(.changeCleared)
+        // Only an untitled document, and never during quit. A draft of a real
+        // file is still edited until quit writes it; clearing that flag first
+        // drops the edit. A failed scratch write has to stay dirty too.
+        guard let document = window?.windowController?.document as? NSDocument else { return }
+        ScratchSession.shared.clearUntitledEdits(of: document)
         let window = window
         DispatchQueue.main.async {
-            guard let document = window?.windowController?.document as? NSDocument, document.fileURL == nil else { return }
-            document.updateChangeCount(.changeCleared)
+            guard let document = window?.windowController?.document as? NSDocument else { return }
+            ScratchSession.shared.clearUntitledEdits(of: document)
         }
     }
 
