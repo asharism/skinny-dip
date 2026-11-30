@@ -42,14 +42,17 @@ final class WindowTabModel: ObservableObject {
             NotificationCenter.default.addObserver(forName: .tabsDidChange, object: nil, queue: .main) { [weak self] _ in
                 Task { @MainActor in self?.refreshDrainingPool() }
             },
-            // Runs inside `performClose`. A `Task` here would touch the window
-            // after that pool has drained and leave it in the thread's root pool,
-            // which never drains, so the window and its display link stay alive (#123).
+            // Runs inside `performClose`, which can itself run inside
+            // `WindowChrome.updateNSView` when a saved file replaces a blank Tab.
+            // A `Task` that touched the window would leave it in the thread's root
+            // pool (#123). Publishing the strip here re-enters SwiftUI mid-update.
             NotificationCenter.default.addObserver(forName: NSWindow.willCloseNotification, object: window, queue: .main) { [weak self] note in
                 guard let closing = note.object as? NSWindow else { return }
                 MainActor.assumeIsolated {
                     ScratchSession.shared.windowWillClose(closing)
-                    self?.refresh()
+                    DispatchQueue.main.async { [weak self] in
+                        self?.refresh()
+                    }
                 }
             },
         ]

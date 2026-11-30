@@ -249,17 +249,26 @@ final class ScratchSession: ObservableObject {
 
     func windowWillClose(_ window: NSWindow) {
         let key = ObjectIdentifier(window)
-        defer {
-            openDocuments[key] = nil
-            preparedCloses.remove(key)
+        openDocuments[key] = nil
+        preparedCloses.remove(key)
+        // The maps and the scratch file have to be settled while the window
+        // still exists. `unflushed` and Recently Closed publish, so they wait
+        // until this call returns: a blank Tab replaced from a SwiftUI view
+        // update would otherwise publish re-entrantly (#123).
+        let id = scratchByWindow.removeValue(forKey: key)
+        let live = id.flatMap { lives.removeValue(forKey: $0) }
+        var movedToClosed = false
+        if let live, let id, !isTerminating, !live.text.isEmpty {
+            try? store.close(id: id)
+            movedToClosed = true
+        }
+        let hadScratch = id != nil && live != nil
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            if hadScratch, let id { self.unflushed.remove(id) }
+            if movedToClosed { self.refreshClosed() }
             NotificationCenter.default.post(name: .tabsDidChange, object: nil)
         }
-        guard let id = scratchByWindow.removeValue(forKey: key), let live = lives.removeValue(forKey: id) else { return }
-        if !isTerminating, !live.text.isEmpty {
-            try? store.close(id: id)
-            refreshClosed()
-        }
-        unflushed.remove(id)
     }
 
     /// Quit asked the delegate. The save itself already ran from `NSApplication.terminate`
