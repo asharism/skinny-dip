@@ -2,6 +2,7 @@
 import AppKit
 import SwiftUI
 
+#if DEBUG
 /// `WindowChrome` is inside a SwiftUI update while `updateNSView` runs, and
 /// while `ChromeProbe` is told it moved to a window. Publishing or mutating
 /// the window there logs undefined-behavior warnings (#128).
@@ -16,6 +17,7 @@ enum WindowChromeUpdate {
         stack.contains { $0 === model }
     }
 }
+#endif
 
 struct WindowChrome: NSViewRepresentable {
     var title: String
@@ -38,8 +40,10 @@ struct WindowChrome: NSViewRepresentable {
     func updateNSView(_ nsView: NSView, context: Context) {
         // SwiftUI is mid-update here. Applying now publishes `items` and mutates
         // the window (title, opacity, appearance, tab bar) from inside the update (#128).
+        #if DEBUG
         WindowChromeUpdate.begin(model)
         defer { WindowChromeUpdate.end() }
+        #endif
         context.coordinator.parent = self
         context.coordinator.scheduleApply(of: nsView)
     }
@@ -51,24 +55,55 @@ struct WindowChrome: NSViewRepresentable {
         private var appliedAppearance: String?
         /// One apply per turn, using whatever `parent` is by then.
         private var applyPending = false
+        /// Closing does not detach the content view, and a closed window can stay
+        /// in `NSApp.windows`. Configuring it would order it front (#128).
+        private weak var closedWindow: NSWindow?
+        /// The token is not `Sendable`; `deinit` is nonisolated and only unregisters it.
+        private nonisolated(unsafe) var closeWatch: NSObjectProtocol?
+
+        deinit {
+            if let closeWatch {
+                NotificationCenter.default.removeObserver(closeWatch)
+            }
+        }
 
         /// Hop to the next main-queue turn. A `Task` still runs inside SwiftUI's update.
         func scheduleApply(of view: NSView) {
+            if let window = view.window { watchClose(of: window) }
             guard !applyPending else { return }
             applyPending = true
             DispatchQueue.main.async { [weak self, weak view] in
                 guard let self else { return }
                 self.applyPending = false
                 guard let view, let window = view.window else { return }
+                guard self.closedWindow !== window else { return }
+                // A window that was never shown is offscreen but still registered.
+                guard NSApp.windows.contains(where: { $0 === window }) else { return }
                 self.apply(window)
+            }
+        }
+
+        private func watchClose(of window: NSWindow) {
+            guard closeWatch == nil else { return }
+            closeWatch = NotificationCenter.default.addObserver(
+                forName: NSWindow.willCloseNotification,
+                object: window,
+                queue: nil
+            ) { [weak self] note in
+                guard let closing = note.object as? NSWindow else { return }
+                MainActor.assumeIsolated {
+                    self?.closedWindow = closing
+                }
             }
         }
 
         func apply(_ window: NSWindow) {
             guard let parent else { return }
+            #if DEBUG
             if WindowChromeUpdate.isUpdating(parent.model) {
                 parent.model.noteWindowMutationDuringViewUpdate()
             }
+            #endif
             if appliedTitle != parent.title {
                 appliedTitle = parent.title
                 window.title = parent.title

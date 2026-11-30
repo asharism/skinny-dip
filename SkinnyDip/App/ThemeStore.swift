@@ -7,19 +7,10 @@ final class ThemeStore: ObservableObject {
     static let order = ["paper", "sea-glass", "apricot", "lilac", "ink", "pine", "ember", "plum"]
 
     @Published private(set) var files: [ThemeFile]
-    /// True when `init` sent `objectWillChange`. That publish runs while
-    /// `SkinnyDipApp.body` is building commands (#128).
-    private(set) static var lastInitPublished = false
 
     init() {
-        // `files =` sends `objectWillChange`. Commands build `ThemeStore` inside
-        // `body`, so the load has to land in the wrapper without that setter (#128).
-        let flag = InitPublishFlag()
-        _files = Published(initialValue: [])
-        let token = objectWillChange.sink { _ in flag.value = true }
+        // `files =` sends `objectWillChange` while commands are built inside `body` (#128).
         _files = Published(initialValue: Self.loadFiles())
-        token.cancel()
-        Self.lastInitPublished = flag.value
     }
 
     var lightThemes: [ThemeFile] { files.filter { $0.appearance == .light } }
@@ -57,10 +48,6 @@ final class ThemeStore: ObservableObject {
             if !loaded.isEmpty { return loaded }
         }
         return [Self.fallback]
-    }
-
-    private final class InitPublishFlag {
-        var value = false
     }
 
     private static let fallback: ThemeFile = {
