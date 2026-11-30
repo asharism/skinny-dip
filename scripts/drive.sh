@@ -20,7 +20,9 @@ while [[ $# -gt 0 ]]; do
     --open)
       shift
       [[ $# -ge 1 && -f $1 ]] || { echo "--open needs a file" >&2; exit 2; }
-      open_path=$1
+      # Resolve here, while the caller's working directory is unchanged. A relative
+      # path has to already be absolute before anything else cds.
+      open_path=$(cd "$(dirname "$1")" && pwd)/$(basename "$1")
       ;;
     *) echo "Unknown option $1" >&2; exit 2 ;;
   esac
@@ -62,9 +64,8 @@ fi
 
 if [[ -n $open_path ]]; then
   # A document operand, not `--args`. `--args` lands in argv, which DocumentGroup
-  # never opens. Resolve first so a relative path is still that file. The sidecar
-  # tells the drive which window is that document when other Tabs restored too.
-  open_path=$(cd "$(dirname "$open_path")" && pwd)/$(basename "$open_path")
+  # never opens. The sidecar tells the drive which window is that document when
+  # other Tabs restored too. The path was made absolute while parsing arguments.
   printf '%s' "$open_path" > "$tmp/$name.open"
   open -n -F -a "$app" --env "SKINNYDIP_DRIVE=$tmp/$name" "$open_path"
 else

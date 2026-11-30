@@ -254,7 +254,7 @@ struct NativeEditorView: NSViewRepresentable {
             if parent.text != newText {
                 parent.text = newText
             }
-            ScratchSession.shared.noteUserFileEdit(in: textView.window)
+            ScratchSession.shared.noteCommittedEdit(in: textView.window)
         }
 
         /// The document binding changed from outside the text view (a reload).
@@ -291,9 +291,7 @@ struct NativeEditorView: NSViewRepresentable {
                 if self.parent.text != newText {
                     self.parent.text = newText
                 }
-                // AppKit autosaves a saved file only once the document is edited.
-                // The text view keeps its own undo manager, so this is the signal.
-                ScratchSession.shared.noteUserFileEdit(in: self.textView?.window)
+                ScratchSession.shared.noteCommittedEdit(in: self.textView?.window)
             }
         }
 

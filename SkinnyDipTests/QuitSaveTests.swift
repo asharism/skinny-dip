@@ -285,6 +285,7 @@ struct QuitSaveTests {
     @Test func terminationLinksARecoveredDraftSoLaterEditsStayWithIt() async throws {
         let url = try Self.makeFile("draft-body\n")
         let document = try await Self.open(url)
+        _ = try await Self.editor(in: document)
         let before = Set((try? ScratchSession.shared.store.open())?.map(\.id) ?? [])
         defer {
             Self.discardScratches(createdAfter: before)
@@ -303,6 +304,73 @@ struct QuitSaveTests {
 
         let saved = (try? ScratchSession.shared.store.open())?.first { $0.id == id }
         #expect(saved?.text == "kept-editing\n")
+    }
+
+    /// A new Scratch Document saved with ⌘S, then changed by another app, with no
+    /// further edit. Quit must leave that external change on disk.
+    @Test func terminationLeavesAnExternalChangeAfterSavingAScratch() async throws {
+        let (document, scratchID) = try await Self.openScratch()
+        let url = try Self.makeFile("scratch-saved\n")
+        defer {
+            try? FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: url.path)
+            Self.cleanupScratch(document, scratchID)
+            Self.cleanupFiles([url])
+        }
+        try await Self.replaceText(in: document, with: "scratch-saved\n")
+        // The edit commits on the debounce. Save after that, the way ⌘S does,
+        // and wait until AppKit has the file clean before the other app writes.
+        try await Task.sleep(for: .milliseconds(300))
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            document.save(to: url, ofType: "net.daringfireball.markdown", for: .saveOperation) { error in
+                if let error {
+                    continuation.resume(throwing: error)
+                } else {
+                    continuation.resume()
+                }
+            }
+        }
+        var clean = false
+        for _ in 0..<30 {
+            if !document.isDocumentEdited, !document.hasUnautosavedChanges {
+                clean = true
+                break
+            }
+            try await Task.sleep(for: .milliseconds(100))
+        }
+        try #require(clean)
+        let outside = "external-after-save \(UUID().uuidString)\n"
+        try Data(outside.utf8).write(to: url)
+        try FileManager.default.setAttributes([.posixPermissions: 0o444], ofItemAtPath: url.path)
+
+        _ = ScratchSession.shared.terminate()
+
+        #expect(!document.isDocumentEdited)
+        #expect(try String(contentsOf: url, encoding: .utf8) == outside)
+    }
+
+    /// Open A, an external reload to B reaches the editor, then the file becomes C.
+    /// Quit must leave C. The reload is not an edit Skinny decided to write back.
+    @Test func terminationLeavesALaterExternalChangeAfterAReload() async throws {
+        let url = try Self.makeFile("A\n")
+        let document = try await Self.open(url)
+        defer { Self.cleanup(document: document, url: url) }
+        let editor = try await Self.editor(in: document)
+        let coordinator = try #require(editor.editorCoordinator)
+        coordinator.replaceBindingFromOutside("B\n")
+        var reached = false
+        for _ in 0..<30 {
+            if editor.string == "B\n" {
+                reached = true
+                break
+            }
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        try #require(reached)
+        try Data("C\n".utf8).write(to: url)
+
+        _ = ScratchSession.shared.terminate()
+
+        #expect(try String(contentsOf: url, encoding: .utf8) == "C\n")
     }
 
     /// `~/Projects/Scratch/notes.md` is the user's file. Only the scratch store's

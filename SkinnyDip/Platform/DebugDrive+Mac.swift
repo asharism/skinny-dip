@@ -373,7 +373,11 @@ enum DebugDrive {
         }
         // Let the window settle (restore, tab strip) before the first step.
         try? await Task.sleep(for: .seconds(1))
-        let executor = DriveExecutor { target }
+        // `--open` pins the script to that file's window. Otherwise follow whichever
+        // Tab is in front, including one the script itself just opened.
+        let executor = DriveExecutor {
+            openedPath == nil ? DocumentTabs.frontDocumentTab() : target
+        }
         executor.onUpdate = { write($0) }
         await executor.run(script)
         if script.quit {

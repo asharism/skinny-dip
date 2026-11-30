@@ -10,8 +10,8 @@ final class SkinnyDipApplication: NSApplication {
     #endif
 
     /// AppKit reviews unsaved documents inside `super.terminate` before it asks the
-    /// delegate, so the quit save has to finish before that review or the save panel
-    /// is already on screen (ADR-0007).
+    /// delegate. Scratches are saved and drafts settled first, so that review does
+    /// not put up a save panel (ADR-0007). Edited user files are AppKit's.
     override func terminate(_ sender: Any?) {
         prepareForTermination()
         #if DEBUG

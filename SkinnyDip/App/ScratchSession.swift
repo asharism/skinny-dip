@@ -29,14 +29,9 @@ final class ScratchSession: ObservableObject {
     #endif
     /// Scratch ids `saveAll` could not write on this quit.
     private var failedScratchSaves: Set<UUID> = []
-    /// Text this process last read or last successfully saved for a document.
-    /// Quit compares the editor to this, never to whatever is currently on disk.
-    private var baselineText: [ObjectIdentifier: String] = [:]
-    /// Identifies the document a baseline belongs to. A closed document's address
-    /// can be reused before its `willClose` task runs; the token stops that task
-    /// from clearing the new document's baseline.
-    private var baselineToken: [ObjectIdentifier: UUID] = [:]
-    private var saveObservers: [ObjectIdentifier: NSKeyValueObservation] = [:]
+    /// One AppKit autosave per saved file, cancelled when the next edit arrives.
+    /// `autosavingDelay` stays 0: that timer covers every edited document, and an
+    /// untitled Scratch Document has no file, so it fails and asks to save.
     private var autosaveTasks: [ObjectIdentifier: Task<Void, Never>] = [:]
     private var lives: [UUID: Live] = [:]
     private var scratchByWindow: [ObjectIdentifier: UUID] = [:]
@@ -97,10 +92,10 @@ final class ScratchSession: ObservableObject {
     }
 
     func prepareLaunch() {
-        // Periodic autosave applies to every edited document. SwiftUI marks an
-        // untitled Scratch Document edited when its binding is written, and that
-        // document has no file, so AppKit's autosave fails. Leave the timer off.
-        // Saved files are autosaved from `noteUserFileEdit` instead.
+        // 0 is the default, and it means NSDocument does no periodic autosave.
+        // That timer applies to every edited document. An untitled Scratch
+        // Document has no file, so the timer fails and asks to save. A saved
+        // file is marked edited when the edit commits and autosaved from there.
         NSDocumentController.shared.autosavingDelay = 0
         try? store.purgeClosed(olderThan: 30)
         pendingRestore = ((try? store.open()) ?? []).isEmpty == false
@@ -172,18 +167,6 @@ final class ScratchSession: ObservableObject {
     ) {
         let key = ObjectIdentifier(window)
         openDocuments[key] = OpenDocument(text: text, fileName: fileName, suggested: suggested, scratchID: scratchID)
-        if let document = window.windowController?.document as? NSDocument {
-            let documentKey = ObjectIdentifier(document)
-            let known = objc_getAssociatedObject(document, &BaselineIdentity.key) as? UUID
-            // A new document can reuse a closed document's address before that
-            // close runs. The associated token says whether this baseline is ours.
-            if known == nil || baselineToken[documentKey] != known {
-                let token = UUID()
-                objc_setAssociatedObject(document, &BaselineIdentity.key, token, .OBJC_ASSOCIATION_RETAIN)
-                baselineToken[documentKey] = token
-                baselineText[documentKey] = text
-            }
-        }
         guard let scratchID else {
             window.isRestorable = true
             return
@@ -253,26 +236,18 @@ final class ScratchSession: ObservableObject {
         }
     }
 
-    /// Records the document in the window now, then finishes the close on the
-    /// next turn. The document address may belong to someone else by then.
+    /// Records the close on the next turn, after AppKit has finished this one.
     func noteWindowClosing(_ window: NSWindow) {
-        let document = window.windowController?.document as? NSDocument
-        let documentKey = document.map(ObjectIdentifier.init)
-        let token = documentKey.flatMap { baselineToken[$0] }
+        if let document = window.windowController?.document as? NSDocument {
+            autosaveTasks.removeValue(forKey: ObjectIdentifier(document))?.cancel()
+        }
         Task { @MainActor in
-            self.windowWillClose(window, baselineKey: documentKey, baselineToken: token)
+            self.windowWillClose(window)
         }
     }
 
-    func windowWillClose(_ window: NSWindow, baselineKey: ObjectIdentifier? = nil, baselineToken token: UUID? = nil) {
+    func windowWillClose(_ window: NSWindow) {
         let key = ObjectIdentifier(window)
-        let documentKey = baselineKey ?? (window.windowController?.document as? NSDocument).map(ObjectIdentifier.init)
-        if let documentKey, self.baselineToken[documentKey] == token {
-            baselineText[documentKey] = nil
-            baselineToken[documentKey] = nil
-            saveObservers.removeValue(forKey: documentKey)?.invalidate()
-            autosaveTasks.removeValue(forKey: documentKey)?.cancel()
-        }
         defer {
             openDocuments[key] = nil
             preparedCloses.remove(key)
@@ -295,96 +270,27 @@ final class ScratchSession: ObservableObject {
         return .terminateNow
     }
 
-    /// A committed edit in a saved file. The text view's undo manager never tells
-    /// the document, so mark it and autosave in place a moment later. Scratch
-    /// documents and drafts are stored by us; SwiftUI's binding write is what
-    /// marks those edited, and that mark has to be cleared or AppKit tries to
-    /// autosave a document with no file.
-    func noteUserFileEdit(in window: NSWindow?) {
+    /// A committed edit in a saved file. The text view keeps its own undo manager,
+    /// so the document's change count never moves on its own. Mark it and ask
+    /// AppKit to autosave that file. Untitled documents are left for the scratch store.
+    func noteCommittedEdit(in window: NSWindow?) {
         guard let document = window?.windowController?.document as? NSDocument else { return }
-        if let url = document.fileURL, !document.isDraft, isUserFile(url) {
-            if !document.isDocumentEdited {
-                document.updateChangeCount(.changeDone)
-            }
-            watchSaves(of: document)
-            scheduleUserFileAutosave(document)
-            return
+        guard let url = document.fileURL, isUserFile(url) else { return }
+        if !document.isDocumentEdited {
+            document.updateChangeCount(.changeDone)
         }
-        // A draft of a real file is saved on quit from this flag when the
-        // baseline did not survive until then. Autosave stays off for it.
-        if let url = document.fileURL, document.isDraft, isUserFile(url) {
-            if !document.isDocumentEdited {
-                document.updateChangeCount(.changeDone)
-            }
-            return
-        }
-        clearAppKitEdit(document)
-        DispatchQueue.main.async { [weak document] in
-            guard let document else { return }
-            self.clearAppKitEdit(document)
-        }
-    }
-
-    /// Untitled documents have no file. SwiftUI's binding write marks them
-    /// edited, and that is what made AppKit try to autosave them. A draft of a
-    /// real file stays edited until quit saves it: with no baseline, that flag
-    /// is the only record of the edit.
-    private func clearAppKitEdit(_ document: NSDocument) {
-        guard document.fileURL == nil else { return }
-        document.updateChangeCount(.changeCleared)
-    }
-
-    /// Autosave this saved file about two seconds after the latest edit.
-    /// `autosavingDelay` stays 0 so the same timer never runs for an untitled
-    /// Scratch Document.
-    private func scheduleUserFileAutosave(_ document: NSDocument) {
+        // A draft of a real file stays edited until quit. Autosaving it while it
+        // is still a draft writes the previous checkpoint back.
+        guard !document.isDraft else { return }
         let key = ObjectIdentifier(document)
         autosaveTasks[key]?.cancel()
         autosaveTasks[key] = Task { @MainActor [weak document] in
-            try? await Task.sleep(for: .seconds(2))
+            try? await Task.sleep(for: .seconds(1))
             guard !Task.isCancelled, let document else { return }
             guard document.isDocumentEdited || document.hasUnautosavedChanges else { return }
             guard let url = document.fileURL, !document.isDraft, self.isUserFile(url) else { return }
-            let snapshot = self.text(of: document)
-            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
-                document.autosave(withImplicitCancellability: true) { _ in
-                    continuation.resume()
-                }
-            }
-            if let snapshot {
-                self.adoptBaseline(snapshot, for: document, url: url)
-            }
+            document.autosave(withImplicitCancellability: true) { _ in }
         }
-    }
-
-    /// A later save (autosave, or ⌘S) moves `fileModificationDate`. Record the
-    /// model only when those bytes are what landed, so a newer keystroke does
-    /// not become the baseline of an older write.
-    private func watchSaves(of document: NSDocument) {
-        let key = ObjectIdentifier(document)
-        guard saveObservers[key] == nil else { return }
-        saveObservers[key] = document.observe(\.fileModificationDate, options: [.new]) { [weak self, weak document] _, _ in
-            Task { @MainActor [weak self, weak document] in
-                guard let self, let document, let url = document.fileURL else { return }
-                // The SwiftUI document writes a file wrapper and does not implement
-                // `data(ofType:)`. Read the editor, and only keep it when those
-                // bytes are what the save left on disk.
-                guard let editor = self.editorText(of: document) else { return }
-                self.adoptBaseline(editor, for: document, url: url)
-            }
-        }
-    }
-
-    private func editorText(of document: NSDocument) -> String? {
-        for window in document.windowControllers.compactMap(\.window) {
-            if let editor = editorView(in: window) { return editor.string }
-        }
-        return nil
-    }
-
-    private func adoptBaseline(_ text: String, for document: NSDocument, url: URL) {
-        guard (try? String(contentsOf: url, encoding: .utf8)) == text else { return }
-        baselineText[ObjectIdentifier(document)] = text
     }
 
     func scratchID(for document: NSDocument) -> UUID? {
@@ -394,17 +300,18 @@ final class ScratchSession: ObservableObject {
         return nil
     }
 
-    /// Writes every open document and clears the ones that made it to disk.
-    /// A file that cannot be written stays edited, so AppKit's save panel can
-    /// still ask about that document alone.
+    /// Settles documents before AppKit's unsaved-document review. Scratch text is
+    /// stored by us. A draft with no file would otherwise put up the save panel.
+    /// A saved file is not compared and not written here: AppKit autosaves it
+    /// from its own change count.
     func prepareForQuit() {
         flushEditors()
         // The binding update reaches the FileDocument on the main queue. One
         // pass lets NSDocument save that text instead of its previous checkpoint.
         RunLoop.current.run(mode: .default, before: Date(timeIntervalSinceNow: 0.01))
         saveAll()
-        saveUserFiles()
         preserveDrafts()
+        autosaveEditedUserFiles()
     }
 
     /// Writes every Scratch Document with its placement, the way quit does.
@@ -434,39 +341,16 @@ final class ScratchSession: ObservableObject {
         }
     }
 
-    /// Saves documents that live in the user's own files, in place.
-    /// Dirtiness is a local edit: the editor against the text we last read or
-    /// wrote, or AppKit's change count. A file another app changed is left alone.
-    func saveUserFiles() {
-        for document in NSDocumentController.shared.documents {
-            guard let url = document.fileURL, !document.isDraft, isUserFile(url) else { continue }
-            guard let text = text(of: document) else {
-                document.updateChangeCount(.changeDone)
-                continue
-            }
-            guard needsUserSave(document, text: text) else {
-                if document.isDocumentEdited || document.hasUnautosavedChanges {
-                    document.updateChangeCount(.changeCleared)
-                }
-                continue
-            }
-            do {
-                try persist(text, document: document, to: url)
-                noteSaved(text, on: document)
-            } catch {
-                if !document.isDocumentEdited { document.updateChangeCount(.changeDone) }
-            }
-        }
-    }
-
-    /// A draft (Duplicate, an import, a locked file AppKit will not overwrite) still
-    /// prompts on quit even after its change count is cleared. Keep the text as a
-    /// Scratch Document, and write a real user file in place when the user edited it.
-    /// A failed write leaves that draft edited so AppKit can still ask about it.
+    /// File ▸ Duplicate makes an untitled draft (`fileURL == nil`, `isDraft`).
+    /// On unmodified main, quitting that document presents a Save sheet, because
+    /// in-place autosave requires a file URL. Keep the text as a Scratch Document
+    /// and clear the draft so the review has nothing to ask about. A draft that
+    /// still points at a real file is just an edited user file: clearing the flag
+    /// lets AppKit autosave it from its own change count. A failed read or a
+    /// failed scratch write stays edited, so the panel can still ask about that
+    /// one document.
     private func preserveDrafts() {
         for document in NSDocumentController.shared.documents where document.isDraft {
-            // Nil means the text could not be read. Treating that as "" would
-            // write an empty file or drop the draft.
             guard let text = text(of: document) else {
                 document.updateChangeCount(.changeDone)
                 continue
@@ -474,42 +358,10 @@ final class ScratchSession: ObservableObject {
             let window = document.windowControllers.compactMap(\.window).first
             let scratchID = window.flatMap { scratchByWindow[ObjectIdentifier($0)] }
             if let url = document.fileURL, isDurableUserFile(url) {
-                if needsUserSave(document, text: text) {
-                    // Saving while it is still a draft promotes the draft and can
-                    // put the previous bytes back. Clear the flag first so this
-                    // is an ordinary in-place save, and restore it if that fails.
-                    document.isDraft = false
-                    do {
-                        try persist(text, document: document, to: url)
-                        // Clearing the draft before `persist` is not enough. The
-                        // presenter puts the pre-draft bytes back afterwards.
-                        // `terminationKeepsDraftTextAndClearsTheDraft` still sees
-                        // "before\n" on disk without this second write.
-                        RunLoop.current.run(mode: .default, before: Date(timeIntervalSinceNow: 0.05))
-                        if (try? String(contentsOf: url, encoding: .utf8)) != text {
-                            try coordinatedWrite(text, to: url, presenter: document)
-                            if let date = try? url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate {
-                                document.fileModificationDate = date
-                            }
-                        }
-                        if (try? String(contentsOf: url, encoding: .utf8)) != text {
-                            throw CocoaError(.fileWriteUnknown)
-                        }
-                        noteSaved(text, on: document)
-                    } catch {
-                        document.isDraft = true
-                        if scratchID == nil { _ = adoptRecoveredScratch(text, window: window) }
-                        document.updateChangeCount(.changeDone)
-                        continue
-                    }
-                }
                 document.isDraft = false
-                document.updateChangeCount(.changeCleared)
                 continue
             }
             if let scratchID {
-                // `saveAll` already tried. Clear the draft only when that write
-                // kept this text; a failed scratch save must stay dirty.
                 if scratchHasCurrentText(scratchID, text: text) {
                     document.isDraft = false
                     document.updateChangeCount(.changeCleared)
@@ -524,6 +376,30 @@ final class ScratchSession: ObservableObject {
             }
             document.isDraft = false
             document.updateChangeCount(.changeCleared)
+        }
+    }
+
+    /// Asks AppKit to autosave each saved file it already considers edited.
+    /// Skinny does not compare text and does not write the bytes. A file AppKit
+    /// does not consider edited — including one another app changed — is left alone.
+    /// A failed autosave leaves that document edited so the system panel can ask
+    /// about it alone.
+    private func autosaveEditedUserFiles() {
+        for document in NSDocumentController.shared.documents {
+            guard let url = document.fileURL, !document.isDraft, isUserFile(url) else { continue }
+            guard document.isDocumentEdited || document.hasUnautosavedChanges else { continue }
+            let wait = QuitSaveWait()
+            document.autosave(withImplicitCancellability: false) { error in
+                wait.error = error
+                wait.finished = true
+            }
+            let deadline = Date().addingTimeInterval(5)
+            while !wait.finished, Date() < deadline {
+                RunLoop.current.run(mode: .default, before: Date(timeIntervalSinceNow: 0.02))
+            }
+            if !wait.finished || wait.error != nil {
+                if !document.isDocumentEdited { document.updateChangeCount(.changeDone) }
+            }
         }
     }
 
@@ -566,67 +442,6 @@ final class ScratchSession: ObservableObject {
         return true
     }
 
-    /// Saves through `NSDocument` so the file presenter and the modification date
-    /// stay on the bytes that were just written. `write(to:)` left the presenter
-    /// holding the previous checkpoint, and it wrote that checkpoint back.
-    private func persist(_ text: String, document: NSDocument, to url: URL) throws {
-        let wait = QuitSaveWait()
-        document.save(to: url, ofType: fileType(of: document), for: .saveOperation) { error in
-            wait.error = error
-            wait.finished = true
-        }
-        let deadline = Date().addingTimeInterval(5)
-        while !wait.finished, Date() < deadline {
-            RunLoop.current.run(mode: .default, before: Date(timeIntervalSinceNow: 0.02))
-        }
-        if !wait.finished { throw CocoaError(.fileWriteUnknown) }
-        if let error = wait.error { throw error }
-        let onDisk = try String(contentsOf: url, encoding: .utf8)
-        // The platform document saved its model. If that model does not yet hold
-        // the editor text, fail rather than report a stale checkpoint as success.
-        guard onDisk == text else { throw CocoaError(.fileWriteUnknown) }
-    }
-
-    /// Used when `NSDocument.save` did not leave the editor text on disk.
-    /// The caller sets `fileModificationDate` afterwards so the presenter does
-    /// not write its previous checkpoint back over this one.
-    private func coordinatedWrite(_ text: String, to url: URL, presenter: NSFilePresenter) throws {
-        var coordinationError: NSError?
-        var writeError: Error?
-        NSFileCoordinator(filePresenter: presenter).coordinate(
-            writingItemAt: url,
-            options: .forReplacing,
-            error: &coordinationError
-        ) { target in
-            do {
-                try Data(text.utf8).write(to: target, options: .atomic)
-            } catch {
-                writeError = error
-            }
-        }
-        if let coordinationError { throw coordinationError }
-        if let writeError { throw writeError }
-    }
-
-    private func noteSaved(_ text: String, on document: NSDocument) {
-        baselineText[ObjectIdentifier(document)] = text
-        if self.text(of: document) != text {
-            document.updateChangeCount(.changeDone)
-        } else {
-            document.updateChangeCount(.changeCleared)
-        }
-    }
-
-    /// True when the editor has moved on from the text we last read or saved.
-    /// With no baseline, only AppKit's change count counts: an unread difference
-    /// on disk is not an edit we made.
-    private func needsUserSave(_ document: NSDocument, text: String) -> Bool {
-        if let baseline = baselineText[ObjectIdentifier(document)] {
-            return text != baseline
-        }
-        return document.isDocumentEdited || document.hasUnautosavedChanges
-    }
-
     private func scratchHasCurrentText(_ id: UUID, text: String) -> Bool {
         if failedScratchSaves.contains(id) { return false }
         let saved = (try? store.open())?.first { $0.id == id }
@@ -656,8 +471,10 @@ final class ScratchSession: ObservableObject {
         for window in windows {
             if let editor = editorView(in: window) { return editor.string }
         }
-        guard let data = try? document.data(ofType: fileType(of: document)) else { return nil }
-        return String(data: data, encoding: .utf8)
+        // The platform document does not implement `data(ofType:)`. The default
+        // raises, which `try?` does not catch, so a draft with no editor yet
+        // must come back as unreadable rather than crash quit.
+        return nil
     }
 
     private func editorView(in window: NSWindow) -> NativeEditorTextView? {
@@ -670,10 +487,6 @@ final class ScratchSession: ObservableObject {
             return nil
         }
         return find(content)
-    }
-
-    private func fileType(of document: NSDocument) -> String {
-        document.fileType ?? "net.daringfireball.markdown"
     }
 
     /// A path is a scratch file only when it lives in this store. A user file
@@ -776,12 +589,7 @@ final class ScratchSession: ObservableObject {
     }
 }
 
-/// Associated with an `NSDocument` so a reused address does not inherit its baseline.
-private enum BaselineIdentity: Sendable {
-    nonisolated(unsafe) static var key: UInt8 = 0
-}
-
-/// The completion of `NSDocument.save` is delivered on the main queue.
+/// The completion of `NSDocument.autosave` is delivered on the main queue.
 private final class QuitSaveWait: @unchecked Sendable {
     var error: Error?
     var finished = false
