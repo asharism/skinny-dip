@@ -60,7 +60,7 @@ public enum CopyAsHTML {
 
     /// Lines like `[docs]: https://example.com`. cmark resolves and drops these
     /// while parsing, so they're found in the source text instead.
-    private static func linkReferenceDefinitions(in source: String) -> [String] {
+    static func linkReferenceDefinitions(in source: String) -> [String] {
         source.split(separator: "\n", omittingEmptySubsequences: true)
             .filter { $0.wholeMatch(of: /\ {0,3}\[[^\]]+\]:\s*\S+.*/) != nil }
             .map(String.init)
