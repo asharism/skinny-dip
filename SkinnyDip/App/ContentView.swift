@@ -147,6 +147,12 @@ struct ContentView: View {
             guard let window, note.object as? NSWindow === window else { return }
             showPreview.toggle()
         }
+        .onReceive(NotificationCenter.default.publisher(for: .adoptScratchDocument)) { note in
+            guard let host = note.object as? NSWindow, host === window else { return }
+            guard let id = note.userInfo?["id"] as? UUID else { return }
+            document.scratchID = id
+            window?.isRestorable = false
+        }
         .onReceive(NotificationCenter.default.publisher(for: .duplicateDocument)) { _ in
             guard window?.isKeyWindow == true else { return }
             guard let window else { return }
@@ -489,8 +495,7 @@ struct ContentView: View {
     }
 
     private func isUserFile(_ url: URL?) -> Bool {
-        guard let url else { return false }
-        if url.path.contains("/Scratch/") { return false }
+        guard let url, !ScratchSession.shared.isScratchFile(url) else { return false }
         if let document = window?.windowController?.document as? NSDocument, document.isDraft { return false }
         return true
     }
@@ -554,9 +559,13 @@ struct ContentView: View {
     }
 
     private func clearEdited() {
+        // Only an untitled document. A draft of a real file is still edited
+        // until quit writes it; clearing that flag first drops the edit.
+        guard let document = window?.windowController?.document as? NSDocument, document.fileURL == nil else { return }
+        document.updateChangeCount(.changeCleared)
         let window = window
         DispatchQueue.main.async {
-            guard let document = window?.windowController?.document as? NSDocument, document.fileURL == nil || document.isDraft else { return }
+            guard let document = window?.windowController?.document as? NSDocument, document.fileURL == nil else { return }
             document.updateChangeCount(.changeCleared)
         }
     }

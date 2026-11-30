@@ -7,6 +7,8 @@ extension Notification.Name {
     static let tabsDidChange = Notification.Name("skinnyDipTabsDidChange")
     static let duplicateDocument = Notification.Name("skinnyDipDuplicateDocument")
     static let selectTab = Notification.Name("skinnyDipSelectTab")
+    /// A recovered draft was stored as a Scratch Document for this window.
+    static let adoptScratchDocument = Notification.Name("skinnyDipAdoptScratchDocument")
 }
 
 @MainActor
@@ -27,10 +29,15 @@ final class ScratchSession: ObservableObject {
     #endif
     /// Scratch ids `saveAll` could not write on this quit.
     private var failedScratchSaves: Set<UUID> = []
-    /// Text this process last read or last wrote for a document. A quit save
-    /// compares the editor to this, never to the bytes currently on disk:
-    /// those may have been changed in another app before Skinny reloaded them.
+    /// Text this process last read or last successfully saved for a document.
+    /// Quit compares the editor to this, never to whatever is currently on disk.
     private var baselineText: [ObjectIdentifier: String] = [:]
+    /// Identifies the document a baseline belongs to. A closed document's address
+    /// can be reused before its `willClose` task runs; the token stops that task
+    /// from clearing the new document's baseline.
+    private var baselineToken: [ObjectIdentifier: UUID] = [:]
+    private var saveObservers: [ObjectIdentifier: NSKeyValueObservation] = [:]
+    private var autosaveTasks: [ObjectIdentifier: Task<Void, Never>] = [:]
     private var lives: [UUID: Live] = [:]
     private var scratchByWindow: [ObjectIdentifier: UUID] = [:]
     private var openDocuments: [ObjectIdentifier: OpenDocument] = [:]
@@ -90,11 +97,11 @@ final class ScratchSession: ObservableObject {
     }
 
     func prepareLaunch() {
-        // A saved file is marked edited when its editor commits a change, and
-        // AppKit then autosaves it in place. A delay of 0 turns that timer off,
-        // so typing would never reach the file until quit.
-        NSDocumentController.shared.autosavingDelay = 2
-        installAutosaveErrorFilter()
+        // Periodic autosave applies to every edited document. SwiftUI marks an
+        // untitled Scratch Document edited when its binding is written, and that
+        // document has no file, so AppKit's autosave fails. Leave the timer off.
+        // Saved files are autosaved from `noteUserFileEdit` instead.
+        NSDocumentController.shared.autosavingDelay = 0
         try? store.purgeClosed(olderThan: 30)
         pendingRestore = ((try? store.open()) ?? []).isEmpty == false
         refreshClosed()
@@ -167,8 +174,13 @@ final class ScratchSession: ObservableObject {
         openDocuments[key] = OpenDocument(text: text, fileName: fileName, suggested: suggested, scratchID: scratchID)
         if let document = window.windowController?.document as? NSDocument {
             let documentKey = ObjectIdentifier(document)
-            // The first text we see is what was read (or restored), not an edit.
-            if baselineText[documentKey] == nil {
+            let known = objc_getAssociatedObject(document, &BaselineIdentity.key) as? UUID
+            // A new document can reuse a closed document's address before that
+            // close runs. The associated token says whether this baseline is ours.
+            if known == nil || baselineToken[documentKey] != known {
+                let token = UUID()
+                objc_setAssociatedObject(document, &BaselineIdentity.key, token, .OBJC_ASSOCIATION_RETAIN)
+                baselineToken[documentKey] = token
                 baselineText[documentKey] = text
             }
         }
@@ -241,10 +253,25 @@ final class ScratchSession: ObservableObject {
         }
     }
 
-    func windowWillClose(_ window: NSWindow) {
+    /// Records the document in the window now, then finishes the close on the
+    /// next turn. The document address may belong to someone else by then.
+    func noteWindowClosing(_ window: NSWindow) {
+        let document = window.windowController?.document as? NSDocument
+        let documentKey = document.map(ObjectIdentifier.init)
+        let token = documentKey.flatMap { baselineToken[$0] }
+        Task { @MainActor in
+            self.windowWillClose(window, baselineKey: documentKey, baselineToken: token)
+        }
+    }
+
+    func windowWillClose(_ window: NSWindow, baselineKey: ObjectIdentifier? = nil, baselineToken token: UUID? = nil) {
         let key = ObjectIdentifier(window)
-        if let document = window.windowController?.document as? NSDocument {
-            baselineText[ObjectIdentifier(document)] = nil
+        let documentKey = baselineKey ?? (window.windowController?.document as? NSDocument).map(ObjectIdentifier.init)
+        if let documentKey, self.baselineToken[documentKey] == token {
+            baselineText[documentKey] = nil
+            baselineToken[documentKey] = nil
+            saveObservers.removeValue(forKey: documentKey)?.invalidate()
+            autosaveTasks.removeValue(forKey: documentKey)?.cancel()
         }
         defer {
             openDocuments[key] = nil
@@ -268,22 +295,96 @@ final class ScratchSession: ObservableObject {
         return .terminateNow
     }
 
-    /// A committed edit in a saved file. AppKit autosaves in place only after the
-    /// document is edited, and the text view's undo manager never tells it.
+    /// A committed edit in a saved file. The text view's undo manager never tells
+    /// the document, so mark it and autosave in place a moment later. Scratch
+    /// documents and drafts are stored by us; SwiftUI's binding write is what
+    /// marks those edited, and that mark has to be cleared or AppKit tries to
+    /// autosave a document with no file.
     func noteUserFileEdit(in window: NSWindow?) {
         guard let document = window?.windowController?.document as? NSDocument else { return }
         if let url = document.fileURL, !document.isDraft, isUserFile(url) {
             if !document.isDocumentEdited {
                 document.updateChangeCount(.changeDone)
             }
+            watchSaves(of: document)
+            scheduleUserFileAutosave(document)
             return
         }
-        // Scratch documents and drafts are stored by us. If AppKit is left
-        // thinking they are edited, its autosave fails and presents an error.
-        DispatchQueue.main.async {
-            guard document.fileURL == nil || document.isDraft else { return }
-            document.updateChangeCount(.changeCleared)
+        // A draft of a real file is saved on quit from this flag when the
+        // baseline did not survive until then. Autosave stays off for it.
+        if let url = document.fileURL, document.isDraft, isUserFile(url) {
+            if !document.isDocumentEdited {
+                document.updateChangeCount(.changeDone)
+            }
+            return
         }
+        clearAppKitEdit(document)
+        DispatchQueue.main.async { [weak document] in
+            guard let document else { return }
+            self.clearAppKitEdit(document)
+        }
+    }
+
+    /// Untitled documents have no file. SwiftUI's binding write marks them
+    /// edited, and that is what made AppKit try to autosave them. A draft of a
+    /// real file stays edited until quit saves it: with no baseline, that flag
+    /// is the only record of the edit.
+    private func clearAppKitEdit(_ document: NSDocument) {
+        guard document.fileURL == nil else { return }
+        document.updateChangeCount(.changeCleared)
+    }
+
+    /// Autosave this saved file about two seconds after the latest edit.
+    /// `autosavingDelay` stays 0 so the same timer never runs for an untitled
+    /// Scratch Document.
+    private func scheduleUserFileAutosave(_ document: NSDocument) {
+        let key = ObjectIdentifier(document)
+        autosaveTasks[key]?.cancel()
+        autosaveTasks[key] = Task { @MainActor [weak document] in
+            try? await Task.sleep(for: .seconds(2))
+            guard !Task.isCancelled, let document else { return }
+            guard document.isDocumentEdited || document.hasUnautosavedChanges else { return }
+            guard let url = document.fileURL, !document.isDraft, self.isUserFile(url) else { return }
+            let snapshot = self.text(of: document)
+            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                document.autosave(withImplicitCancellability: true) { _ in
+                    continuation.resume()
+                }
+            }
+            if let snapshot {
+                self.adoptBaseline(snapshot, for: document, url: url)
+            }
+        }
+    }
+
+    /// A later save (autosave, or ⌘S) moves `fileModificationDate`. Record the
+    /// model only when those bytes are what landed, so a newer keystroke does
+    /// not become the baseline of an older write.
+    private func watchSaves(of document: NSDocument) {
+        let key = ObjectIdentifier(document)
+        guard saveObservers[key] == nil else { return }
+        saveObservers[key] = document.observe(\.fileModificationDate, options: [.new]) { [weak self, weak document] _, _ in
+            Task { @MainActor [weak self, weak document] in
+                guard let self, let document, let url = document.fileURL else { return }
+                // The SwiftUI document writes a file wrapper and does not implement
+                // `data(ofType:)`. Read the editor, and only keep it when those
+                // bytes are what the save left on disk.
+                guard let editor = self.editorText(of: document) else { return }
+                self.adoptBaseline(editor, for: document, url: url)
+            }
+        }
+    }
+
+    private func editorText(of document: NSDocument) -> String? {
+        for window in document.windowControllers.compactMap(\.window) {
+            if let editor = editorView(in: window) { return editor.string }
+        }
+        return nil
+    }
+
+    private func adoptBaseline(_ text: String, for document: NSDocument, url: URL) {
+        guard (try? String(contentsOf: url, encoding: .utf8)) == text else { return }
+        baselineText[ObjectIdentifier(document)] = text
     }
 
     func scratchID(for document: NSDocument) -> UUID? {
@@ -343,11 +444,6 @@ final class ScratchSession: ObservableObject {
                 document.updateChangeCount(.changeDone)
                 continue
             }
-            // A clean document has already been autosaved. Its editor text is the
-            // last text we saved, even if the file on disk has since changed.
-            if !document.isDocumentEdited, !document.hasUnautosavedChanges {
-                baselineText[ObjectIdentifier(document)] = text
-            }
             guard needsUserSave(document, text: text) else {
                 if document.isDocumentEdited || document.hasUnautosavedChanges {
                     document.updateChangeCount(.changeCleared)
@@ -385,10 +481,10 @@ final class ScratchSession: ObservableObject {
                     document.isDraft = false
                     do {
                         try persist(text, document: document, to: url)
-                        // Saving a document that was just a draft can be followed by
-                        // the file presenter putting the pre-draft bytes back.
-                        // `persist` alone keeps a never-draft file. Here, if the
-                        // bytes moved, write them once more and adopt that date.
+                        // Clearing the draft before `persist` is not enough. The
+                        // presenter puts the pre-draft bytes back afterwards.
+                        // `terminationKeepsDraftTextAndClearsTheDraft` still sees
+                        // "before\n" on disk without this second write.
                         RunLoop.current.run(mode: .default, before: Date(timeIntervalSinceNow: 0.05))
                         if (try? String(contentsOf: url, encoding: .utf8)) != text {
                             try coordinatedWrite(text, to: url, presenter: document)
@@ -399,10 +495,10 @@ final class ScratchSession: ObservableObject {
                         if (try? String(contentsOf: url, encoding: .utf8)) != text {
                             throw CocoaError(.fileWriteUnknown)
                         }
-                        baselineText[ObjectIdentifier(document)] = text
+                        noteSaved(text, on: document)
                     } catch {
                         document.isDraft = true
-                        if scratchID == nil { _ = keepDraftText(text, window: window) }
+                        if scratchID == nil { _ = adoptRecoveredScratch(text, window: window) }
                         document.updateChangeCount(.changeDone)
                         continue
                     }
@@ -422,7 +518,7 @@ final class ScratchSession: ObservableObject {
                 }
                 continue
             }
-            if !keepDraftText(text, window: window) {
+            if !adoptRecoveredScratch(text, window: window) {
                 document.updateChangeCount(.changeDone)
                 continue
             }
@@ -431,15 +527,19 @@ final class ScratchSession: ObservableObject {
         }
     }
 
+    /// Stores a draft that has no file as a Scratch Document for this window, and
+    /// registers it so later edits and quits keep writing that same file.
     /// Empty text is nothing to lose. A failed write of real text returns false.
-    /// Callers pass text they actually read; a missing read never arrives here as "".
-    private func keepDraftText(_ text: String, window: NSWindow?) -> Bool {
+    @discardableResult
+    private func adoptRecoveredScratch(_ text: String, window: NSWindow?) -> Bool {
         if text.isEmpty { return true }
+        guard let window else { return false }
+        let id = UUID()
         let now = Date()
         let placement = placement(of: window)
         do {
             try store.save(
-                id: UUID(),
+                id: id,
                 text: text,
                 meta: ScratchMeta(
                     createdAt: now,
@@ -448,10 +548,22 @@ final class ScratchSession: ObservableObject {
                     tabIndex: placement.tab
                 )
             )
-            return true
         } catch {
             return false
         }
+        lives[id] = Live(text: text, createdAt: now, controller: nil, window: window)
+        let key = ObjectIdentifier(window)
+        scratchByWindow[key] = id
+        if var open = openDocuments[key] {
+            open.scratchID = id
+            open.text = text
+            open.fileName = nil
+            openDocuments[key] = open
+        } else {
+            openDocuments[key] = OpenDocument(text: text, fileName: nil, suggested: "", scratchID: id)
+        }
+        NotificationCenter.default.post(name: .adoptScratchDocument, object: window, userInfo: ["id": id])
+        return true
     }
 
     /// Saves through `NSDocument` so the file presenter and the modification date
@@ -476,7 +588,7 @@ final class ScratchSession: ObservableObject {
     }
 
     /// Used when `NSDocument.save` did not leave the editor text on disk.
-    /// The presenter is told the new modification date by the caller so it does
+    /// The caller sets `fileModificationDate` afterwards so the presenter does
     /// not write its previous checkpoint back over this one.
     private func coordinatedWrite(_ text: String, to url: URL, presenter: NSFilePresenter) throws {
         var coordinationError: NSError?
@@ -564,8 +676,20 @@ final class ScratchSession: ObservableObject {
         document.fileType ?? "net.daringfireball.markdown"
     }
 
+    /// A path is a scratch file only when it lives in this store. A user file
+    /// whose path happens to contain `/Scratch/` is still their file.
+    func isScratchFile(_ url: URL) -> Bool {
+        let file = Self.resolvedPath(url)
+        let root = Self.resolvedPath(store.root)
+        return file == root || file.hasPrefix(root + "/")
+    }
+
+    private static func resolvedPath(_ url: URL) -> String {
+        url.standardizedFileURL.resolvingSymlinksInPath().path
+    }
+
     private func isUserFile(_ url: URL) -> Bool {
-        !url.path.contains("/Scratch/")
+        !isScratchFile(url)
     }
 
     /// A file the user already has, not an autosave or scratch copy.
@@ -636,34 +760,6 @@ final class ScratchSession: ObservableObject {
         recentlyClosed = (try? store.recentlyClosed(limit: 20)) ?? []
     }
 
-    /// AppKit autosaves every edited document. An untitled Scratch Document has
-    /// no file, that autosave fails ("the file isn't in the correct format"),
-    /// and the panel would sit there until someone dismisses it. The scratch
-    /// store is what keeps that text, so swallow the error for those documents
-    /// and let every real file present as usual.
-    private static var didFilterAutosaveErrors = false
-
-    private func installAutosaveErrorFilter() {
-        guard !Self.didFilterAutosaveErrors else { return }
-        Self.didFilterAutosaveErrors = true
-        guard let method = class_getInstanceMethod(NSDocument.self, #selector(NSDocument.presentError(_:))) else { return }
-        typealias Present = @convention(c) (AnyObject, Selector, NSError) -> Bool
-        let present = unsafeBitCast(method_getImplementation(method), to: Present.self)
-        let block: @convention(block) (AnyObject, NSError) -> Bool = { object, error in
-            // Code 259 is the "file isn't in the correct format" failure AppKit
-            // reports when it tries to autosave an untitled document. A scratch
-            // has no file for that to succeed; other errors still present.
-            if let document = object as? NSDocument,
-               document.fileURL == nil,
-               error.domain == NSCocoaErrorDomain,
-               error.code == NSFileReadCorruptFileError {
-                return true
-            }
-            return present(object, #selector(NSDocument.presentError(_:)), error)
-        }
-        method_setImplementation(method, imp_implementationWithBlock(block))
-    }
-
     private func placement(of window: NSWindow?) -> (window: Int, tab: Int) {
         guard let window else { return (0, 0) }
         let documentWindows = NSApp.windows
@@ -678,6 +774,11 @@ final class ScratchSession: ObservableObject {
         let tabIndex = window.tabGroup?.windows.firstIndex(where: { $0 === window }) ?? 0
         return (windowIndex, tabIndex)
     }
+}
+
+/// Associated with an `NSDocument` so a reused address does not inherit its baseline.
+private enum BaselineIdentity: Sendable {
+    nonisolated(unsafe) static var key: UInt8 = 0
 }
 
 /// The completion of `NSDocument.save` is delivered on the main queue.

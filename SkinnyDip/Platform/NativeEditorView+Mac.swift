@@ -240,23 +240,26 @@ struct NativeEditorView: NSViewRepresentable {
             multiSuppressAppKitUndo ? nil : undoManager
         }
 
-        /// Pushes the text view into the document binding immediately. Quit cannot
-        /// wait out the edit debounce, or the last keystrokes never reach the file.
+        /// Pushes a local edit into the document binding immediately. Quit cannot
+        /// wait out the debounce, or the last keystrokes never reach the file.
+        /// A binding that moved without a pending edit is an external reload the
+        /// text view has not drawn yet; copying the view back would drop it.
         func flushPendingEdit() {
             let hadPending = isBindingSyncPending
             debounceTask?.cancel()
             isBindingSyncPending = false
-            guard let textView else { return }
+            guard hadPending, let textView else { return }
             let newText = textView.string
-            let bindingChanged = parent.text != newText
             lastEditorText = newText
-            if bindingChanged {
+            if parent.text != newText {
                 parent.text = newText
             }
-            // A pending debounce is a local edit that has not been committed yet.
-            if hadPending || bindingChanged {
-                ScratchSession.shared.noteUserFileEdit(in: textView.window)
-            }
+            ScratchSession.shared.noteUserFileEdit(in: textView.window)
+        }
+
+        /// The document binding changed from outside the text view (a reload).
+        func replaceBindingFromOutside(_ text: String) {
+            parent.text = text
         }
 
         func textDidChange(_ notification: Notification) {

@@ -1,4 +1,4 @@
-#if os(macOS)
+#if os(macOS) && DEBUG
 import AppKit
 import Testing
 @testable import SkinnyDip
@@ -231,6 +231,107 @@ struct QuitSaveTests {
 
         #expect(!document.isDocumentEdited)
         #expect(try String(contentsOf: url, encoding: .utf8) == outside)
+    }
+
+    /// Open A, edit to B, let autosave write B, edit back to A, quit before the
+    /// next autosave. The file must end as A. The baseline has to move to B when
+    /// that autosave lands, or quit treats A as already saved and leaves B on disk.
+    @Test func terminationWritesARevertToTheLoadedTextAfterAutosave() async throws {
+        let loaded = "A\n"
+        let edited = "B\n"
+        let url = try Self.makeFile(loaded)
+        let document = try await Self.open(url)
+        defer { Self.cleanup(document: document, url: url) }
+        try await Self.replaceText(in: document, with: edited)
+        var autosaved = false
+        for _ in 0..<40 {
+            if (try? String(contentsOf: url, encoding: .utf8)) == edited,
+               !document.isDocumentEdited, !document.hasUnautosavedChanges {
+                autosaved = true
+                break
+            }
+            try await Task.sleep(for: .milliseconds(200))
+        }
+        try #require(autosaved)
+
+        try await Self.replaceText(in: document, with: loaded)
+        _ = ScratchSession.shared.terminate()
+
+        #expect(try String(contentsOf: url, encoding: .utf8) == loaded)
+    }
+
+    /// An external reload updates the binding before the text view redraws.
+    /// Flushing must not copy the stale view back over that reload.
+    @Test func flushDoesNotPushAStaleTextViewOverAnExternalReload() async throws {
+        let url = try Self.makeFile("loaded\n")
+        let document = try await Self.open(url)
+        defer { Self.cleanup(document: document, url: url) }
+        let editor = try await Self.editor(in: document)
+        let coordinator = try #require(editor.editorCoordinator)
+        coordinator.replaceBindingFromOutside("reloaded\n")
+        document.updateChangeCount(.changeCleared)
+
+        coordinator.flushPendingEdit()
+
+        #expect(coordinator.parent.text == "reloaded\n")
+        #expect(editor.string == "loaded\n")
+        #expect(!document.isDocumentEdited)
+        _ = ScratchSession.shared.terminate()
+        #expect(try String(contentsOf: url, encoding: .utf8) == "loaded\n")
+    }
+
+    /// A recovered draft with no file is registered on its window. Cancelling
+    /// quit and editing again still writes that same scratch.
+    @Test func terminationLinksARecoveredDraftSoLaterEditsStayWithIt() async throws {
+        let url = try Self.makeFile("draft-body\n")
+        let document = try await Self.open(url)
+        let before = Set((try? ScratchSession.shared.store.open())?.map(\.id) ?? [])
+        defer {
+            Self.discardScratches(createdAfter: before)
+            Self.cleanup(document: document, url: url)
+        }
+        try FileManager.default.removeItem(at: url)
+        document.isDraft = true
+
+        _ = ScratchSession.shared.terminate()
+
+        let id = try #require(ScratchSession.shared.scratchID(for: document))
+        #expect(!document.isDraft)
+        ScratchSession.shared.isTerminating = false
+        try await Self.replaceText(in: document, with: "kept-editing\n")
+        _ = ScratchSession.shared.terminate()
+
+        let saved = (try? ScratchSession.shared.store.open())?.first { $0.id == id }
+        #expect(saved?.text == "kept-editing\n")
+    }
+
+    /// `~/Projects/Scratch/notes.md` is the user's file. Only the scratch store's
+    /// own root is excluded.
+    @Test func terminationSavesAUserFileInsideADirectoryNamedScratch() async throws {
+        let tree = FileManager.default.temporaryDirectory
+            .appendingPathComponent("quit-\(UUID().uuidString)", isDirectory: true)
+        let directory = tree
+            .appendingPathComponent("Projects", isDirectory: true)
+            .appendingPathComponent("Scratch", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let url = directory.appendingPathComponent("notes.md")
+        try Data("A\n".utf8).write(to: url)
+        defer {
+            try? FileManager.default.removeItem(at: tree)
+        }
+        #expect(url.path.contains("/Scratch/"))
+        #expect(!ScratchSession.shared.isScratchFile(url))
+        #expect(ScratchSession.shared.isScratchFile(
+            ScratchSession.shared.store.root.appendingPathComponent("notes.md")
+        ))
+        let document = try await Self.open(url)
+        defer { Self.cleanup(document: document, url: url) }
+        let edited = "A\nedited\n"
+        try await Self.replaceText(in: document, with: edited)
+
+        _ = ScratchSession.shared.terminate()
+
+        #expect(try String(contentsOf: url, encoding: .utf8) == edited)
     }
 
     private static func makeFile(_ text: String) throws -> URL {

@@ -323,6 +323,15 @@ enum DebugDrive {
         task = Task { @MainActor in await runFile(URL(fileURLWithPath: path)) }
     }
 
+    private static func window(opening path: String) -> NSWindow? {
+        let wanted = URL(fileURLWithPath: path).standardizedFileURL.resolvingSymlinksInPath().path
+        return NSApp.windows.first { window in
+            guard let document = window.windowController?.document as? NSDocument,
+                  let url = document.fileURL else { return false }
+            return url.standardizedFileURL.resolvingSymlinksInPath().path == wanted
+        }
+    }
+
     private static func runFile(_ url: URL) async {
         let resultURL = URL(fileURLWithPath: url.path + ".result.json")
         func write(_ result: DriveResult) {
@@ -337,24 +346,34 @@ enum DebugDrive {
             write(DriveResult(state: "done", ok: false, error: "cannot read \(url.path): \(error)"))
             return
         }
-        // Wait for a document window whose editor is wired up.
-        var ready = false
+        // Wait for a document window whose editor is wired up. `--open` names the
+        // file in a sidecar; drive that window even if a restored Tab is in front.
+        let openedPath = (try? String(contentsOf: URL(fileURLWithPath: url.path + ".open"), encoding: .utf8))
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+        var target: NSWindow?
         for _ in 0..<120 {
-            if let window = DocumentTabs.frontDocumentTab(), let editor = DriveExecutor.findEditor(in: window),
-               editor.editorCoordinator != nil {
-                ready = true
+            if let openedPath, let window = Self.window(opening: openedPath),
+               let editor = DriveExecutor.findEditor(in: window), editor.editorCoordinator != nil {
+                window.makeKeyAndOrderFront(nil)
+                target = window
+                break
+            }
+            if openedPath == nil, let window = DocumentTabs.frontDocumentTab(),
+               let editor = DriveExecutor.findEditor(in: window), editor.editorCoordinator != nil {
+                target = window
                 break
             }
             try? await Task.sleep(for: .milliseconds(500))
         }
-        guard ready else {
-            write(DriveResult(state: "done", ok: false, error: "no editor window after 60 s"))
+        guard let target else {
+            let which = openedPath.map { " for \($0)" } ?? ""
+            write(DriveResult(state: "done", ok: false, error: "no editor window\(which) after 60 s"))
             if script.quit { NSApp.terminate(nil) }
             return
         }
         // Let the window settle (restore, tab strip) before the first step.
         try? await Task.sleep(for: .seconds(1))
-        let executor = DriveExecutor { DocumentTabs.frontDocumentTab() }
+        let executor = DriveExecutor { target }
         executor.onUpdate = { write($0) }
         await executor.run(script)
         if script.quit {

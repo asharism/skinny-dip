@@ -31,8 +31,8 @@ bundle_id=com.hitesh.SkinnyDipAgent
 derived=.build/agent
 root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$root"
-app="$derived/Build/Products/Debug/Skinny.app"
-binary="$root/$app/Contents/MacOS/Skinny"
+app="$root/$derived/Build/Products/Debug/Skinny.app"
+binary="$app/Contents/MacOS/Skinny"
 container="$HOME/Library/Containers/$bundle_id/Data"
 tmp="$container/tmp"
 
@@ -61,9 +61,14 @@ if [[ $keep_scratch == 0 ]]; then
 fi
 
 if [[ -n $open_path ]]; then
-  open -n -F --env "SKINNYDIP_DRIVE=$tmp/$name" "$app" --args "$open_path"
+  # A document operand, not `--args`. `--args` lands in argv, which DocumentGroup
+  # never opens. Resolve first so a relative path is still that file. The sidecar
+  # tells the drive which window is that document when other Tabs restored too.
+  open_path=$(cd "$(dirname "$open_path")" && pwd)/$(basename "$open_path")
+  printf '%s' "$open_path" > "$tmp/$name.open"
+  open -n -F -a "$app" --env "SKINNYDIP_DRIVE=$tmp/$name" "$open_path"
 else
-  open -n -F --env "SKINNYDIP_DRIVE=$tmp/$name" "$app"
+  open -n -F -a "$app" --env "SKINNYDIP_DRIVE=$tmp/$name"
 fi
 pid=""
 for _ in $(seq 60); do
