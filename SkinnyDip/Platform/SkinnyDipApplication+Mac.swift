@@ -3,6 +3,14 @@ import AppKit
 
 /// Intercepts Writing Tools menu actions so the editor can prepare its selection first (MarkEdit `Application.swift`).
 final class SkinnyDipApplication: NSApplication {
+    /// AppKit reviews unsaved documents inside `super.terminate` before it asks the
+    /// delegate, so the quit save has to finish before that review or the save panel
+    /// is already on screen (ADR-0007).
+    override func terminate(_ sender: Any?) {
+        ScratchSession.shared.prepareForQuit()
+        super.terminate(sender)
+    }
+
     override func sendAction(_ action: Selector, to target: Any?, from sender: Any?) -> Bool {
         if action == Self.showWritingToolsAction {
             Task { @MainActor in

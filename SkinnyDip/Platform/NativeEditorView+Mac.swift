@@ -240,6 +240,19 @@ struct NativeEditorView: NSViewRepresentable {
             multiSuppressAppKitUndo ? nil : undoManager
         }
 
+        /// Pushes the text view into the document binding immediately. Quit cannot
+        /// wait out the edit debounce, or the last keystrokes never reach the file.
+        func flushPendingEdit() {
+            debounceTask?.cancel()
+            isBindingSyncPending = false
+            guard let textView else { return }
+            let newText = textView.string
+            lastEditorText = newText
+            if parent.text != newText {
+                parent.text = newText
+            }
+        }
+
         func textDidChange(_ notification: Notification) {
             guard let textView else { return }
             // A text edit invalidates the occurrence session's term and ranges.

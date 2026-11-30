@@ -19,7 +19,7 @@ final class ScratchSession: ObservableObject {
 
     private var queue: [Queued] = []
     private var pendingRestore = false
-    private(set) var isTerminating = false
+    var isTerminating = false
     private var lives: [UUID: Live] = [:]
     private var scratchByWindow: [ObjectIdentifier: UUID] = [:]
     private var openDocuments: [ObjectIdentifier: OpenDocument] = [:]
@@ -233,10 +233,23 @@ final class ScratchSession: ObservableObject {
         unflushed.remove(id)
     }
 
+    /// Quit asked the delegate. The save itself already ran from `NSApplication.terminate`
+    /// before AppKit's unsaved-document review; this marks the quit so closing a Scratch
+    /// Document keeps it for the next launch instead of moving it to Recently Closed.
     func terminate() -> NSApplication.TerminateReply {
         isTerminating = true
-        saveAll()
+        prepareForQuit()
         return .terminateNow
+    }
+
+    /// Writes every open document and clears the ones that made it to disk.
+    /// A file that cannot be written stays edited, so AppKit's save panel can
+    /// still ask about that document alone.
+    func prepareForQuit() {
+        flushEditors()
+        saveAll()
+        saveUserFiles()
+        preserveDrafts()
     }
 
     /// Writes every Scratch Document with its placement, the way quit does.
@@ -249,20 +262,175 @@ final class ScratchSession: ObservableObject {
                 windowIndex: placement.window,
                 tabIndex: placement.tab
             )
-            try? store.save(id: id, text: live.text, meta: meta)
-            (live.window?.windowController?.document as? NSDocument)?.updateChangeCount(.changeCleared)
+            let document = live.window?.windowController?.document as? NSDocument
+            do {
+                try store.save(id: id, text: live.text, meta: meta)
+                document?.updateChangeCount(.changeCleared)
+            } catch {
+                document?.updateChangeCount(.changeDone)
+            }
         }
     }
 
-    /// Saves edited documents that live in the user's own files, in place.
+    /// Saves documents that live in the user's own files, in place.
+    /// The editor is the text to keep: SwiftUI often has the new Markdown in the
+    /// text view before it marks the document edited, and quit used to drop it.
     func saveUserFiles() {
         for document in NSDocumentController.shared.documents {
-            guard let url = document.fileURL, !document.isDraft, document.isDocumentEdited,
-                  !url.path.contains("/Scratch/")
-            else { continue }
-            try? document.write(to: url, ofType: document.fileType ?? "net.daringfireball.markdown")
+            guard let url = document.fileURL, !document.isDraft, isUserFile(url) else { continue }
+            let editor = text(of: document)
+            let disk = try? String(contentsOf: url, encoding: .utf8)
+            let dirty = document.isDocumentEdited || (editor != nil && editor != disk)
+            guard dirty else { continue }
+            guard let editor else {
+                writeDocumentModel(document, to: url)
+                continue
+            }
+            do {
+                try persist(editor, document: document, to: url)
+                document.updateChangeCount(.changeCleared)
+            } catch {
+                if !document.isDocumentEdited { document.updateChangeCount(.changeDone) }
+            }
+        }
+    }
+
+    /// A draft (Duplicate, an import, a locked file AppKit will not overwrite) still
+    /// prompts on quit even after its change count is cleared. Keep the text as a
+    /// Scratch Document, and write a real user file in place when that succeeds.
+    /// A failed write of a file the user already has leaves the draft edited.
+    private func preserveDrafts() {
+        for document in NSDocumentController.shared.documents where document.isDraft {
+            let text = text(of: document) ?? ""
+            let window = document.windowControllers.compactMap(\.window).first
+            let alreadyScratch = window.map { scratchByWindow[ObjectIdentifier($0)] != nil } ?? false
+            if let url = document.fileURL, isDurableUserFile(url) {
+                do {
+                    try persist(text, document: document, to: url)
+                } catch {
+                    if !alreadyScratch { _ = keepDraftText(text) }
+                    document.updateChangeCount(.changeDone)
+                    continue
+                }
+                document.isDraft = false
+                document.updateChangeCount(.changeCleared)
+                continue
+            }
+            if !alreadyScratch, !keepDraftText(text) {
+                document.updateChangeCount(.changeDone)
+                continue
+            }
+            document.isDraft = false
             document.updateChangeCount(.changeCleared)
         }
+    }
+
+    /// Empty text is nothing to lose. A failed write of real text returns false.
+    private func keepDraftText(_ text: String) -> Bool {
+        if text.isEmpty { return true }
+        let now = Date()
+        do {
+            try store.save(
+                id: UUID(),
+                text: text,
+                meta: ScratchMeta(createdAt: now, updatedAt: now, windowIndex: 0, tabIndex: 0)
+            )
+            return true
+        } catch {
+            return false
+        }
+    }
+
+    private func writeDocumentModel(_ document: NSDocument, to url: URL) {
+        do {
+            try document.write(to: url, ofType: fileType(of: document))
+            document.updateChangeCount(.changeCleared)
+        } catch {
+            if !document.isDocumentEdited { document.updateChangeCount(.changeDone) }
+        }
+    }
+
+    /// `document.write` goes through the file's security scope. It can still
+    /// persist the last checkpoint instead of the text view, so the editor
+    /// string is written directly when the file does not match it yet.
+    private func persist(_ text: String, document: NSDocument, to url: URL) throws {
+        try? document.write(to: url, ofType: fileType(of: document))
+        if (try? String(contentsOf: url, encoding: .utf8)) == text { return }
+        try coordinatedWrite(text, to: url, presenter: document)
+        if (try? String(contentsOf: url, encoding: .utf8)) != text {
+            throw CocoaError(.fileWriteUnknown)
+        }
+    }
+
+    private func coordinatedWrite(_ text: String, to url: URL, presenter: NSFilePresenter) throws {
+        var coordinationError: NSError?
+        var writeError: Error?
+        NSFileCoordinator(filePresenter: presenter).coordinate(
+            writingItemAt: url,
+            options: .forReplacing,
+            error: &coordinationError
+        ) { target in
+            do {
+                try Data(text.utf8).write(to: target, options: .atomic)
+            } catch {
+                writeError = error
+            }
+        }
+        if let coordinationError { throw coordinationError }
+        if let writeError { throw writeError }
+    }
+
+    private func flushEditors() {
+        for window in NSApp.windows {
+            guard let editor = editorView(in: window) else { continue }
+            editor.editorCoordinator?.flushPendingEdit()
+            let text = editor.string
+            let key = ObjectIdentifier(window)
+            if var open = openDocuments[key] {
+                open.text = text
+                openDocuments[key] = open
+            }
+            if let id = scratchByWindow[key], var live = lives[id] {
+                live.text = text
+                lives[id] = live
+            }
+        }
+    }
+
+    private func text(of document: NSDocument) -> String? {
+        let windows = document.windowControllers.compactMap(\.window)
+        for window in windows {
+            if let editor = editorView(in: window) { return editor.string }
+        }
+        guard let data = try? document.data(ofType: fileType(of: document)) else { return nil }
+        return String(data: data, encoding: .utf8)
+    }
+
+    private func editorView(in window: NSWindow) -> NativeEditorTextView? {
+        guard let content = window.contentView else { return nil }
+        func find(_ view: NSView) -> NativeEditorTextView? {
+            if let text = view as? NativeEditorTextView { return text }
+            for child in view.subviews {
+                if let found = find(child) { return found }
+            }
+            return nil
+        }
+        return find(content)
+    }
+
+    private func fileType(of document: NSDocument) -> String {
+        document.fileType ?? "net.daringfireball.markdown"
+    }
+
+    private func isUserFile(_ url: URL) -> Bool {
+        !url.path.contains("/Scratch/")
+    }
+
+    /// A file the user already has, not an autosave or scratch copy.
+    private func isDurableUserFile(_ url: URL) -> Bool {
+        guard isUserFile(url), !url.path.contains("Autosave Information") else { return false }
+        var directory: ObjCBool = false
+        return FileManager.default.fileExists(atPath: url.path, isDirectory: &directory) && !directory.boolValue
     }
 
     func discardScratch(id: UUID) {
