@@ -17,18 +17,22 @@ import MarkdownCore
 /// as VS Code does. A caret move, not an edit: no undo step.
 extension NativeEditorTextView {
     override func moveToLeftEndOfLine(_ sender: Any?) {
+        if multiMoveLineStart(extending: false) { return }
         if !moveToSmartLineStart(extending: false) { super.moveToLeftEndOfLine(sender) }
     }
 
     override func moveToLeftEndOfLineAndModifySelection(_ sender: Any?) {
+        if multiMoveLineStart(extending: true) { return }
         if !moveToSmartLineStart(extending: true) { super.moveToLeftEndOfLineAndModifySelection(sender) }
     }
 
     override func moveToBeginningOfLine(_ sender: Any?) {
+        if multiMoveLineStart(extending: false) { return }
         if !moveToSmartLineStart(extending: false) { super.moveToBeginningOfLine(sender) }
     }
 
     override func moveToBeginningOfLineAndModifySelection(_ sender: Any?) {
+        if multiMoveLineStart(extending: true) { return }
         if !moveToSmartLineStart(extending: true) { super.moveToBeginningOfLineAndModifySelection(sender) }
     }
 

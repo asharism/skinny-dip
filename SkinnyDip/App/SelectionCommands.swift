@@ -20,6 +20,13 @@ struct SelectionCommands: Commands {
             Button("Undo Selection") { send(#selector(NativeEditorTextView.skinnyDipUndoSelection(_:))) }
                 .keyboardShortcut("u")
 
+            // Empty carets (#119)
+            Divider()
+            Button("Add Caret Above") { send(#selector(NativeEditorTextView.skinnyDipAddCaretAbove(_:))) }
+                .keyboardShortcut(.upArrow, modifiers: [.command, .option])
+            Button("Add Caret Below") { send(#selector(NativeEditorTextView.skinnyDipAddCaretBelow(_:))) }
+                .keyboardShortcut(.downArrow, modifiers: [.command, .option])
+
             Divider()
             Button("Select Line") { send(#selector(NSResponder.selectLine(_:))) }
                 .keyboardShortcut("l")

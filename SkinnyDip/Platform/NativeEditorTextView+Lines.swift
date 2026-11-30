@@ -33,7 +33,7 @@ extension NativeEditorTextView {
     /// Runs a line command's shortcut while this editor has focus. Unfocused
     /// (the Preview or a Settings field), it leaves the key to the menu.
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
-        if window?.firstResponder === self, let action = Self.lineCommand(for: event) ?? Self.occurrenceCommand(for: event) {
+        if window?.firstResponder === self, let action = Self.lineCommand(for: event) ?? Self.occurrenceCommand(for: event) ?? Self.multiCaretCommand(for: event) {
             _ = tryToPerform(action, with: self)
             return true
         }

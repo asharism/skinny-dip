@@ -54,7 +54,10 @@ struct NativeEditorView: NSViewRepresentable {
         private var lines: LineNumbering?
         private(set) var gutter: NativeEditorGutter
         /// Where the current-line band was last drawn, so a caret move redraws only the two bands.
-        var drawnCurrentLine: NSRect?
+        var drawnCurrentLines: [NSRect] = []
+        /// Multi-Selection #119: AppKit must not register its own undo while the
+        /// combined edit applies; one inverse edit is registered instead.
+        var multiSuppressAppKitUndo = false
 
         init(parent: NativeEditorView) {
             self.parent = parent
@@ -139,6 +142,7 @@ struct NativeEditorView: NSViewRepresentable {
                 restyleAll(textView)
                 highlighter?.theme = next
                 highlighter?.highlightNow()
+                textView.multiRefreshCarets()
             }
             if parent.showsLineNumbers != gutter.isVisible, let textView {
                 gutter.isVisible = parent.showsLineNumbers
@@ -168,6 +172,7 @@ struct NativeEditorView: NSViewRepresentable {
         private func replaceAll(with text: String, in textView: NativeEditorTextView) {
             isApplyingRemoteEdit = true
             defer { isApplyingRemoteEdit = false }
+            textView.multiCollapse()
             let whole = NSRange(location: 0, length: (textView.string as NSString).length)
             textView.breakUndoCoalescing()
             if textView.shouldChangeText(in: whole, replacementString: text) {
@@ -214,7 +219,7 @@ struct NativeEditorView: NSViewRepresentable {
         // MARK: NSTextViewDelegate
 
         func undoManager(for view: NSTextView) -> UndoManager? {
-            undoManager
+            multiSuppressAppKitUndo ? nil : undoManager
         }
 
         func textDidChange(_ notification: Notification) {
@@ -223,6 +228,10 @@ struct NativeEditorView: NSViewRepresentable {
             textView.occurrenceSessionEndedByExternalSelection()
             linesDidChange()
             refreshCurrentLine()
+            if !textView.multiExtras.isEmpty {
+                textView.setNeedsDisplay(textView.visibleRect)
+                textView.multiRefreshCarets()
+            }
             highlighter?.textDidChange()
             let newText = textView.string
             lastEditorText = newText
@@ -246,8 +255,11 @@ struct NativeEditorView: NSViewRepresentable {
         }
 
         func textViewDidChangeSelection(_ notification: Notification) {
-            guard let textView else { return }
+            guard let textView, !textView.multiApplying else { return }
             refreshCurrentLine()
+            textView.multiRefreshCarets()
+            let count = textView.multiSelections.count
+            if parent.controller.selectionCount != count { parent.controller.selectionCount = count }
             let ranges = textView.selectedRanges.map(\.rangeValue)
             let main = ranges.first ?? NSRange(location: 0, length: 0)
             parent.controller.cursorUTF16 = main.location
@@ -308,14 +320,17 @@ struct NativeEditorView: NSViewRepresentable {
         @objc private func frameChanged(_ notification: Notification) {
             invalidateGutter()
             refreshCurrentLine()
+            textView?.multiRefreshCarets()
         }
 
         @objc private func windowKeyChanged(_ notification: Notification) {
             guard let window = notification.object as? NSWindow, window === textView?.window else { return }
             refreshCurrentLine()
+            textView?.multiRefreshCarets()
         }
 
         func textViewWritingToolsWillBegin(_ textView: NSTextView) {
+            (textView as? NativeEditorTextView)?.multiCollapse()
             DispatchQueue.main.async { [weak self] in self?.refreshCurrentLine() }
         }
 

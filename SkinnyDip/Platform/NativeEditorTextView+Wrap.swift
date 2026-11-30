@@ -20,6 +20,8 @@ extension NativeEditorTextView {
     }
 
     override func insertText(_ string: Any, replacementRange: NSRange) {
+        // Multi-Selection (#119): type at every selection.
+        if multiInsertText(string, replacementRange: replacementRange) { return }
         if isTypingFromKeyboard,
            replacementRange.location == NSNotFound || replacementRange == selectedRange(),
            let typed = (string as? String) ?? (string as? NSAttributedString)?.string,
@@ -28,6 +30,9 @@ extension NativeEditorTextView {
            perform({ MarkdownEditing.wrap($0, with: character) }) {
             return
         }
+        // An insert the Multi-Selection declined (autocorrect, marked text):
+        // collapse so no stale extra caret survives a single-selection insert.
+        if multiSelections.count > 1, !hasMarkedText(), !isWritingToolsActive { multiCollapse() }
         super.insertText(string, replacementRange: replacementRange)
     }
 

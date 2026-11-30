@@ -11,6 +11,8 @@ struct EditorViewport: Equatable {
 @MainActor
 final class EditorController: ObservableObject {
     @Published var cursorUTF16 = 0
+    /// Multi-Selection count (#119); the footer shows it while > 1.
+    @Published var selectionCount = 1
     @Published var viewport = EditorViewport(topLine: 1, fraction: 0)
     #if DEBUG
     /// Soak harness (#62): the editor calls this with every text change it reports.

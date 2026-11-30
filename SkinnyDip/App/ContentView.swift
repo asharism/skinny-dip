@@ -351,6 +351,9 @@ struct ContentView: View {
             HStack(spacing: metrics.chipPaddingH * 1.5) {
                 Text(words).fixedSize()
                 Text("Ln \(position.line), Col \(position.column)").fixedSize()
+                if editor.selectionCount > 1 {
+                    Text("\(editor.selectionCount) selections").fixedSize()
+                }
                 Spacer(minLength: metrics.chipPaddingH)
                 Text(saveState).fixedSize()
             }

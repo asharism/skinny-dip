@@ -11,6 +11,26 @@ final class NativeEditorTextView: NSTextView, EditorResponder {
     /// Tests point this at a private pasteboard.
     var pasteboard: NSPasteboard = .general
 
+    /// Multi-Selection (#119): extra carets/ranges AppKit cannot hold (it drops
+    /// empty ranges); the primary stays in `selectedRange`.
+    var multiExtras: [NSRange] = [] {
+        didSet {
+            if multiExtras.isEmpty, !multiApplying { multiBreakTyping() }
+            setNeedsDisplay(visibleRect)
+            multiRefreshCarets()
+            editorCoordinator?.textViewDidChangeSelection(Notification(name: NSTextView.didChangeSelectionNotification, object: self))
+        }
+    }
+    /// The indicators the Multi-Selection owns; AppKit's subviews untouched.
+    var multiIndicators: [NSTextInsertionIndicator] = []
+    /// True while the Multi-Selection sets selections itself.
+    var multiApplying = false
+    /// The open typing run, so consecutive keystrokes stay one undo step.
+    var multiTypingSession: MultiTypingSession?
+    /// ⌥-click tracking: where the click landed and the ranges before it.
+    var multiClickLocation: NSPoint?
+    var multiClickRangesBefore: [NSRange] = []
+
     /// Occurrence session (#117): the term, its matching mode, and the order
     /// ⌘D added selections (the last is primary). Selections themselves live
     /// in AppKit's `selectedRanges`.

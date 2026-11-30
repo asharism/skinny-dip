@@ -77,6 +77,7 @@ struct GutterRow: Equatable {
 extension NativeEditorTextView {
     override func drawBackground(in rect: NSRect) {
         super.drawBackground(in: rect)
+        multiDrawExtraSelections(in: rect)
         editorCoordinator?.drawGutterBackground(in: rect)
         editorCoordinator?.drawCurrentLine(in: rect, textView: self)
         editorCoordinator?.drawGutter(in: rect, textView: self)
@@ -167,10 +168,10 @@ extension NativeEditorView.Coordinator {
         let numberRight = gutter.numberRight
         let muted = gutter.attributes(color: gutter.theme.muted)
         let current = gutter.attributes(color: gutter.theme.foreground)
-        let currentLine = showsCurrentLine ? currentLineNumber() : nil
+        let currentLines = showsCurrentLine ? Set(currentLineNumbers()) : []
         for row in gutterRows(in: rect, textView: textView) {
             let box = NSRect(x: 0, y: row.rect.minY, width: numberRight, height: row.rect.height)
-            let attributes = row.line == currentLine ? current : muted
+            let attributes = currentLines.contains(row.line) ? current : muted
             ("\(row.line)" as NSString).draw(with: box, options: [.usesLineFragmentOrigin], attributes: attributes)
         }
     }
@@ -181,14 +182,35 @@ extension NativeEditorView.Coordinator {
     /// across the text view. Nil for a non-empty selection. Focus is checked
     /// separately, by `showsCurrentLine`.
     func currentLineRect() -> NSRect? {
+        guard let textView, textView.selectedRange().length == 0 else { return nil }
+        return currentLineRect(at: textView.selectedRange().location)
+    }
+
+    /// A band on every caret line (#119): the Multi-Selection highlights each
+    /// line it has an empty caret on.
+    func currentLineRects() -> [NSRect] {
+        guard let textView else { return [] }
+        return textView.multiSelections
+            .filter { $0.range.length == 0 }
+            .compactMap { currentLineRect(at: $0.range.location) }
+    }
+
+    /// The gutter numbers that get the current-line colour: every caret line.
+    func currentLineNumbers() -> [Int] {
+        guard let textView else { return [] }
+        let lines = lineNumbering(of: textView.string)
+        return textView.multiSelections
+            .filter { $0.range.length == 0 }
+            .map { lines.line(atUTF16: $0.range.location) }
+    }
+
+    func currentLineRect(at caret: Int) -> NSRect? {
         guard let textView,
               let layoutManager = textView.textLayoutManager,
               let contentManager = layoutManager.textContentManager
         else { return nil }
-        let ranges = textView.selectedRanges.map(\.rangeValue)
-        guard ranges.count == 1, let caret = ranges.first, caret.length == 0 else { return nil }
         let lines = lineNumbering(of: textView.string)
-        let line = lines.line(atUTF16: caret.location)
+        let line = lines.line(atUTF16: caret)
         let start = lines.start(ofLine: line)
         let end = line < lines.count ? lines.start(ofLine: line + 1) : (textView.string as NSString).length
         let origin = textView.textContainerOrigin
@@ -234,30 +256,27 @@ extension NativeEditorView.Coordinator {
         guard let textView, let window = textView.window else { return false }
         return window.firstResponder === textView
             && window.isKeyWindow
-            && textView.selectedRange().length == 0
             && !textView.isWritingToolsActive
     }
 
-    private func currentLineNumber() -> Int? {
-        guard let textView else { return nil }
-        return lineNumbering(of: textView.string).line(atUTF16: textView.selectedRange().location)
-    }
-
     func drawCurrentLine(in rect: NSRect, textView: NSTextView) {
-        guard showsCurrentLine, let band = currentLineRect(), band.intersects(rect) else { return }
+        guard showsCurrentLine else { return }
         gutter.theme.currentLine.setFill()
-        band.intersection(rect).fill(using: .sourceOver)
+        for band in currentLineRects() where band.intersects(rect) {
+            band.intersection(rect).fill(using: .sourceOver)
+        }
     }
 
-    /// After a caret move, an edit or a focus change: redraws the old band and the new one.
+    /// After a caret move, an edit or a focus change: redraws the old bands and
+    /// the new ones.
     func refreshCurrentLine() {
         guard let textView else { return }
-        let next = showsCurrentLine ? currentLineRect() : nil
-        if let drawnCurrentLine { textView.setNeedsDisplay(drawnCurrentLine) }
-        if let next { textView.setNeedsDisplay(next) }
+        let next = showsCurrentLine ? currentLineRects() : []
+        for band in drawnCurrentLines { textView.setNeedsDisplay(band) }
+        for band in next { textView.setNeedsDisplay(band) }
         // The old and new numbers change colour too.
-        if drawnCurrentLine != next { invalidateGutter() }
-        drawnCurrentLine = next
+        if drawnCurrentLines != next { invalidateGutter() }
+        drawnCurrentLines = next
     }
 
     /// The gutter strip of the visible rect, for redraws after an edit or a scroll.

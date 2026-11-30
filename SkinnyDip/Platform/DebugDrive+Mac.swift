@@ -23,6 +23,8 @@ struct DriveStep: Codable, Equatable {
     var path: String?
     /// Sender tag for the `selector` step (find panel actions read it).
     var tag: Int?
+    /// Multi-Selection #119: caret offsets for the `multiCarets` step.
+    var locations: [Int]?
 }
 
 struct DriveScript: Codable, Equatable {
@@ -204,6 +206,13 @@ final class DriveExecutor {
             let range = NSRange(location: location, length: length)
             guard NSMaxRange(range) <= (textView.string as NSString).length else { throw Failure("range outside the text") }
             textView.setSelectedRange(range)
+        case "multiCarets":
+            try focusEditor()
+            let textView = try editor().textView
+            guard let locations = step.locations else { throw Failure("multiCarets needs `locations`") }
+            let length = (textView.string as NSString).length
+            guard locations.allSatisfy({ $0 >= 0 && $0 <= length }) else { throw Failure("caret outside the text") }
+            textView.multiExtras = locations.map { NSRange(location: $0, length: 0) }
         case "focusEditor":
             try focusEditor()
         case "focusPreview":

@@ -118,8 +118,13 @@ extension NativeEditorTextView {
     }
 
     override func cancelOperation(_ sender: Any?) {
-        if selectedRanges.count > 1 {
-            collapseOccurrencesToPrimary()
+        if multiSelections.count > 1 {
+            // Keep the primary: the occurrence session's last-added selection,
+            // else the last caret in document order.
+            let primary = occurrenceAdded.last ?? selectedRange()
+            occurrenceSessionEndedByExternalSelection()
+            multiBreakTyping()
+            multiSetSelections([(primary, true)])
             return
         }
         super.cancelOperation(sender)
@@ -127,7 +132,16 @@ extension NativeEditorTextView {
 
     override func setSelectedRanges(_ ranges: [NSValue], affinity: NSSelectionAffinity, stillSelecting: Bool) {
         occurrenceSessionEndedByExternalSelection()
+        // AppKit owning several ranges (column, find Select All): our extras
+        // step aside so selections are not counted twice.
+        if ranges.count != 1, !multiApplying { multiExtras = [] }
+        if !multiApplying { multiBreakTyping() }
         super.setSelectedRanges(ranges, affinity: affinity, stillSelecting: stillSelecting)
+    }
+
+    override func setSelectedRange(_ charRange: NSRange, affinity: NSSelectionAffinity, stillSelecting: Bool) {
+        if !multiApplying { multiBreakTyping() }
+        super.setSelectedRange(charRange, affinity: affinity, stillSelecting: stillSelecting)
     }
 
     /// Any selection change the user makes outside the session ends it.
