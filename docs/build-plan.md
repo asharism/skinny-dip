@@ -131,7 +131,7 @@ MVP = the smallest app that replaces the Sublime + VS Code preview round-trip on
 **In**
 
 - Open/save `.md` files (DocumentGroup: autosave, versions, recents, Finder double-click)
-- Editor: monospace, soft wrap, undo, native Mac text navigation, find (⌘F), multi-cursor (⌘D, add cursor above/below, ⌘-click), spell check, dictation, Writing Tools
+- Editor: monospace, soft wrap, undo, native Mac text navigation, find (⌘F, Editor-only find bar), Multi-Selection (⌘D, ⇧⌘L, ⌘U, ⌥⌘↑/↓, ⌥-click, ⌥-drag column; shipped #114–#121, ADR-0013), spell check, dictation, Writing Tools
 - Live preview, debounced, scroll position kept across updates
 - GFM: tables, task lists, strikethrough, autolinks, fenced code with highlighting
 - Copy as Rich Text (⌘C), Copy as Markdown (⌘⇧C), Copy as HTML (⌥⌘C)
