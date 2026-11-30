@@ -49,11 +49,24 @@ struct FindEditorTests {
         return finder
     }
 
+    /// The finder retains its client and bar past the test unless both are cleared.
+    private func releaseFinder(_ finder: NSTextFinder) {
+        finder.cancelFindIndicator()
+        finder.performAction(.hideFindInterface)
+        if let container = finder.findBarContainer {
+            container.isFindBarVisible = false
+            container.findBarView = nil
+        }
+        finder.findBarContainer = nil
+        finder.setValue(nil, forKey: "client")
+    }
+
     @Test func findBarSelectAllGivesEveryMatch() throws {
         let harness = NativeEditorHarness(text: "cat one cat two cat")
         defer { harness.teardown() }
         let textView = try harness.focus()
         let finder = makeFinder(textView, search: "cat")
+        defer { releaseFinder(finder) }
         finder.performAction(.selectAll)
         #expect(textView.selectedRanges.map(\.rangeValue) == [
             NSRange(location: 0, length: 3), NSRange(location: 8, length: 3), NSRange(location: 16, length: 3),
@@ -67,6 +80,7 @@ struct FindEditorTests {
         defer { harness.teardown() }
         let textView = try harness.focus()
         let finder = makeFinder(textView, search: "cat")
+        defer { releaseFinder(finder) }
         // The app groups undo per event; the harness needs an explicit group
         // for AppKit's multi-range replace to register its one undo step.
         harness.event { finder.performAction(.replaceAll) }
