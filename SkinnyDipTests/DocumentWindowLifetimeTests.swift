@@ -87,23 +87,34 @@ final class DocumentWindowLifetimeTests: XCTestCase {
             typed.fulfill()
         }
         wait(for: [typed], timeout: 2)
-        // The editor publishes the text after 200ms. The title task then refreshes
-        // the strip at 300ms, and the scratch-save task refreshes it again at 1s.
-        let refreshed = expectation(description: "refreshed")
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
-            refreshed.fulfill()
-        }
-        wait(for: [refreshed], timeout: 3)
+        // The editor publishes after 200ms. That schedules the title refresh
+        // (300ms, which sets the window title) and the scratch save (1s, which
+        // clears the dirty flag). Both call `tabs.refresh()`. A fixed sleep can
+        // return while those tasks are still pending (#123).
+        let expectedTitle = "Hello edited tab"
         var editorHoldsTheEdit = false
-        let sawEdit = expectation(description: "saw edit")
-        DispatchQueue.main.async {
-            editorHoldsTheEdit = autoreleasepool {
-                held.editor?.string.contains("Hello edited tab") == true
+        var sawDirty = false
+        var titleUpdated = false
+        var flushed = false
+        let deadline = Date().addingTimeInterval(8)
+        while Date() < deadline, !(editorHoldsTheEdit && sawDirty && titleUpdated && flushed) {
+            let tick = expectation(description: "refresh")
+            DispatchQueue.main.async {
+                autoreleasepool {
+                    if held.editor?.string.contains(expectedTitle) == true { editorHoldsTheEdit = true }
+                    let dirty = held.window.map { ScratchSession.shared.isUnflushed($0) } ?? false
+                    if dirty { sawDirty = true }
+                    if sawDirty, held.window != nil, !dirty { flushed = true }
+                    if held.window?.title == expectedTitle { titleUpdated = true }
+                }
+                tick.fulfill()
             }
-            sawEdit.fulfill()
+            wait(for: [tick], timeout: 1)
         }
-        wait(for: [sawEdit], timeout: 2)
         XCTAssertTrue(editorHoldsTheEdit, "the edit never reached the editor")
+        XCTAssertTrue(sawDirty, "the edit never marked the scratch dirty")
+        XCTAssertTrue(titleUpdated, "the title refresh never ran")
+        XCTAssertTrue(flushed, "the scratch save never flushed")
 
         let closed = expectation(description: "closed")
         DispatchQueue.main.async {
@@ -132,53 +143,69 @@ struct BlankScratchReplacementTests {
         let url = FileManager.default.temporaryDirectory
             .appendingPathComponent("replace-blank-\(UUID().uuidString).md")
         try "opened file\n".write(to: url, atomically: true, encoding: .utf8)
-        defer { try? FileManager.default.removeItem(at: url) }
+        let opened = OpenedFile()
+        defer { opened.closeAndDelete(url) }
 
         await nextTurn {
             blank.makeKeyAndOrderFront(nil)
             blank.tabGroup?.selectedWindow = blank
         }
 
-        let result = await withCheckedContinuation { (continuation: CheckedContinuation<ReplacementResult, Never>) in
+        // Subscribed before the file is displayed. `openDocument` can run
+        // WindowChrome and replace the blank Tab before its completion handler,
+        // so the count is taken on the blank's willClose, after the app's own
+        // observer has already run `windowWillClose` (#123).
+        let hits = PublicationCount()
+        let sessionSink = ScratchSession.shared.objectWillChange.sink { _ in hits.increment() }
+        let modelSink = model.objectWillChange.sink { _ in hits.increment() }
+        let closeObserver = NotificationCenter.default.addObserver(
+            forName: NSWindow.willCloseNotification, object: blank, queue: .main
+        ) { _ in
+            MainActor.assumeIsolated {
+                if opened.inline == nil { opened.inline = hits.value }
+            }
+        }
+        defer { NotificationCenter.default.removeObserver(closeObserver) }
+
+        let once = ResumeOnce()
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            DispatchQueue.main.asyncAfter(deadline: .now() + 5) {
+                once.run { continuation.resume() }
+            }
             NSDocumentController.shared.openDocument(withContentsOf: url, display: true) { document, _, _ in
                 MainActor.assumeIsolated {
-                    guard let opened = document?.windowControllers.first?.window else {
-                        continuation.resume(returning: ReplacementResult(
-                            opened: false, measured: false, inline: 0, blankLeftTheGroup: false, fileURLMatches: false
-                        ))
-                        return
-                    }
-                    let blankWasOpen = autoreleasepool { blank.windowController != nil }
-                    let hits = PublicationCount()
-                    let sessionSink = ScratchSession.shared.objectWillChange.sink { hits.value += 1 }
-                    let modelSink = model.objectWillChange.sink { hits.value += 1 }
-                    hits.value = 0
-                    if blankWasOpen {
-                        DocumentTabs.adoptIfNeeded(opened)
-                    }
-                    let during = hits.value
-                    let left = blank.leftTheTabGroup(of: opened)
-                    let matches = autoreleasepool {
-                        (opened.windowController?.document as? NSDocument)?.fileURL?.path == url.path
-                    }
-                    _ = (sessionSink, modelSink)
-                    DispatchQueue.main.async {
-                        continuation.resume(returning: ReplacementResult(
-                            opened: true,
-                            measured: blankWasOpen,
-                            inline: during,
-                            blankLeftTheGroup: left,
-                            fileURLMatches: matches
-                        ))
-                    }
+                    opened.document = document
+                    once.run { continuation.resume() }
                 }
             }
         }
-        #expect(result.opened, "the saved file did not open")
-        #expect(result.measured, "the blank Tab was replaced before publications could be measured")
-        #expect(result.inline == 0)
-        #expect(result.fileURLMatches)
-        #expect(result.blankLeftTheGroup, "the blank Tab is still in the group")
+        let deadline = Date().addingTimeInterval(3)
+        while opened.inline == nil, Date() < deadline {
+            await nextTurn {}
+        }
+        // willClose runs before performClose drops the Tab from its group.
+        let leftDeadline = Date().addingTimeInterval(2)
+        while Date() < leftDeadline {
+            let left = await nextTurn { () -> Bool in
+                guard let window = opened.document?.windowControllers.first?.window else { return false }
+                return blank.leftTheTabGroup(of: window)
+            }
+            if left { break }
+        }
+        _ = (sessionSink, modelSink)
+
+        let snapshot = await nextTurn { () -> (Bool, Bool, Int, Bool) in
+            let window = opened.document?.windowControllers.first?.window
+            let matches = opened.document?.fileURL?.path == url.path
+            let left = window.map { blank.leftTheTabGroup(of: $0) } ?? false
+            return (opened.document != nil, matches, opened.inline ?? -1, left)
+        }
+        #expect(snapshot.0, "the saved file did not open")
+        #expect(snapshot.2 >= 0, "the blank Tab never closed")
+        #expect(snapshot.2 == 0)
+        #expect(snapshot.1)
+        #expect(snapshot.3, "the blank Tab is still in the group")
+        await opened.closeAndDeleteWhenClosed(url)
     }
 
     private func blankScratchWindow() async throws -> NSWindow {
@@ -236,12 +263,50 @@ private final class HeldViews {
     }
 }
 
-private struct ReplacementResult: Sendable {
-    var opened: Bool
-    var measured: Bool
-    var inline: Int
-    var blankLeftTheGroup: Bool
-    var fileURLMatches: Bool
+/// The file this test opened. Closed before its fixture is deleted, including
+/// when an expectation fails (#123).
+@MainActor
+private final class OpenedFile {
+    var document: NSDocument?
+    /// Publications already delivered when the blank Tab's willClose runs.
+    /// Nil until that close happens.
+    var inline: Int?
+    private var deleted = false
+
+    func closeAndDelete(_ url: URL) {
+        guard !deleted else { return }
+        deleted = true
+        document?.close()
+        document = nil
+        try? FileManager.default.removeItem(at: url)
+    }
+
+    func closeAndDeleteWhenClosed(_ url: URL) async {
+        guard !deleted else { return }
+        deleted = true
+        let document = document
+        self.document = nil
+        if let document {
+            await nextTurn { document.close() }
+            let deadline = Date().addingTimeInterval(2)
+            while Date() < deadline {
+                let gone = await nextTurn {
+                    autoreleasepool { document.windowControllers.allSatisfy { $0.window == nil } }
+                }
+                if gone { break }
+            }
+        }
+        try? FileManager.default.removeItem(at: url)
+    }
+}
+
+private final class ResumeOnce: @unchecked Sendable {
+    private var done = false
+    func run(_ body: () -> Void) {
+        guard !done else { return }
+        done = true
+        body()
+    }
 }
 
 private extension NSWindow {
@@ -256,8 +321,19 @@ private extension NSWindow {
     }
 }
 
-private final class PublicationCount {
-    var value = 0
+private final class PublicationCount: @unchecked Sendable {
+    private let lock = NSLock()
+    private var storage = 0
+    var value: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return storage
+    }
+    func increment() {
+        lock.lock()
+        storage += 1
+        lock.unlock()
+    }
 }
 
 @MainActor
