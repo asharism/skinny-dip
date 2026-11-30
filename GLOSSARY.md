@@ -16,6 +16,14 @@ _Avoid_: viewer, render pane
 An edit the user asked for with a key or menu item that inserts or removes Markdown syntax on the lines the selection touches; never automatic (ADR-0012).
 _Avoid_: auto-format, smart edit
 
+**Multi-Selection**:
+Several places in the Editor that the user edits at once, each either a selected range or an empty caret; typing, deleting and Editing Commands act on every one of them as a single undoable change.
+_Avoid_: multiple cursors, multi-caret, column mode
+
+**Find**:
+Searching and replacing text in the Markdown Source from the Editor's find bar; it never searches the Preview.
+_Avoid_: search panel, find in preview
+
 ## Window
 
 **Window**:
