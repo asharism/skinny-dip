@@ -7,41 +7,73 @@ import Testing
 ///
 ///     expectEdit(MarkdownEditing.newline, from: "- a|", to: "- a\n- |")
 ///
-/// The markers are never part of the text, so a fixture can't contain a literal
-/// `|`, `«` or `»`; build that `EditorState` by hand.
+/// Multi-Selection (#116) adds several carets and ranges in one string, and
+/// marks the primary (the one added last): `‖` primary caret, `‹…›` primary
+/// range; `|` and `«…»` are the extras. With no primary marker the last
+/// selection in document order is primary. With one selection the original
+/// notation applies, so existing tables are unchanged:
+///
+///     expectEdit({ MarkdownEditing.type("X", in: $0) },
+///                from: "‖one\ntwo|", to: "X‖one\nXtwo|")
+///
+/// The markers are never part of the text, so a fixture can't contain a
+/// literal `|`, `‖`, `«`, `»`, `‹` or `›`; build that `EditorState` by hand.
 enum EditFixture {
     /// `"- a|"` → text `"- a"`, caret at 3. `"«ab»c"` → selection 0..<2.
-    /// Exactly one `|`, or one `«` followed by one `»`.
+    /// Several `|`/`‖` carets and `«…»`/`‹…›` ranges may appear together.
     static func state(_ fixture: String) -> EditorState {
         var text = ""
-        var caret: Int?
+        var selections: [(range: Range<Int>, isPrimary: Bool)] = []
         var start: Int?
-        var end: Int?
         for character in fixture {
             switch character {
-            case "|": caret = text.utf16.count
+            case "|": selections.append((text.utf16.count..<text.utf16.count, false))
+            case "‖": selections.append((text.utf16.count..<text.utf16.count, true))
             case "«": start = text.utf16.count
-            case "»": end = text.utf16.count
+            case "‹": start = text.utf16.count
+            case "»", "›":
+                guard let lower = start, lower <= text.utf16.count else {
+                    preconditionFailure("EditFixture needs a matching opening marker: \(fixture.debugDescription)")
+                }
+                selections.append((lower..<text.utf16.count, character == "›"))
+                start = nil
             default: text.append(character)
             }
         }
-        if let start, let end, caret == nil, start <= end {
-            return EditorState(text: text, selection: start..<end)
+        guard !selections.isEmpty, start == nil else {
+            preconditionFailure("EditFixture needs at least one caret or selection: \(fixture.debugDescription)")
         }
-        guard let caret, start == nil, end == nil else {
-            preconditionFailure("EditFixture needs one `|` or one `«…»` pair: \(fixture.debugDescription)")
-        }
-        return EditorState(text: text, selection: caret..<caret)
+        let primaryIndex = selections.firstIndex { $0.isPrimary } ?? (selections.count - 1)
+        return EditorState(text: text, selections: selections.map(\.range), primaryIndex: primaryIndex)
     }
 
-    /// The state back in caret notation: `|` for an empty selection, `«…»` otherwise.
+    /// The state back in caret notation: `|` for an empty selection, `«…»`
+    /// otherwise. With several selections the primary gets `‖` / `‹…›`.
     static func render(_ state: EditorState) -> String {
         let text = state.text as NSString
-        let lower = text.substring(to: state.selection.lowerBound)
-        let upper = text.substring(from: state.selection.upperBound)
-        if state.selection.isEmpty { return lower + "|" + upper }
-        let inner = text.substring(with: NSRange(location: state.selection.lowerBound, length: state.selection.count))
-        return lower + "«" + inner + "»" + upper
+        if state.selections.count == 1 {
+            let selection = state.selection
+            let lower = text.substring(to: selection.lowerBound)
+            let upper = text.substring(from: selection.upperBound)
+            if selection.isEmpty { return lower + "|" + upper }
+            let inner = text.substring(with: NSRange(location: selection.lowerBound, length: selection.count))
+            return lower + "«" + inner + "»" + upper
+        }
+        var result = ""
+        var cursor = 0
+        for (index, selection) in state.selections.enumerated() {
+            result += text.substring(with: NSRange(location: cursor, length: selection.lowerBound - cursor))
+            let isPrimary = index == state.primaryIndex
+            if selection.isEmpty {
+                result += isPrimary ? "‖" : "|"
+            } else {
+                let inner = text.substring(with: NSRange(location: selection.lowerBound, length: selection.count))
+                result += (isPrimary ? "‹" : "«") + inner + (isPrimary ? "›" : "»")
+            }
+            cursor = selection.upperBound
+        }
+        result += text.substring(from: cursor)
+        return result
     }
 }
 
