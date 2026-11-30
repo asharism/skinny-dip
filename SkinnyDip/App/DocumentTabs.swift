@@ -17,9 +17,11 @@ enum DocumentTabs {
     /// Windows we have already brought on screen. Ordering a closed window front
     /// again puts its tab straight back.
     private static let shown = NSHashTable<NSWindow>.weakObjects()
-    /// Nil in the app. A test sets this to sample publications immediately
-    /// before and after the blank-tab close, on that same turn (#123).
-    static var testingAroundBlankClose: ((@escaping () -> Void) -> Void)?
+    #if DEBUG
+    /// Nil in the app. A test sets this to sample one blank-tab close. The
+    /// windows are the blank tab and the incoming document window (#123).
+    static var testingAroundBlankClose: ((NSWindow, NSWindow, @escaping () -> Void) -> Void)?
+    #endif
 
     static func install() {
         suppressOpenPanelUntil = Date().addingTimeInterval(2)
@@ -226,12 +228,15 @@ enum DocumentTabs {
             host.addTabbedWindow(window, ordered: .above)
         }
         if let replaced, replaced !== window, ScratchSession.shared.isBlank(replaced) {
-            let close = { replaced.closeDocumentWindow() }
+            #if DEBUG
             if let probe = testingAroundBlankClose {
-                probe(close)
+                probe(replaced, window) { replaced.closeDocumentWindow() }
             } else {
-                close()
+                replaced.closeDocumentWindow()
             }
+            #else
+            replaced.closeDocumentWindow()
+            #endif
         }
         if let index, let group = window.tabGroup {
             let from = group.windows.firstIndex(where: { $0 === window }) ?? 0
