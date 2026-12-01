@@ -3,6 +3,13 @@ import AppKit
 import Testing
 @testable import SkinnyDip
 
+/// Quit and window-chrome tests both read and write `ScratchSession.shared.isTerminating`.
+/// Suites otherwise run in parallel, and `@MainActor` does not hold that flag across
+/// `await`, so a quit can hide a Scratch tab from Recently Closed (#128).
+@Suite(.serialized)
+enum ScratchSessionIsolation {}
+
+extension ScratchSessionIsolation {
 /// Quit writes edited documents before AppKit reviews them (ADR-0007).
 /// These open a real document in the test host, the same `NSDocument` quit sees.
 /// Serialized: every test mutates the shared quit flag, scratch store, and document controller.
@@ -865,6 +872,7 @@ struct QuitSaveTests {
             ScratchSession.shared.discardScratch(id: item.id)
         }
     }
+}
 }
 
 private final class QuitProbe: @unchecked Sendable {

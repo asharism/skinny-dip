@@ -4,9 +4,11 @@ import SwiftUI
 import Testing
 @testable import SkinnyDip
 
+extension ScratchSessionIsolation {
 /// Document windows configure themselves from `WindowChrome.updateNSView`.
 /// Publishing `WindowTabModel.items` or mutating the window there is the
 /// "Publishing changes from within view updates" / reentrant-layout warning (#128).
+/// The scratch-close test writes `isTerminating`, so it stays under `ScratchSessionIsolation`.
 @MainActor
 struct WindowChromeUpdateTests {
     @Test func openingDoesNotPublishOrMutateDuringTheViewUpdate() async throws {
@@ -208,6 +210,7 @@ struct WindowChromeUpdateTests {
         }
         throw CocoaError(.fileReadUnknown)
     }
+}
 }
 
 private struct ChromeHost: View {
