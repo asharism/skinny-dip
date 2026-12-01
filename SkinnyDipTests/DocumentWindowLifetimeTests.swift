@@ -176,6 +176,12 @@ struct BlankScratchReplacementTests {
         }
 
         ScratchSession.shared.noteText(scratchID: scratchID, window: blank, text: "", suggested: "", fileName: nil)
+        defer {
+            if blank.windowController != nil {
+                document.close()
+            }
+            ScratchSession.shared.discardScratch(id: scratchID)
+        }
 
         // Sample on the close call itself. A willClose observer can run before
         // the app's and record zero even when the close publishes synchronously.
