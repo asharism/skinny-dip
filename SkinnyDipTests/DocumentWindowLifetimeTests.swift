@@ -156,11 +156,25 @@ final class DocumentWindowLifetimeTests: XCTestCase {
 struct BlankScratchReplacementTests {
     @Test func replacingABlankScratchTabDefersObservableUpdates() async throws {
         let blank = try await blankScratchWindow()
+        var cleanupScratchID: UUID?
+        defer {
+            if blank.windowController != nil {
+                if let document = blank.windowController?.document as? NSDocument {
+                    document.close()
+                } else {
+                    blank.close()
+                }
+            }
+            if let cleanupScratchID {
+                ScratchSession.shared.discardScratch(id: cleanupScratchID)
+            }
+        }
         // The shell's model already handles this window's close. A second model
         // would install its own handler and hide a missing one on the real Tab.
         let model = try #require(WindowTabModel.attached(to: blank))
         let document = try #require(blank.windowController?.document as? NSDocument)
         let scratchID = try #require(ScratchSession.shared.scratchID(for: document))
+        cleanupScratchID = scratchID
         let url = FileManager.default.temporaryDirectory
             .appendingPathComponent("replace-blank-\(UUID().uuidString).md")
         try "opened file\n".write(to: url, atomically: true, encoding: .utf8)
@@ -176,13 +190,6 @@ struct BlankScratchReplacementTests {
         }
 
         ScratchSession.shared.noteText(scratchID: scratchID, window: blank, text: "", suggested: "", fileName: nil)
-        defer {
-            if blank.windowController != nil {
-                document.close()
-            }
-            ScratchSession.shared.discardScratch(id: scratchID)
-        }
-
         // Sample on the close call itself. A willClose observer can run before
         // the app's and record zero even when the close publishes synchronously.
         let hits = PublicationCount()
