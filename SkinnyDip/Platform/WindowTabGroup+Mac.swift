@@ -29,12 +29,6 @@ final class WindowTabModel: ObservableObject {
     /// Every model with a window, so a drag can find the strip under the pointer.
     private static let all = NSHashTable<WindowTabModel>.weakObjects()
 
-    #if DEBUG
-    static func attached(to window: NSWindow) -> WindowTabModel? {
-        all.allObjects.first { $0.window === window }
-    }
-    #endif
-
     func attach(_ window: NSWindow) {
         guard self.window !== window else { return }
         self.window = window
