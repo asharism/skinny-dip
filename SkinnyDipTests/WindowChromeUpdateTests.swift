@@ -22,10 +22,19 @@ struct WindowChromeUpdateTests {
         window.isReleasedWhenClosed = false
         defer { window.close() }
 
-        let hosting = NSHostingView(rootView: ChromeHost(model: model, title: "Notes.md"))
+        window.title = "Before"
+        window.isOpaque = true
+        window.backgroundColor = .white
+        window.appearance = NSAppearance(named: .aqua)
+        let hosting = NSHostingView(rootView: ChromeHost(model: model, title: "Notes.md", appearance: NSAppearance(named: .darkAqua)))
         window.contentView = hosting
         window.makeKeyAndOrderFront(nil)
         window.contentView?.layoutSubtreeIfNeeded()
+        #expect(model.items.isEmpty)
+        #expect(window.title == "Before")
+        #expect(window.isOpaque)
+        #expect(window.backgroundColor == .white)
+        #expect(window.appearance?.name == .aqua)
         await nextTurn()
         await nextTurn()
 
@@ -35,6 +44,7 @@ struct WindowChromeUpdateTests {
         #expect(model.items.map(\.title) == ["Notes.md"])
         #expect(window.isOpaque == false)
         #expect(window.backgroundColor == .clear)
+        #expect(window.appearance?.name == .darkAqua)
 
         hosting.rootView = ChromeHost(model: model, title: "Renamed.md")
         window.contentView?.layoutSubtreeIfNeeded()
@@ -67,6 +77,28 @@ struct WindowChromeUpdateTests {
 
         #expect(!window.isVisible)
         #expect(window.tabGroup?.windows.contains { $0 === window } != true)
+    }
+
+    @Test func movingToAnotherWindowThenClosingBeforeApplyStaysClosed() async {
+        let model = WindowTabModel()
+        let first = NSWindow(contentRect: NSRect(x: 260, y: 260, width: 640, height: 420),
+                             styleMask: [.titled, .closable], backing: .buffered, defer: false)
+        let second = NSWindow(contentRect: NSRect(x: 280, y: 280, width: 640, height: 420),
+                              styleMask: [.titled, .closable], backing: .buffered, defer: false)
+        first.isReleasedWhenClosed = false
+        second.isReleasedWhenClosed = false
+        defer { first.close(); second.close() }
+        let hosting = NSHostingView(rootView: ChromeHost(model: model, title: "Moved.md"))
+        first.contentView = hosting
+        first.contentView?.layoutSubtreeIfNeeded()
+        second.contentView = hosting
+        second.contentView?.layoutSubtreeIfNeeded()
+        second.close()
+        await nextTurn()
+        await nextTurn()
+        #expect(!second.isVisible)
+        #expect(second.tabGroup?.windows.contains { $0 === second } != true)
+        #expect(model.items.isEmpty)
     }
 
     /// A nonempty Scratch tab closed beside another tab must not publish during
@@ -216,12 +248,13 @@ struct WindowChromeUpdateTests {
 private struct ChromeHost: View {
     @ObservedObject var model: WindowTabModel
     var title: String
+    var appearance: NSAppearance? = nil
 
     var body: some View {
         Color.clear
             .frame(width: 480, height: 320)
             .background {
-                WindowChrome(title: title, appearance: nil, model: model, onWindow: { _ in })
+                WindowChrome(title: title, appearance: appearance, model: model, onWindow: { _ in })
             }
     }
 }

@@ -60,6 +60,7 @@ struct WindowChrome: NSViewRepresentable {
         private weak var closedWindow: NSWindow?
         /// The token is not `Sendable`; `deinit` is nonisolated and only unregisters it.
         private nonisolated(unsafe) var closeWatch: NSObjectProtocol?
+        private weak var observedWindow: NSWindow?
 
         deinit {
             if let closeWatch {
@@ -84,7 +85,9 @@ struct WindowChrome: NSViewRepresentable {
         }
 
         private func watchClose(of window: NSWindow) {
-            guard closeWatch == nil else { return }
+            guard observedWindow !== window else { return }
+            if let closeWatch { NotificationCenter.default.removeObserver(closeWatch) }
+            observedWindow = window
             closeWatch = NotificationCenter.default.addObserver(
                 forName: NSWindow.willCloseNotification,
                 object: window,
