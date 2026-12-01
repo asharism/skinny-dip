@@ -19,6 +19,20 @@ enum WindowChromeUpdate {
 }
 #endif
 
+@MainActor
+private enum ClosedWindows {
+    private static let windows = NSHashTable<NSWindow>.weakObjects()
+    private static let observer = NotificationCenter.default.addObserver(
+        forName: NSWindow.willCloseNotification, object: nil, queue: nil
+    ) { note in
+        guard let window = note.object as? NSWindow else { return }
+        MainActor.assumeIsolated { windows.add(window) }
+    }
+
+    static func startObserving() { _ = observer }
+    static func contains(_ window: NSWindow) -> Bool { windows.contains(window) }
+}
+
 struct WindowChrome: NSViewRepresentable {
     var title: String
     var appearance: NSAppearance?
@@ -55,48 +69,19 @@ struct WindowChrome: NSViewRepresentable {
         private var appliedAppearance: String?
         /// One apply per turn, using whatever `parent` is by then.
         private var applyPending = false
-        /// Closing does not detach the content view, and a closed window can stay
-        /// in `NSApp.windows`. Configuring it would order it front (#128).
-        private weak var closedWindow: NSWindow?
-        /// The token is not `Sendable`; `deinit` is nonisolated and only unregisters it.
-        private nonisolated(unsafe) var closeWatch: NSObjectProtocol?
-        private weak var observedWindow: NSWindow?
-
-        deinit {
-            if let closeWatch {
-                NotificationCenter.default.removeObserver(closeWatch)
-            }
-        }
-
         /// Hop to the next main-queue turn. A `Task` still runs inside SwiftUI's update.
         func scheduleApply(of view: NSView) {
-            if let window = view.window { watchClose(of: window) }
+            ClosedWindows.startObserving()
             guard !applyPending else { return }
             applyPending = true
             DispatchQueue.main.async { [weak self, weak view] in
                 guard let self else { return }
                 self.applyPending = false
                 guard let view, let window = view.window else { return }
-                guard self.closedWindow !== window else { return }
+                guard !ClosedWindows.contains(window) else { return }
                 // A window that was never shown is offscreen but still registered.
                 guard NSApp.windows.contains(where: { $0 === window }) else { return }
                 self.apply(window)
-            }
-        }
-
-        private func watchClose(of window: NSWindow) {
-            guard observedWindow !== window else { return }
-            if let closeWatch { NotificationCenter.default.removeObserver(closeWatch) }
-            observedWindow = window
-            closeWatch = NotificationCenter.default.addObserver(
-                forName: NSWindow.willCloseNotification,
-                object: window,
-                queue: nil
-            ) { [weak self] note in
-                guard let closing = note.object as? NSWindow else { return }
-                MainActor.assumeIsolated {
-                    self?.closedWindow = closing
-                }
             }
         }
 

@@ -101,6 +101,30 @@ struct WindowChromeUpdateTests {
         #expect(model.items.isEmpty)
     }
 
+    @Test func movingBackToAWindowClosedBeforeApplyStaysClosed() async {
+        let model = WindowTabModel()
+        let first = NSWindow(contentRect: NSRect(x: 260, y: 260, width: 640, height: 420),
+                             styleMask: [.titled, .closable], backing: .buffered, defer: false)
+        let second = NSWindow(contentRect: NSRect(x: 280, y: 280, width: 640, height: 420),
+                              styleMask: [.titled, .closable], backing: .buffered, defer: false)
+        first.isReleasedWhenClosed = false
+        second.isReleasedWhenClosed = false
+        defer { first.close(); second.close() }
+        let hosting = NSHostingView(rootView: ChromeHost(model: model, title: "Moved back.md"))
+        first.contentView = hosting
+        first.contentView?.layoutSubtreeIfNeeded()
+        second.contentView = hosting
+        second.contentView?.layoutSubtreeIfNeeded()
+        first.close()
+        first.contentView = hosting
+        first.contentView?.layoutSubtreeIfNeeded()
+        await nextTurn()
+        await nextTurn()
+        #expect(!first.isVisible)
+        #expect(first.tabGroup?.windows.contains { $0 === first } != true)
+        #expect(model.items.isEmpty)
+    }
+
     /// A nonempty Scratch tab closed beside another tab must not publish during
     /// the view update, and the surviving strip and Recently Closed catch up after.
     @Test func closingAScratchTabDoesNotPublishDuringTheViewUpdate() async throws {
