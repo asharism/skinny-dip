@@ -104,7 +104,11 @@ final class ScratchSession: ObservableObject {
         NSDocumentController.shared.autosavingDelay = 0
         try? store.purgeClosed(olderThan: 30)
         pendingRestore = ((try? store.open()) ?? []).isEmpty == false
-        refreshClosed()
+        // File commands already observe this session. Assigning `recentlyClosed`
+        // here publishes inside the launch view update (#128).
+        DispatchQueue.main.async { [weak self] in
+            self?.refreshClosed()
+        }
     }
 
     var shouldOpenUntitled: Bool { !pendingRestore }

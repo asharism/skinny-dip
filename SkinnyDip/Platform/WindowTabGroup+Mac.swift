@@ -29,6 +29,12 @@ final class WindowTabModel: ObservableObject {
     /// Every model with a window, so a drag can find the strip under the pointer.
     private static let all = NSHashTable<WindowTabModel>.weakObjects()
 
+    #if DEBUG
+    static func attached(to window: NSWindow) -> WindowTabModel? {
+        all.allObjects.first { $0.window === window }
+    }
+    #endif
+
     func attach(_ window: NSWindow) {
         guard self.window !== window else { return }
         self.window = window
@@ -109,6 +115,16 @@ final class WindowTabModel: ObservableObject {
 
     /// How many times `refresh` has run; a test proves the model goes quiet when idle.
     private(set) var refreshCount = 0
+    #if DEBUG
+    /// `items` assignments while this model's `WindowChrome` was inside a view update (#128).
+    private(set) var itemAssignmentsDuringViewUpdate = 0
+    /// Window title, opacity, appearance, or tab-bar changes from that same update.
+    private(set) var windowMutationsDuringViewUpdate = 0
+
+    func noteWindowMutationDuringViewUpdate() {
+        windowMutationsDuringViewUpdate += 1
+    }
+    #endif
 
     func refresh() {
         // Title and scratch-save tasks call this with no pool of their own.
@@ -135,7 +151,12 @@ final class WindowTabModel: ObservableObject {
                     isSelected: candidate === selected
                 )
             }
-            if next != items { items = next }
+            if next != items {
+                #if DEBUG
+                if WindowChromeUpdate.isUpdating(self) { itemAssignmentsDuringViewUpdate += 1 }
+                #endif
+                items = next
+            }
         }
     }
 

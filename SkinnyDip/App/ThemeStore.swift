@@ -6,10 +6,11 @@ import MarkdownCore
 final class ThemeStore: ObservableObject {
     static let order = ["paper", "sea-glass", "apricot", "lilac", "ink", "pine", "ember", "plum"]
 
-    @Published private(set) var files: [ThemeFile] = []
+    @Published private(set) var files: [ThemeFile]
 
     init() {
-        files = Self.loadFiles()
+        // `files =` sends `objectWillChange` while commands are built inside `body` (#128).
+        _files = Published(initialValue: Self.loadFiles())
     }
 
     var lightThemes: [ThemeFile] { files.filter { $0.appearance == .light } }
