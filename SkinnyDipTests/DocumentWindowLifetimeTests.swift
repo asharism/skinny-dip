@@ -159,6 +159,8 @@ struct BlankScratchReplacementTests {
         // The shell's model already handles this window's close. A second model
         // would install its own handler and hide a missing one on the real Tab.
         let model = try #require(WindowTabModel.attached(to: blank))
+        let document = try #require(blank.windowController?.document as? NSDocument)
+        let scratchID = try #require(ScratchSession.shared.scratchID(for: document))
         let url = FileManager.default.temporaryDirectory
             .appendingPathComponent("replace-blank-\(UUID().uuidString).md")
         try "opened file\n".write(to: url, atomically: true, encoding: .utf8)
@@ -186,15 +188,18 @@ struct BlankScratchReplacementTests {
                 close()
                 return
             }
+            ScratchSession.shared.noteText(scratchID: scratchID, window: blank, text: "", suggested: "", fileName: nil)
             let before = hits.value
             close()
             samples.replaced = ObjectIdentifier(replaced)
             samples.incoming = ObjectIdentifier(incoming)
             samples.before = before
             samples.after = hits.value
+            samples.unflushedAfter = ScratchSession.shared.unflushed.contains(scratchID)
             // Queued after this close's own deferred publications.
             DispatchQueue.main.async {
                 samples.next = hits.value
+                samples.unflushedNext = ScratchSession.shared.unflushed.contains(scratchID)
             }
         }
 
@@ -238,6 +243,8 @@ struct BlankScratchReplacementTests {
         #expect(samples.incoming == fileWindow.map(ObjectIdentifier.init))
         #expect(before == after)
         #expect(next > after)
+        #expect(samples.unflushedAfter == true)
+        #expect(samples.unflushedNext == false)
         #expect(snapshot.0, "the saved file did not open")
         #expect(snapshot.1)
         #expect(snapshot.2, "the blank Tab is still in the group")
@@ -363,6 +370,8 @@ private final class ClosePublication: @unchecked Sendable {
     var before: Int?
     var after: Int?
     var next: Int?
+    var unflushedAfter: Bool?
+    var unflushedNext: Bool?
 }
 
 private final class PublicationCount: @unchecked Sendable {

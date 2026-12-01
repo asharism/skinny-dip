@@ -267,7 +267,7 @@ final class ScratchSession: ObservableObject {
         let hadScratch = id != nil && live != nil
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
-            if hadScratch, let id { self.unflushed.remove(id) }
+            if hadScratch, let id, self.unflushed.contains(id) { self.unflushed.remove(id) }
             if movedToClosed { self.refreshClosed() }
             NotificationCenter.default.post(name: .tabsDidChange, object: nil)
         }
