@@ -175,6 +175,8 @@ struct BlankScratchReplacementTests {
             blank.tabGroup?.selectedWindow = blank
         }
 
+        ScratchSession.shared.noteText(scratchID: scratchID, window: blank, text: "", suggested: "", fileName: nil)
+
         // Sample on the close call itself. A willClose observer can run before
         // the app's and record zero even when the close publishes synchronously.
         let hits = PublicationCount()
@@ -188,7 +190,6 @@ struct BlankScratchReplacementTests {
                 close()
                 return
             }
-            ScratchSession.shared.noteText(scratchID: scratchID, window: blank, text: "", suggested: "", fileName: nil)
             let before = hits.value
             close()
             samples.replaced = ObjectIdentifier(replaced)
