@@ -247,6 +247,14 @@ final class WindowTabModel: ObservableObject {
         all.allObjects.first { $0.window === window }?.screenStrip
     }
 
+    #if DEBUG
+    /// The model the shell attached to `window`. A test observes this one so it
+    /// does not install a second close handler (#123).
+    static func attached(to window: NSWindow) -> WindowTabModel? {
+        all.allObjects.first { $0.window === window }
+    }
+    #endif
+
     /// The other windows' visible strips, front to back.
     private func otherStrips() -> [(model: WindowTabModel, strip: TabDrop.Strip)] {
         let own = window?.tabGroup?.windows ?? window.map { [$0] } ?? []

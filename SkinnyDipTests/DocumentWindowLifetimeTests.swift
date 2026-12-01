@@ -28,7 +28,16 @@ final class DocumentWindowLifetimeTests: XCTestCase {
             }
         }
         let held = HeldViews()
-        autoreleasepool { closeNewDocument(held) }
+        // The id is a value. Keeping the window or its document here would
+        // make the release check pass for the wrong reason.
+        var closedScratch: UUID?
+        defer {
+            if let closedScratch {
+                ScratchSession.shared.discardScratch(id: closedScratch)
+                ScratchSession.shared.refreshClosed()
+            }
+        }
+        closedScratch = autoreleasepool { closeNewDocument(held) }
         // Same bound as tabCloseReleasesTextView: spell checking lets go on a
         // later turn, after the close's own pool has popped.
         let settled = expectation(description: "settled")
@@ -40,10 +49,11 @@ final class DocumentWindowLifetimeTests: XCTestCase {
         XCTAssertTrue(gone.0, "window is still alive")
         XCTAssertTrue(gone.1, "editor is still alive")
         XCTAssertTrue(gone.2, "preview is still alive")
+        XCTAssertNotNil(closedScratch)
     }
 
     @MainActor
-    private func closeNewDocument(_ held: HeldViews) {
+    private func closeNewDocument(_ held: HeldViews) -> UUID? {
         var existing = Set<ObjectIdentifier>()
         let listed = expectation(description: "listed")
         DispatchQueue.main.async {
@@ -116,9 +126,15 @@ final class DocumentWindowLifetimeTests: XCTestCase {
         XCTAssertTrue(titleUpdated, "the title refresh never ran")
         XCTAssertTrue(flushed, "the scratch save never flushed")
 
+        var scratchID: UUID?
         let closed = expectation(description: "closed")
         DispatchQueue.main.async {
-            autoreleasepool { held.window?.performClose(nil) }
+            autoreleasepool {
+                if let document = held.window?.windowController?.document as? NSDocument {
+                    scratchID = ScratchSession.shared.scratchID(for: document)
+                }
+                held.window?.performClose(nil)
+            }
             closed.fulfill()
         }
         wait(for: [closed], timeout: 2)
@@ -128,9 +144,11 @@ final class DocumentWindowLifetimeTests: XCTestCase {
             drained.fulfill()
         }
         wait(for: [drained], timeout: 2)
+        return scratchID
     }
 }
 
+#if DEBUG
 /// Opening a saved file over a blank Scratch Tab closes that Tab from inside
 /// the shell's view update. The close must not publish the strip or
 /// `unflushed` until that update has returned.
@@ -138,34 +156,66 @@ final class DocumentWindowLifetimeTests: XCTestCase {
 struct BlankScratchReplacementTests {
     @Test func replacingABlankScratchTabDefersObservableUpdates() async throws {
         let blank = try await blankScratchWindow()
-        let model = WindowTabModel()
-        model.attach(blank)
+        var cleanupScratchID: UUID?
+        defer {
+            if blank.windowController != nil {
+                if let document = blank.windowController?.document as? NSDocument {
+                    document.close()
+                } else {
+                    blank.close()
+                }
+            }
+            if let cleanupScratchID {
+                ScratchSession.shared.discardScratch(id: cleanupScratchID)
+            }
+        }
+        // The shell's model already handles this window's close. A second model
+        // would install its own handler and hide a missing one on the real Tab.
+        let model = try #require(WindowTabModel.attached(to: blank))
+        let document = try #require(blank.windowController?.document as? NSDocument)
+        let scratchID = try #require(ScratchSession.shared.scratchID(for: document))
+        cleanupScratchID = scratchID
         let url = FileManager.default.temporaryDirectory
             .appendingPathComponent("replace-blank-\(UUID().uuidString).md")
         try "opened file\n".write(to: url, atomically: true, encoding: .utf8)
         let opened = OpenedFile()
-        defer { opened.closeAndDelete(url) }
+        defer {
+            DocumentTabs.testingAroundBlankClose = nil
+            opened.closeAndDelete(url)
+        }
 
         await nextTurn {
             blank.makeKeyAndOrderFront(nil)
             blank.tabGroup?.selectedWindow = blank
         }
 
-        // Subscribed before the file is displayed. `openDocument` can run
-        // WindowChrome and replace the blank Tab before its completion handler,
-        // so the count is taken on the blank's willClose, after the app's own
-        // observer has already run `windowWillClose` (#123).
+        ScratchSession.shared.noteText(scratchID: scratchID, window: blank, text: "", suggested: "", fileName: nil)
+        // Sample on the close call itself. A willClose observer can run before
+        // the app's and record zero even when the close publishes synchronously.
         let hits = PublicationCount()
         let sessionSink = ScratchSession.shared.objectWillChange.sink { _ in hits.increment() }
         let modelSink = model.objectWillChange.sink { _ in hits.increment() }
-        let closeObserver = NotificationCenter.default.addObserver(
-            forName: NSWindow.willCloseNotification, object: blank, queue: .main
-        ) { _ in
-            MainActor.assumeIsolated {
-                if opened.inline == nil { opened.inline = hits.value }
+        let samples = ClosePublication()
+        DocumentTabs.testingAroundBlankClose = { replaced, incoming, close in
+            let opensFixture = (incoming.windowController?.document as? NSDocument)?.fileURL?.path == url.path
+            let matches = replaced === blank && opensFixture && samples.before == nil
+            guard matches else {
+                close()
+                return
+            }
+            let before = hits.value
+            close()
+            samples.replaced = ObjectIdentifier(replaced)
+            samples.incoming = ObjectIdentifier(incoming)
+            samples.before = before
+            samples.after = hits.value
+            samples.unflushedAfter = ScratchSession.shared.unflushed.contains(scratchID)
+            // Queued after this close's own deferred publications.
+            DispatchQueue.main.async {
+                samples.next = hits.value
+                samples.unflushedNext = ScratchSession.shared.unflushed.contains(scratchID)
             }
         }
-        defer { NotificationCenter.default.removeObserver(closeObserver) }
 
         let once = ResumeOnce()
         await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
@@ -180,10 +230,9 @@ struct BlankScratchReplacementTests {
             }
         }
         let deadline = Date().addingTimeInterval(3)
-        while opened.inline == nil, Date() < deadline {
+        while samples.next == nil, Date() < deadline {
             await nextTurn {}
         }
-        // willClose runs before performClose drops the Tab from its group.
         let leftDeadline = Date().addingTimeInterval(2)
         while Date() < leftDeadline {
             let left = await nextTurn { () -> Bool in
@@ -194,17 +243,25 @@ struct BlankScratchReplacementTests {
         }
         _ = (sessionSink, modelSink)
 
-        let snapshot = await nextTurn { () -> (Bool, Bool, Int, Bool) in
+        let snapshot = await nextTurn { () -> (Bool, Bool, Bool) in
             let window = opened.document?.windowControllers.first?.window
             let matches = opened.document?.fileURL?.path == url.path
             let left = window.map { blank.leftTheTabGroup(of: $0) } ?? false
-            return (opened.document != nil, matches, opened.inline ?? -1, left)
+            return (opened.document != nil, matches, left)
         }
+        let before = try #require(samples.before, "the blank Tab never closed")
+        let after = try #require(samples.after)
+        let next = try #require(samples.next)
+        let fileWindow = opened.document?.windowControllers.compactMap(\.window).first
+        #expect(samples.replaced == ObjectIdentifier(blank))
+        #expect(samples.incoming == fileWindow.map(ObjectIdentifier.init))
+        #expect(before == after)
+        #expect(next > after)
+        #expect(samples.unflushedAfter == true)
+        #expect(samples.unflushedNext == false)
         #expect(snapshot.0, "the saved file did not open")
-        #expect(snapshot.2 >= 0, "the blank Tab never closed")
-        #expect(snapshot.2 == 0)
         #expect(snapshot.1)
-        #expect(snapshot.3, "the blank Tab is still in the group")
+        #expect(snapshot.2, "the blank Tab is still in the group")
         await opened.closeAndDeleteWhenClosed(url)
     }
 
@@ -245,6 +302,7 @@ private func windowIDs() async -> Set<ObjectIdentifier> {
         CFRunLoopWakeUp(CFRunLoopGetMain())
     }
 }
+#endif
 
 @MainActor
 private final class HeldViews {
@@ -263,14 +321,12 @@ private final class HeldViews {
     }
 }
 
+#if DEBUG
 /// The file this test opened. Closed before its fixture is deleted, including
 /// when an expectation fails (#123).
 @MainActor
 private final class OpenedFile {
     var document: NSDocument?
-    /// Publications already delivered when the blank Tab's willClose runs.
-    /// Nil until that close happens.
-    var inline: Int?
     private var deleted = false
 
     func closeAndDelete(_ url: URL) {
@@ -321,6 +377,17 @@ private extension NSWindow {
     }
 }
 
+/// Publication counts taken around one blank-tab close. Written on the main queue.
+private final class ClosePublication: @unchecked Sendable {
+    var replaced: ObjectIdentifier?
+    var incoming: ObjectIdentifier?
+    var before: Int?
+    var after: Int?
+    var next: Int?
+    var unflushedAfter: Bool?
+    var unflushedNext: Bool?
+}
+
 private final class PublicationCount: @unchecked Sendable {
     private let lock = NSLock()
     private var storage = 0
@@ -335,6 +402,7 @@ private final class PublicationCount: @unchecked Sendable {
         lock.unlock()
     }
 }
+#endif
 
 @MainActor
 private func first<T: NSView>(_ type: T.Type, in window: NSWindow?) -> T? {
@@ -350,6 +418,7 @@ private func first<T: NSView>(_ type: T.Type, in window: NSWindow?) -> T? {
     return nil
 }
 
+#if DEBUG
 /// Runs `body` on the main run loop, then resumes after that turn's pool has
 /// drained. Checking a weak window inside the close turn still sees it.
 @MainActor
@@ -364,4 +433,5 @@ private func nextTurn<T: Sendable>(_ body: @escaping @MainActor () -> T) async -
         CFRunLoopWakeUp(CFRunLoopGetMain())
     }
 }
+#endif
 #endif
