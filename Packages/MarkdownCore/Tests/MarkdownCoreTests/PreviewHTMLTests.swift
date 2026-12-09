@@ -114,6 +114,24 @@ private func strippingPreviewAttributes(_ html: String) -> String {
     #expect(!PreviewHTML.render("> - [ ] a\n", options: .plain).contains("data-task"))
 }
 
+@Test func previewEmptyTaskEmitsAClickableBox() {
+    // The GFM marker keeps the space after `]`; there is no task text.
+    let source = "- [ ] \n- [x] \n"
+    let preview = PreviewHTML.render(source, options: .plain)
+    #expect(preview.contains("<li><span data-task-line=\"1\" data-task-checked=\"false\">☐</span></li>"))
+    #expect(preview.contains("<li><span data-task-line=\"2\" data-task-checked=\"true\">☑</span></li>"))
+    #expect(!preview.contains("data-task-done"))
+}
+
+@Test func previewEmptyTaskStripsToTheBareBox() {
+    let source = "- [ ] \n- [x] \n"
+    let bare = BareHTML.render(source, options: .plain)
+    #expect(bare.contains("<li>☐</li>"))
+    #expect(bare.contains("<li>☑</li>"))
+    #expect(!bare.contains("data-task"))
+    #expect(strippingPreviewAttributes(PreviewHTML.render(source, options: .plain)) == bare)
+}
+
 @Test func previewTasksStripToBareHTML() throws {
     let root = Bundle.module.resourceURL!.appending(path: "Golden")
     var checked = 0

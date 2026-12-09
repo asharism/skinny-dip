@@ -253,7 +253,12 @@ private struct Converter {
             box = body.hasPrefix("☑") ? "[x] " : "[ ] "
             body = String(body.dropFirst()).trimmingCharacters(in: .whitespaces)
         }
-        guard !body.isEmpty else { return (marker + box).trimmed() }
+        guard !body.isEmpty else {
+            // cmark sees a box only when a space follows `]`. Trimming that space
+            // turns an empty Task back into the text `[ ]`.
+            if box.isEmpty { return marker.trimmed() }
+            return marker + box
+        }
         // Continuation lines line up with the text after the marker, or CommonMark
         // ends the item (and `1. ` needs three spaces, not two).
         return marker + box + indent(body, by: marker.count, skippingFirstLine: true)

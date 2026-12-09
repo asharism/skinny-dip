@@ -84,11 +84,61 @@ ul, ol {
 
 li { margin: 0.25em 0; }
 
-/* Tasks (#135): a done Task's own text is dimmed and struck through; its
-   nested items aren't. Preview only: Copy carries just ☑. */
-[data-task-checked="true"],
-[data-task-done] { opacity: 0.55; }
-[data-task-done] { text-decoration: line-through; }
+/* Tasks (#144): a checkbox in the bullet's gutter, so a Task's text lines up
+   with plain items beside it. The ☐/☑ glyph stays in the span for the DOM and
+   is clipped out of sight. A done Task's own text is dimmed and struck through;
+   nested items aren't. Preview only: Copy carries the bare character. */
+li:has(> [data-task-line]),
+li:has(> p:first-child > [data-task-line]:first-child) {
+  list-style: none;
+}
+
+[data-task-line] {
+  display: inline-block;
+  position: relative;
+  box-sizing: border-box;
+  width: 1em;
+  height: 1em;
+  /* The list gutter is the 1.5em padding. The box sits in it; the following
+     space in the HTML finishes the gap so the text starts with its siblings. */
+  margin: 0 0.25em 0 -1.5em;
+  border: 1.5px solid var(--marker);
+  border-radius: 0.25em;
+  vertical-align: middle;
+  color: transparent;
+  line-height: 1;
+  overflow: hidden;
+  transition: border-color 0.15s ease, background-color 0.15s ease;
+}
+
+[data-task-checked="true"] {
+  background: var(--accent);
+  border-color: var(--accent);
+}
+
+[data-task-checked="true"]::after {
+  content: "";
+  position: absolute;
+  left: 0.28em;
+  top: 0.06em;
+  width: 0.22em;
+  height: 0.45em;
+  border: solid #fff;
+  border-width: 0 0.12em 0.12em 0;
+  transform: rotate(45deg);
+}
+
+[data-tasks-clickable] [data-task-checked="false"]:hover {
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 16%, transparent);
+}
+
+[data-task-done] {
+  opacity: 0.55;
+  text-decoration: line-through;
+  text-decoration-color: var(--muted);
+}
+
 [data-tasks-clickable] [data-task-line] {
   cursor: pointer;
   -webkit-user-select: none;
@@ -240,6 +290,13 @@ img {
   }
 
   thead { display: table-header-group; }
+
+  /* WebKit drops backgrounds on paper. The filled box is black (--accent) with
+     a white check, so it has to print its background or the check vanishes. */
+  [data-task-line] {
+    print-color-adjust: exact;
+    -webkit-print-color-adjust: exact;
+  }
 
   .hljs-keyword,
   .hljs-selector-tag,
