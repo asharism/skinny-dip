@@ -11,7 +11,7 @@ Run a JSON step script inside the Debug agent build and read back what happened.
 scripts/drive.sh steps.json
 ```
 
-The script builds `.build/agent` under `com.hitesh.SkinnyDipAgent` (never the real bundle ID), launches it with empty Scratch Documents, prints the result JSON, quits the app, and exits non-zero if any step failed. `--no-build` reuses the last build; `--keep-open` leaves the app running. The result also lands beside your steps file as `<name>.result.json`.
+The script builds `.build/agent` under `com.hitesh.SkinnyDipAgent` (never the real bundle ID; set `SKINNY_AGENT_BUNDLE_ID` to run beside another agent build), launches it with empty Scratch Documents, prints the result JSON, quits the app, and exits non-zero if any step failed. `--no-build` reuses the last build; `--keep-open` leaves the app running. The result also lands beside your steps file as `<name>.result.json`.
 
 ## Steps
 
