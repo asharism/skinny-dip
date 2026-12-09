@@ -85,4 +85,48 @@ private func strippingPreviewAttributes(_ html: String) -> String {
     html
         .replacingOccurrences(of: #" data-lang="[^"]*""#, with: "", options: .regularExpression)
         .replacingOccurrences(of: #" data-source-line="\d+""#, with: "", options: .regularExpression)
+        .replacingOccurrences(of: #"<span data-task-line="\d+" data-task-checked="(true|false)">([☐☑])</span>"#, with: "$2", options: .regularExpression)
+        .replacingOccurrences(of: #"<span data-task-done>(.*?)</span>"#, with: "$1", options: .regularExpression)
+}
+
+// MARK: Tasks (#135)
+
+@Test func previewTaskBoxesCarryTheirSourceLineAndState() {
+    let source = "# List\n\n- [ ] todo\n- [x] done\n"
+    let preview = PreviewHTML.render(source, options: .plain)
+    #expect(preview.contains("<li><span data-task-line=\"3\" data-task-checked=\"false\">☐</span> todo</li>"))
+    #expect(preview.contains("<li><span data-task-line=\"4\" data-task-checked=\"true\">☑</span> <span data-task-done>done</span></li>"))
+}
+
+@Test func previewDoneTaskWrapsOnlyItsOwnText() {
+    let source = "- [x] parent\n  - [ ] child\n"
+    let preview = PreviewHTML.render(source, options: .plain)
+    #expect(preview.contains("<li><span data-task-line=\"1\" data-task-checked=\"true\">☑</span> <span data-task-done>parent</span>\n<ul>"))
+    #expect(preview.contains("<li><span data-task-line=\"2\" data-task-checked=\"false\">☐</span> child</li>"))
+}
+
+@Test func previewTasksInLooseLists() {
+    let loose = PreviewHTML.render("1. [ ] a\n\n2. [x] b\n", options: .plain)
+    #expect(loose.contains("<p><span data-task-line=\"1\" data-task-checked=\"false\">☐</span> a</p>"))
+    #expect(loose.contains("<p><span data-task-line=\"3\" data-task-checked=\"true\">☑</span> <span data-task-done>b</span></p>"))
+    // swift-markdown's cmark-gfm doesn't see a box inside a blockquote, so
+    // the Preview shows `[ ]` there as text with nothing to click, as Copy does.
+    #expect(!PreviewHTML.render("> - [ ] a\n", options: .plain).contains("data-task"))
+}
+
+@Test func previewTasksStripToBareHTML() throws {
+    let root = Bundle.module.resourceURL!.appending(path: "Golden")
+    var checked = 0
+    for folder in ["default", "plain"] {
+        for name in ["task-list", "task-list-nested", "lists-mixed"] {
+            let file = root.appending(path: "\(folder)/\(name).md")
+            guard let source = try? String(contentsOf: file, encoding: .utf8) else { continue }
+            let options: RenderOptions = folder == "plain" ? .plain : .default
+            let bare = BareHTML.render(source, options: options)
+            #expect(!bare.contains("data-task"))
+            #expect(strippingPreviewAttributes(PreviewHTML.render(source, options: options)) == bare, "\(folder)/\(name)")
+            checked += 1
+        }
+    }
+    #expect(checked == 3)
 }

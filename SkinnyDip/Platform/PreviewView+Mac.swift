@@ -25,8 +25,7 @@ struct PreviewView: NSViewRepresentable {
     }
 
     func makeNSView(context: Context) -> PreviewWebView {
-        let configuration = WKWebViewConfiguration()
-        configuration.userContentController.add(context.coordinator, name: "previewSelection")
+        let configuration = Self.configuration(for: context.coordinator)
         let webView = PreviewWebView(
             frame: NSRect(x: 0, y: 0, width: 640, height: 480),
             configuration: configuration
@@ -41,6 +40,16 @@ struct PreviewView: NSViewRepresentable {
         }
         webView.loadFileURL(page, allowingReadAccessTo: page.deletingLastPathComponent())
         return webView
+    }
+
+    /// The page's message handlers: `previewSelection` and `toggleTask`. Only
+    /// this live Preview registers them; Print and Quick Look don't, so their
+    /// boxes stay inert.
+    static func configuration(for coordinator: Coordinator) -> WKWebViewConfiguration {
+        let configuration = WKWebViewConfiguration()
+        configuration.userContentController.add(coordinator, name: "previewSelection")
+        configuration.userContentController.add(coordinator, name: "toggleTask")
+        return configuration
     }
 
     func updateNSView(_ webView: PreviewWebView, context: Context) {
@@ -95,8 +104,19 @@ struct PreviewView: NSViewRepresentable {
         }
 
         func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage) {
-            guard message.name == "previewSelection", let hasSelection = message.body as? Bool else { return }
-            webView?.pageSelectionChanged(hasSelection)
+            switch message.name {
+            case "previewSelection":
+                guard let hasSelection = message.body as? Bool else { return }
+                webView?.pageSelectionChanged(hasSelection)
+            case "toggleTask":
+                guard let body = message.body as? [String: Any],
+                      let line = (body["line"] as? NSNumber)?.intValue,
+                      let checked = body["checked"] as? Bool
+                else { return }
+                webView?.toggleTask(line: line, checked: checked)
+            default:
+                break
+            }
         }
 
         func pushChrome() async {
@@ -245,6 +265,15 @@ final class PreviewWebView: WKWebView {
     func pageSelectionChanged(_ hasSelection: Bool) {
         pageHasSelection = hasSelection
         if isFocused { onCopyStateChange?(hasSelection) }
+    }
+
+    /// A click on a Task's box (#135): the Editor in this window flips it in
+    /// the Markdown Source, an ordinary undoable edit. The Editor stays in the
+    /// window, at zero width, while the Preview is maximised.
+    @discardableResult
+    func toggleTask(line: Int, checked: Bool) -> Bool {
+        guard let editor = window.flatMap(Self.editor(in:)) else { return false }
+        return editor.toggleTaskBox(line: line, checked: checked)
     }
 
     /// Find is Editor-only (#118): every find action (⌘F, ⌥⌘F, ⌘G, ⌘E) moves

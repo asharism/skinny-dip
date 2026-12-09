@@ -137,15 +137,16 @@ private struct Renderer: MarkupVisitor {
         case .unchecked: "☐ "
         case nil: ""
         }
+        let task = sourceLineAnchors ? previewTask(item) : nil
 
         var html = "<li>"
         for child in item.children {
             if isTight, let paragraph = child as? Paragraph {
-                html += marker + visitChildren(of: paragraph)
+                html += taskText(marker, visitChildren(of: paragraph), task: task)
             } else {
                 if !html.hasSuffix("\n") { html += "\n" }
                 if let paragraph = child as? Paragraph, !marker.isEmpty {
-                    html += "<p>\(marker)\(visitChildren(of: paragraph))</p>\n"
+                    html += "<p>\(taskText(marker, visitChildren(of: paragraph), task: task))</p>\n"
                 } else {
                     html += visit(child) + "\n"
                 }
@@ -153,6 +154,22 @@ private struct Renderer: MarkupVisitor {
             marker = ""
         }
         return html + "</li>"
+    }
+
+    /// Preview-only (#135): the source line and state of a Task's box, so a
+    /// click can flip it in the Markdown Source. Copy never sets this.
+    private func previewTask(_ item: ListItem) -> (line: Int, checked: Bool)? {
+        guard let checkbox = item.checkbox, let line = item.range?.lowerBound.line else { return nil }
+        return (line, checkbox == .checked)
+    }
+
+    /// The marker and the item's first paragraph. In the Preview the box is a
+    /// clickable span and a done Task's own text is wrapped, so it can be
+    /// dimmed and struck through without striking its nested items.
+    private func taskText(_ marker: String, _ text: String, task: (line: Int, checked: Bool)?) -> String {
+        guard let task, !marker.isEmpty else { return marker + text }
+        let box = "<span data-task-line=\"\(task.line)\" data-task-checked=\"\(task.checked)\">\(marker.dropLast())</span> "
+        return task.checked ? box + "<span data-task-done>\(text)</span>" : box + text
     }
 
     // MARK: Tables

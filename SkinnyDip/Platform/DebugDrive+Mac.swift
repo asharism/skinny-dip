@@ -25,6 +25,8 @@ struct DriveStep: Codable, Equatable {
     var tag: Int?
     /// Multi-Selection #119: caret offsets for the `multiCarets` step.
     var locations: [Int]?
+    /// Tasks #135: the 1-based source line of the box the `clickTask` step clicks.
+    var line: Int?
 }
 
 struct DriveScript: Codable, Equatable {
@@ -221,6 +223,32 @@ final class DriveExecutor {
             window.makeKeyAndOrderFront(nil)
             guard let preview = Self.findPreview(in: window) else { throw Failure("no Preview in the window (hidden?)") }
             guard window.makeFirstResponder(preview) else { throw Failure("Preview refused first responder") }
+        case "togglePreviewZoom":
+            let window = try editor().window
+            NotificationCenter.default.post(name: .togglePreviewZoom, object: window)
+            try await Task.sleep(for: .milliseconds(300))
+        case "clickTask":
+            // Clicks the box in the page, so the page's own click handler and
+            // the `toggleTask` message path run, as a mouse click would.
+            let window = try editor().window
+            guard let line = step.line else { throw Failure("clickTask needs `line`") }
+            guard let preview = Self.findPreview(in: window) as? PreviewWebView else { throw Failure("no Preview in the window (hidden?)") }
+            let found = try await preview.callAsyncJavaScript(
+                "const box = document.querySelector(`[data-task-line=\"${line}\"]`); if (!box) return false; box.click(); return true;",
+                arguments: ["line": line],
+                contentWorld: .page
+            ) as? Bool
+            guard found == true else { throw Failure("no Task box for line \(line) in the Preview") }
+            try await Task.sleep(for: .milliseconds(100))
+            let width = Self.findEditorWidth(in: window)
+            record.note = "clicked; editor width \(width)"
+        case "previewHTML":
+            let window = try editor().window
+            guard let preview = Self.findPreview(in: window) as? PreviewWebView else { throw Failure("no Preview in the window (hidden?)") }
+            let html = try await preview.callAsyncJavaScript(
+                "return document.getElementById('content').innerHTML", contentWorld: .page
+            ) as? String
+            record.note = html
         case "menu":
             try focusEditor()
             guard let menu = step.menu, let item = step.item else { throw Failure("menu needs `menu` and `item`") }
@@ -295,6 +323,11 @@ final class DriveExecutor {
         if NSApp.mainMenu?.performKeyEquivalent(with: event) == true { return "mainMenu.performKeyEquivalent" }
         window.firstResponder?.keyDown(with: event)
         return "keyDown to first responder"
+    }
+
+    private static func findEditorWidth(in window: NSWindow) -> Double {
+        guard let editor = PreviewWebView.editor(in: window) else { return -1 }
+        return Double(editor.enclosingScrollView?.frame.width ?? editor.frame.width)
     }
 
     private static func findPreview(in window: NSWindow) -> NSView? {

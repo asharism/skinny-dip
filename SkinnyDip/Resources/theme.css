@@ -84,6 +84,17 @@ ul, ol {
 
 li { margin: 0.25em 0; }
 
+/* Tasks (#135): a done Task's own text is dimmed and struck through; its
+   nested items aren't. Preview only: Copy carries just ☑. */
+[data-task-checked="true"],
+[data-task-done] { opacity: 0.55; }
+[data-task-done] { text-decoration: line-through; }
+[data-tasks-clickable] [data-task-line] {
+  cursor: pointer;
+  -webkit-user-select: none;
+  user-select: none;
+}
+
 blockquote {
   margin: 0.75em 0;
   padding-left: 1em;

@@ -165,6 +165,21 @@
       window.webkit?.messageHandlers?.previewSelection?.postMessage(has);
     });
 
+    // A click on a Task's box (#135) asks Swift to flip it in the Markdown
+    // Source; the next render shows the result. Without the handler (Print,
+    // tests) the boxes are inert.
+    const taskHandler = window.webkit?.messageHandlers?.toggleTask;
+    if (taskHandler) document.documentElement.setAttribute("data-tasks-clickable", "");
+    document.addEventListener("click", (event) => {
+      const box = event.target instanceof Element ? event.target.closest("[data-task-line]") : null;
+      if (!box || !taskHandler) return;
+      event.preventDefault();
+      taskHandler.postMessage({
+        line: Number(box.getAttribute("data-task-line")),
+        checked: box.getAttribute("data-task-checked") === "true",
+      });
+    });
+
     function render(html, line, fraction) {
       if (line != null && line !== "") {
         lastLine = Number(line) || 1;
