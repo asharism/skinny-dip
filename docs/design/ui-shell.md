@@ -24,7 +24,7 @@ Inspiration: Rex by Superlogical, for its tab strip, floating panes and themes. 
 
 | Part | Size and spacing (pt) |
 | --- | --- |
-| Title bar | 38 tall (never less, even below 100% Zoom). An empty compact unified `NSToolbar` (`.unifiedCompact`) makes AppKit's title bar 38 pt too, so the traffic lights sit vertically centred on the strip. The strip starts 78 pt from the left edge. The bare bar drags the window, and a double-click follows the system setting (zoom by default) |
+| Title bar | 38 tall. An empty compact unified `NSToolbar` (`.unifiedCompact`) makes AppKit's title bar 38 pt too, so the traffic lights sit vertically centred on the strip. The strip starts 78 pt from the left edge. The bare bar drags the window, and a double-click follows the system setting (zoom by default) |
 | Tab strip | One rounded container, 32 tall (a Tab plus inset 3 above and below), radius 10, background `strip`, centred in the title bar. It **hugs its Tabs**: as wide as the Tabs at their maximum width, with **New Tab (+)** right after it; once they don't fit it fills the bar, they shrink evenly, then scroll |
 | Tab | 26 tall, radius 8, max 210 wide and min 120; shrinks evenly when crowded, and scrolls horizontally after the minimum; 12.5 pt text; icon 14 |
 | Title bar buttons | 26 × 26, radius 8: **New Tab (+)** after the strip, and **Show Preview** at the right edge (only while the Preview is hidden) |
@@ -36,7 +36,7 @@ Inspiration: Rex by Superlogical, for its tab strip, floating panes and themes. 
 | Editor text | SF Mono, 13 pt at 100% Zoom, **line height 1.65**; horizontal padding 22 |
 | Preview text | System font, the current `theme.css` sizes, **line height 1.6**; padding 6/30/20 |
 
-Every size in this spec is at 100% **Zoom** (§6a); Zoom scales all of them.
+Every size in this spec is fixed; **Zoom** (§6a) scales only the Editor and Preview text.
 
 The window is **opaque**: no vibrancy and no desktop showing through. The background is the theme's `windowGradient`, a 140° linear gradient from the first color to the second.
 
@@ -218,11 +218,11 @@ The default is **Match System** using Paper and Ink.
 
 ## 6a. Zoom
 
-VS Code style: **⌘+ / ⌘− / ⌘0** (View ▸ Zoom In / Zoom Out / Actual Size) zoom the **whole window**: Tab strip, Card headers and footers, buttons, the Editor and the Preview, all by one factor.
+**⌘+ / ⌘− / ⌘0** (View ▸ Zoom In / Zoom Out / Actual Size) zoom the **text of the Editor and the Preview** (code blocks and tables included), like a browser's text-only zoom. The Chrome stays at 100%: title bar, traffic lights, Tab strip, Card headers and footers, buttons and icons. (Until v0.7 Zoom scaled the whole window.)
 
 - Levels: 50%–200% in 10% steps; ⌘0 resets to 100%. ⌘= also zooms in (the unshifted key).
 - App-wide and remembered (`uiZoom`, a Double, default 1.0). Every open window follows at once.
-- Implementation: one `zoom` value in the environment. SwiftUI metrics come from a `Metrics` struct (`metrics.titleBar = 52 * zoom`, and so on); never use hard-coded numbers in views. Fonts use `.system(size: base * zoom)`. The Preview gets `--zoom` and font-size CSS variables through `setTheme`/`setZoom`, not WebKit page zoom; the native editor reads the same values.
+- Implementation: one `zoom` value in the environment. Chrome metrics in `Metrics` are fixed at their 100% values; only the Editor font (`editorFont`) and the Preview's font-size CSS variables (through `setTheme`/`setZoom`, not WebKit page zoom) follow `zoom`.
 - There is no separate editor font-size setting.
 
 ## 7. Settings keys
