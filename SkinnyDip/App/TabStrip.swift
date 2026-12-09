@@ -64,8 +64,8 @@ struct TabStrip: View {
             if let slot = model.dropSlot {
                 Capsule()
                     .fill(Color(theme.accent))
-                    .frame(width: 2 * metrics.zoom, height: metrics.tabHeight * 0.7)
-                    .offset(x: metrics.stripInset + CGFloat(slot) * width - metrics.zoom)
+                    .frame(width: 2, height: metrics.tabHeight * 0.7)
+                    .offset(x: metrics.stripInset + CGFloat(slot) * width - 1)
                     .allowsHitTesting(false)
             }
         }
@@ -273,7 +273,7 @@ private struct TabCapsule: View {
                         RoundedRectangle(cornerRadius: metrics.tabRadius, style: .continuous)
                             .stroke(Color(theme.border), lineWidth: metrics.borderWidth)
                     )
-                    .shadow(color: Color(theme.shadows.first?.color ?? RGBA(hex: "#000000").withAlpha(0.05)), radius: (lifted ? 8 : 2) * metrics.zoom, y: (lifted ? 3 : 1) * metrics.zoom)
+                    .shadow(color: Color(theme.shadows.first?.color ?? RGBA(hex: "#000000").withAlpha(0.05)), radius: (lifted ? 8 : 2), y: (lifted ? 3 : 1))
             } else if hovering {
                 RoundedRectangle(cornerRadius: metrics.tabRadius, style: .continuous)
                     .fill(Color(theme.strip))
