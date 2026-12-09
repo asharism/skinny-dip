@@ -28,6 +28,7 @@ struct TabCommands: Commands {
 
 struct DocumentCommands: Commands {
     @ObservedObject private var session = ScratchSession.shared
+    @ObservedObject private var pins = PinnedDocuments.shared
     private let relative = {
         let formatter = RelativeDateTimeFormatter()
         formatter.unitsStyle = .abbreviated
@@ -40,6 +41,11 @@ struct DocumentCommands: Commands {
                 NotificationCenter.default.post(name: .duplicateDocument, object: nil)
             }
             .keyboardShortcut("s", modifiers: [.command, .shift])
+            // Scratch Documents come back on their own; only saved files pin.
+            Button(pins.front.isPinned ? "Unpin Tab" : "Pin Tab") {
+                pins.toggleFront()
+            }
+            .disabled(!pins.front.canPin)
             Button("Reopen Closed Tab") {
                 session.reopenMostRecent()
             }

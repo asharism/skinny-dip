@@ -37,6 +37,8 @@ struct TabStrip: View {
                         .contextMenu {
                             Button("New Tab") { model.newTab() }
                             Button("Duplicate") { model.duplicate(item.id) }
+                            Button(item.isPinned ? "Unpin Tab" : "Pin Tab") { model.togglePin(item.id) }
+                                .disabled(!item.canPin)
                             Divider()
                             Button("Move Tab to New Window") { model.moveToNewWindow(item.id) }
                                 .disabled(model.items.count < 2)
@@ -226,8 +228,9 @@ private struct TabCapsule: View {
         HStack(spacing: metrics.chipPaddingV) {
             Button(action: select) {
                 HStack(spacing: metrics.chipPaddingV) {
-                    Image(systemName: "doc.plaintext")
+                    Image(systemName: item.isPinned ? "pin.fill" : "doc.plaintext")
                         .font(.system(size: metrics.tabIcon))
+                        .accessibilityHidden(true)
                     Text(item.title)
                         .font(.system(size: metrics.tabFont, weight: item.isSelected ? .semibold : .medium))
                         .lineLimit(1)
@@ -236,7 +239,7 @@ private struct TabCapsule: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .accessibilityLabel(item.title + (item.isEdited ? ", edited" : ""))
+            .accessibilityLabel(item.title + (item.isPinned ? ", pinned" : "") + (item.isEdited ? ", edited" : ""))
             .accessibilityAddTraits(item.isSelected ? .isSelected : [])
             // One trailing slot, so the title never jumps: the edited dot turns
             // into ✕ under the pointer, as in Safari and VS Code.

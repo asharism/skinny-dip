@@ -140,7 +140,8 @@ struct ContentView: View {
         .onChange(of: demotesHeadings) { refreshPreview() }
         .onChange(of: bordersTables) { refreshPreview() }
         .onChange(of: newlinesAsBreaks) { refreshPreview() }
-        .onChange(of: fileURL) { _, url in
+        .onChange(of: fileURL) { old, url in
+            if let old, let url, old != url { PinnedDocuments.shared.noteMoved(from: old, to: url) }
             guard let url, let id = document.scratchID, isUserFile(url) else { return }
             ScratchSession.shared.discardScratch(id: id)
             document.scratchID = nil

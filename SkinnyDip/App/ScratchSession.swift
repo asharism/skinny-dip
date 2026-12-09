@@ -111,7 +111,8 @@ final class ScratchSession: ObservableObject {
         }
     }
 
-    var shouldOpenUntitled: Bool { !pendingRestore }
+    /// Pinned Documents open after launch and take the place of an Untitled.
+    var shouldOpenUntitled: Bool { !pendingRestore && !PinnedDocuments.shared.hasPins }
 
     func openRestoredDocuments() {
         let documents = (try? store.open()) ?? []
@@ -250,6 +251,8 @@ final class ScratchSession: ObservableObject {
         if let document = window.windowController?.document as? NSDocument {
             autosaveTasks.removeValue(forKey: ObjectIdentifier(document))?.cancel()
         }
+        // Closing a pinned Tab unpins it; quitting closes every window and doesn't.
+        PinnedDocuments.shared.windowClosing(window, terminating: isTerminating)
         windowWillClose(window)
     }
 
@@ -305,10 +308,11 @@ final class ScratchSession: ObservableObject {
             guard !Task.isCancelled, let document else { return }
             guard document.isDocumentEdited || document.hasUnautosavedChanges else { return }
             guard let url = document.fileURL, !document.isDraft, self.isUserFile(url) else { return }
-            document.autosave(withImplicitCancellability: true) { _ in
+            document.autosave(withImplicitCancellability: true) { [weak document] _ in
                 // AppKit clears the change count before this runs. The next turn
                 // is when the Tab dot and the footer can read the clean state.
-                DispatchQueue.main.async {
+                DispatchQueue.main.async { [weak document] in
+                    if let document { PinnedDocuments.shared.noteSaved(document) }
                     NotificationCenter.default.post(name: .tabsDidChange, object: nil)
                 }
             }

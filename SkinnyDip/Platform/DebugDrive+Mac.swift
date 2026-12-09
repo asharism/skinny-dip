@@ -297,6 +297,8 @@ final class DriveExecutor {
         guard let top = main.items.first(where: { $0.title == menuTitle }), let submenu = top.submenu else {
             throw Failure("no menu \(menuTitle); have \(main.items.map(\.title))")
         }
+        // SwiftUI applies a command's state when its menu is about to open.
+        submenu.delegate?.menuNeedsUpdate?(submenu)
         submenu.update()
         guard let index = submenu.items.firstIndex(where: { $0.title == itemTitle }) else {
             throw Failure("no item \(itemTitle) in \(menuTitle); have \(submenu.items.map(\.title))")
