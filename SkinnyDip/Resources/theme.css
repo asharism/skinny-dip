@@ -84,12 +84,13 @@ ul, ol {
 
 li { margin: 0.25em 0; }
 
-/* Tasks (#144): a checkbox in the bullet's gutter, so a Task's text lines up
-   with plain items beside it. The ☐/☑ glyph stays in the span for the DOM and
-   is clipped out of sight. A done Task's own text is dimmed and struck through;
+/* Tasks (#144): in a bullet list the checkbox sits in the gutter, so a Task's
+   text lines up with plain items beside it. An ordered list keeps its number
+   and draws the box inline after it. The ☐/☑ glyph stays in the span and is
+   clipped out of sight. A done Task's own text is dimmed and struck through;
    nested items aren't. Preview only: Copy carries the bare character. */
-li:has(> [data-task-line]),
-li:has(> p:first-child > [data-task-line]:first-child) {
+ul > li:has(> [data-task-line]),
+ul > li:has(> p:first-child > [data-task-line]:first-child) {
   list-style: none;
 }
 
@@ -99,9 +100,8 @@ li:has(> p:first-child > [data-task-line]:first-child) {
   box-sizing: border-box;
   width: 1em;
   height: 1em;
-  /* The list gutter is the 1.5em padding. The box sits in it; the following
-     space in the HTML finishes the gap so the text starts with its siblings. */
-  margin: 0 0.25em 0 -1.5em;
+  /* Same gap before the Task text in a ul and an ol. */
+  margin-right: 0.25em;
   border: 1.5px solid var(--marker);
   border-radius: 0.25em;
   vertical-align: middle;
@@ -109,6 +109,12 @@ li:has(> p:first-child > [data-task-line]:first-child) {
   line-height: 1;
   overflow: hidden;
   transition: border-color 0.15s ease, background-color 0.15s ease;
+}
+
+/* Only a bullet list pulls the box into the gutter. An ol keeps its number. */
+ul > li > [data-task-line],
+ul > li > p:first-child > [data-task-line] {
+  margin-left: -1.5em;
 }
 
 [data-task-checked="true"] {
