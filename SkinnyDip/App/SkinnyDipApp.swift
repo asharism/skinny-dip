@@ -16,9 +16,17 @@ private final class SkinnyDipAppDelegate: NSObject, NSApplicationDelegate {
     private var didRestore = false
     private var didCheckUntitled = false
 
+    /// Pinned Documents open once AppKit has restored its windows, so a file it
+    /// already reopened keeps its Tab. The Untitled check waits for them.
     private func openUntitledIfNothingOpened() {
         guard didLaunch, didRestore, !didCheckUntitled else { return }
         didCheckUntitled = true
+        PinnedDocuments.shared.openAtLaunch { [weak self] _ in
+            self?.openUntitledUnlessSomethingOpened()
+        }
+    }
+
+    private func openUntitledUnlessSomethingOpened() {
         let hasDocument = NSApp.windows.contains { $0.windowController?.document is NSDocument }
         guard !hasDocument, !openedFilesAtLaunch else { return }
         for case let panel as NSOpenPanel in NSApp.windows {

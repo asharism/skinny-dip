@@ -174,8 +174,12 @@ enum DocumentTabs {
 
     /// Opens files as Tabs of `host`, starting at `index`, one after another so
     /// each lands in order. A file that is already open just selects its Tab.
-    static func open(_ urls: [URL], in host: NSWindow, at index: Int?) {
-        guard let url = urls.first else { return }
+    /// `completion` runs once every file has been asked to open.
+    static func open(_ urls: [URL], in host: NSWindow, at index: Int?, completion: (() -> Void)? = nil) {
+        guard let url = urls.first else {
+            completion?()
+            return
+        }
         self.host = host
         insertAt = index
         NSDocumentController.shared.openDocument(withContentsOf: url, display: true) { document, _, _ in
@@ -189,7 +193,7 @@ enum DocumentTabs {
                     self.host = nil
                     insertAt = nil
                 }
-                open(Array(urls.dropFirst()), in: host, at: index.map { $0 + 1 })
+                open(Array(urls.dropFirst()), in: host, at: index.map { $0 + 1 }, completion: completion)
             }
         }
     }

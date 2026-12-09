@@ -111,7 +111,8 @@ final class ScratchSession: ObservableObject {
         }
     }
 
-    var shouldOpenUntitled: Bool { !pendingRestore }
+    /// Pinned Documents open after launch and take the place of an Untitled.
+    var shouldOpenUntitled: Bool { !pendingRestore && !PinnedDocuments.shared.hasPins }
 
     func openRestoredDocuments() {
         let documents = (try? store.open()) ?? []
@@ -250,6 +251,8 @@ final class ScratchSession: ObservableObject {
         if let document = window.windowController?.document as? NSDocument {
             autosaveTasks.removeValue(forKey: ObjectIdentifier(document))?.cancel()
         }
+        // Closing a pinned Tab unpins it; quitting closes every window and doesn't.
+        PinnedDocuments.shared.windowClosing(window, terminating: isTerminating)
         windowWillClose(window)
     }
 

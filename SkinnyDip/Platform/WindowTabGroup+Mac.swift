@@ -11,6 +11,9 @@ final class WindowTabModel: ObservableObject {
         var title: String
         var isEdited: Bool
         var isSelected: Bool
+        /// A saved file, which can be pinned; Scratch Documents can't.
+        var canPin = false
+        var isPinned = false
     }
 
     @Published private(set) var items: [Item] = []
@@ -142,7 +145,9 @@ final class WindowTabModel: ObservableObject {
                     id: ObjectIdentifier(candidate),
                     title: title,
                     isEdited: edited,
-                    isSelected: candidate === selected
+                    isSelected: candidate === selected,
+                    canPin: PinnedDocuments.shared.canPin(candidate),
+                    isPinned: PinnedDocuments.shared.isPinned(candidate)
                 )
             }
             if next != items {
@@ -338,6 +343,11 @@ final class WindowTabModel: ObservableObject {
         for candidate in windows[(index + 1)...] {
             candidate.closeDocumentWindow()
         }
+    }
+
+    func togglePin(_ id: ObjectIdentifier) {
+        guard let target = window(for: id) else { return }
+        PinnedDocuments.shared.toggle(target)
     }
 
     func duplicate(_ id: ObjectIdentifier) {

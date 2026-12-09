@@ -68,7 +68,8 @@ The same title goes into `NSWindow.title`, so the Window menu and Mission Contro
 | Close Tab | ⌘W, or the ✕. **Never prompts** (§8): saved files are autosaved first; a non-empty untitled Tab goes to Recently Closed |
 | Reopen Closed Tab | ⇧⌘T (the latest); File ▸ Recently Closed lists the rest |
 | Duplicate | ⇧⌘S (File ▸ Duplicate), the Editor header button, or the Tab's right-click menu |
-| Tab right-click menu | New Tab, Duplicate, Move Tab to New Window, Close Tab, Close Other Tabs, Close Tabs to the Right |
+| Pin Tab / Unpin Tab | File ▸ Pin Tab, or the Tab's right-click menu. Saved files only (disabled for Scratch Documents). A Pinned Document's Tab sits at the left of the strip with a pin icon and reopens in the first Window on every launch (app-scoped security-scoped bookmarks, in order, in UserDefaults). Closing it unpins it; quitting doesn't. A moved or renamed file stays pinned; a deleted one is dropped |
+| Tab right-click menu | New Tab, Duplicate, Pin Tab, Move Tab to New Window, Close Tab, Close Other Tabs, Close Tabs to the Right |
 | Select tab 1–9 | ⌘1 … ⌘9 (⌘9 = last tab) |
 | Next / previous tab | ⌃Tab / ⌃⇧Tab (the native "Show Next/Previous Tab") |
 | Reorder | Drag a Tab within the strip |

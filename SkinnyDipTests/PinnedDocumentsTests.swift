@@ -1,0 +1,138 @@
+#if os(macOS) && DEBUG
+import AppKit
+import Testing
+import MarkdownCore
+@testable import SkinnyDip
+
+extension ScratchSessionIsolation {
+/// Pinned Documents (#136): closing a pinned Tab unpins it, quitting doesn't,
+/// and Scratch Documents can't be pinned. These open real documents in the test
+/// host and give `PinnedDocuments` a store of their own, so the app's pins are
+/// never touched.
+@MainActor
+@Suite(.serialized)
+struct PinnedDocumentsTests {
+    @Test func closingAPinnedTabUnpinsIt() async throws {
+        try await withPinnedFile { document, window, url, store in
+            #expect(PinnedDocuments.shared.isPinned(window))
+            ScratchSession.shared.isTerminating = false
+            document.close()
+            try await Task.sleep(for: .milliseconds(50))
+            #expect(!store.isPinned(url))
+        }
+    }
+
+    @Test func quittingKeepsThePin() async throws {
+        try await withPinnedFile { document, _, url, store in
+            ScratchSession.shared.isTerminating = true
+            defer { ScratchSession.shared.isTerminating = false }
+            document.close()
+            try await Task.sleep(for: .milliseconds(50))
+            #expect(store.isPinned(url))
+        }
+    }
+
+    @Test func scratchDocumentsCannotBePinned() async throws {
+        let store = Self.isolatedStore()
+        let previous = PinnedDocuments.shared.store
+        PinnedDocuments.shared.store = store
+        defer { PinnedDocuments.shared.store = previous }
+        let before = Set(NSApp.windows.map(ObjectIdentifier.init))
+        DocumentTabs.newDocument(in: nil)
+        let window = try #require(NSApp.windows.first {
+            !before.contains(ObjectIdentifier($0)) && $0.windowController?.document is NSDocument
+        })
+        let document = try #require(window.windowController?.document as? NSDocument)
+        defer {
+            if let id = ScratchSession.shared.scratchID(for: document) { ScratchSession.shared.discardScratch(id: id) }
+            document.close()
+        }
+        #expect(!PinnedDocuments.shared.canPin(window))
+        PinnedDocuments.shared.toggle(window)
+        #expect(store.urls.isEmpty)
+    }
+
+    @Test func pinningMovesTheTabToTheLeft() async throws {
+        let store = Self.isolatedStore()
+        let previous = PinnedDocuments.shared.store
+        PinnedDocuments.shared.store = store
+        defer { PinnedDocuments.shared.store = previous }
+        let first = try Self.makeFile("first\n")
+        let second = try Self.makeFile("second\n")
+        let host = try await Self.open(first)
+        let hostWindow = try #require(host.windowControllers.first?.window)
+        let tab = try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<NSDocument, Error>) in
+            DocumentTabs.open([second], in: hostWindow, at: nil) {
+                if let document = NSDocumentController.shared.document(for: second) {
+                    continuation.resume(returning: document)
+                } else {
+                    continuation.resume(throwing: CocoaError(.fileReadUnknown))
+                }
+            }
+        }
+        defer {
+            tab.close()
+            host.close()
+            try? FileManager.default.removeItem(at: first)
+            try? FileManager.default.removeItem(at: second)
+        }
+        let tabWindow = try #require(tab.windowControllers.first?.window)
+        let group = try #require(hostWindow.tabGroup)
+        #expect(group.windows.firstIndex { $0 === tabWindow } == 1)
+
+        PinnedDocuments.shared.toggle(tabWindow)
+
+        #expect(group.windows.firstIndex { $0 === tabWindow } == 0)
+        #expect(store.isPinned(second))
+        PinnedDocuments.shared.toggle(tabWindow)
+        #expect(!store.isPinned(second))
+    }
+
+    // MARK: Helpers
+
+    private func withPinnedFile(
+        _ body: @MainActor (NSDocument, NSWindow, URL, PinStore) async throws -> Void
+    ) async throws {
+        let store = Self.isolatedStore()
+        let previous = PinnedDocuments.shared.store
+        PinnedDocuments.shared.store = store
+        defer { PinnedDocuments.shared.store = previous }
+        let url = try Self.makeFile("pinned\n")
+        defer { try? FileManager.default.removeItem(at: url) }
+        let document = try await Self.open(url)
+        let window = try #require(document.windowControllers.first?.window)
+        // The shell's close observer is what unpins; wait until it is attached.
+        for _ in 0..<100 where WindowTabModel.attached(to: window) == nil {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        #expect(WindowTabModel.attached(to: window) != nil)
+        PinnedDocuments.shared.toggle(window)
+        #expect(store.isPinned(url))
+        try await body(document, window, url, store)
+        if !document.windowControllers.isEmpty { document.close() }
+    }
+
+    private static func isolatedStore() -> PinStore {
+        PinStore(defaults: UserDefaults(suiteName: "PinnedDocumentsTests-\(UUID().uuidString)")!, bookmarks: PlainBookmarks())
+    }
+
+    private static func makeFile(_ text: String) throws -> URL {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("pin-\(UUID().uuidString).md")
+        try Data(text.utf8).write(to: url)
+        return url
+    }
+
+    private static func open(_ url: URL) async throws -> NSDocument {
+        try await withCheckedThrowingContinuation { continuation in
+            NSDocumentController.shared.openDocument(withContentsOf: url, display: true) { document, _, error in
+                if let document {
+                    continuation.resume(returning: document)
+                } else {
+                    continuation.resume(throwing: error ?? CocoaError(.fileReadUnknown))
+                }
+            }
+        }
+    }
+}
+}
+#endif
