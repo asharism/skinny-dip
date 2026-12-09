@@ -19,3 +19,7 @@ Legend: ✅ looks right, ⚠️ usable but off (note it), ❌ broken.
 | 0.6.0 | new Outlook | 1 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | Reported Tier 1 pass for the Multi-Selection release; columns not checked one by one |
 | 0.6.0 | Outlook for Mac | 1 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | Reported Tier 1 pass for the Multi-Selection release; columns not checked one by one |
 | 0.6.0 | Teams | 1 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | Reported Tier 1 pass for the Multi-Selection release; columns not checked one by one |
+
+## Pending manual checks
+
+- **Blockquotes (#133):** each `<blockquote>` now carries an inline left margin, padding and a 3px solid `#ccc` left border. Not yet checked by hand: paste `fixture.md`'s quote into new Outlook, Outlook for Mac and Teams and confirm it keeps its indent and gray bar; then record it in the next release's rows.

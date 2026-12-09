@@ -51,7 +51,7 @@ import Testing
     #expect(preview.contains("<ul data-source-line=\"6\">"))
     #expect(preview.contains("<pre data-source-line=\"10\">"))
     #expect(preview.contains("<table data-source-line=\"15\">"))
-    #expect(preview.contains("<blockquote data-source-line=\"20\">"))
+    #expect(preview.contains("<blockquote data-source-line=\"20\" style="))
     let lists = preview.matches(of: /<ul\b[^>]*>/).map { String($0.output) }
     #expect(lists.count == 2)
     #expect(lists.filter { $0.contains("data-source-line") }.count == 1)

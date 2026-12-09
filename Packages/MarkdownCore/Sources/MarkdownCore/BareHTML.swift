@@ -1,7 +1,9 @@
 import Markdown
 
 /// Renders Markdown Source to Bare HTML: structure only, no `class`, `style`,
-/// `font` or color attributes. See GLOSSARY.md and docs/adr/0001.
+/// `font` or color attributes. See GLOSSARY.md and docs/adr/0001. Two fixed
+/// `style` exceptions, the same for every Theme: the table grid and the blockquote's
+/// indent and bar (ADR-0001 amendment).
 public enum BareHTML {
     public static func render(_ source: String, options: RenderOptions = .default) -> String {
         HTMLRenderer.render(source, options: options, codeLanguageHints: false)
@@ -81,8 +83,13 @@ private struct Renderer: MarkupVisitor {
         "<p>\(visitChildren(of: paragraph))</p>"
     }
 
+    /// A bare `<blockquote>` pastes into Outlook and Teams as plain unindented text,
+    /// so every quote carries its own indent and bar (ADR-0001 amendment). The Preview's
+    /// theme.css overrides it with the Theme's bar.
+    static let blockquoteStyle = "margin:0 0 0 0.8em;padding-left:0.8em;border-left:3px solid #ccc"
+
     mutating func visitBlockQuote(_ blockQuote: BlockQuote) -> String {
-        "<blockquote>\n\(visitBlocks(of: blockQuote))\n</blockquote>"
+        "<blockquote style=\"\(Self.blockquoteStyle)\">\n\(visitBlocks(of: blockQuote))\n</blockquote>"
     }
 
     mutating func visitCodeBlock(_ codeBlock: CodeBlock) -> String {
