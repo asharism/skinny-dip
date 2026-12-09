@@ -92,6 +92,14 @@ blockquote {
   font-style: italic;
 }
 
+/* PreviewHTML carries the clipboard's inline gray quote bar (ADR-0001 amendment).
+   On screen the quote keeps the Theme's own indent and bar. */
+blockquote[style] {
+  margin: 0.75em 0 !important;
+  padding-left: 1em !important;
+  border-left: 0.25em solid var(--border2) !important;
+}
+
 hr {
   border: none;
   border-top: 1px solid var(--border);
