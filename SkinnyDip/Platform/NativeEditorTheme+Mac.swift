@@ -42,7 +42,7 @@ struct NativeEditorTheme: Equatable {
         ]
         zoom = vars["--zoom"].flatMap(Self.number) ?? 1
         fontSize = vars["--editor-font-size"].flatMap(Self.number) ?? 13 * zoom
-        inlinePadding = vars["--editor-inline-pad"].flatMap(Self.number) ?? 22 * zoom
+        inlinePadding = vars["--editor-inline-pad"].flatMap(Self.number) ?? 22
     }
 
     func color(for role: HighlightRole) -> NSColor {
@@ -66,10 +66,10 @@ struct NativeEditorTheme: Equatable {
         return italic ? NSFontManager.shared.convert(mono, toHaveTrait: .italicFontMask) : mono
     }
 
-    /// Content padding: 8 above and 16 below (times Zoom),
-    /// the inline padding at the sides.
+    /// Content padding: 8 above and 16 below, the inline padding at the sides.
+    /// Fixed: Zoom scales only the text (ui-shell §6a).
     var insets: (horizontal: CGFloat, top: CGFloat, bottom: CGFloat) {
-        (inlinePadding, 8 * zoom, 16 * zoom)
+        (inlinePadding, 8, 16)
     }
 
     /// Line height 1.8, matching the Preview.

@@ -34,7 +34,7 @@ body {
   overflow-x: hidden;
   overflow-y: auto;
   background: transparent;
-  padding: calc(6px * var(--zoom)) calc(30px * var(--zoom)) calc(20px * var(--zoom));
+  padding: 6px 30px 20px;
 }
 
 main {

@@ -89,7 +89,7 @@ struct SettingsView: View {
                         .disabled(ZoomLevel(uiZoom).value == 1)
                 }
             }
-            Text("⌘+ and ⌘− zoom every window; ⌘0 returns to 100%.")
+            Text("⌘+ and ⌘− zoom the Editor and Preview text in every window; ⌘0 returns to 100%.")
                 .font(.caption).foregroundStyle(.secondary)
         }
     }

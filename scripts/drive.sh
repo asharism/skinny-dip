@@ -29,7 +29,7 @@ while [[ $# -gt 0 ]]; do
   shift
 done
 
-bundle_id=com.hitesh.SkinnyDipAgent
+bundle_id=${SKINNY_AGENT_BUNDLE_ID:-com.hitesh.SkinnyDipAgent}  # override to run beside another agent build
 derived=.build/agent
 root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$root"

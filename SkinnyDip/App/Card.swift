@@ -27,8 +27,8 @@ struct Card<Header: View, Content: View, Footer: View>: View {
         .background(shape.fill(Color(theme.card)))
         .clipShape(shape)
         .overlay(shape.stroke(Color(theme.border), lineWidth: metrics.borderWidth))
-        .shadow(color: Color(theme.shadows.first?.color ?? RGBA(hex: "#000000").withAlpha(0.05)), radius: (theme.shadows.first?.blur ?? 2) * metrics.zoom, y: theme.shadows.first?.y ?? 1)
-        .shadow(color: Color(theme.shadows.dropFirst().first?.color ?? RGBA(hex: "#000000").withAlpha(0)), radius: (theme.shadows.dropFirst().first?.blur ?? 0) * metrics.zoom, y: theme.shadows.dropFirst().first?.y ?? 0)
+        .shadow(color: Color(theme.shadows.first?.color ?? RGBA(hex: "#000000").withAlpha(0.05)), radius: (theme.shadows.first?.blur ?? 2), y: theme.shadows.first?.y ?? 1)
+        .shadow(color: Color(theme.shadows.dropFirst().first?.color ?? RGBA(hex: "#000000").withAlpha(0)), radius: (theme.shadows.dropFirst().first?.blur ?? 0), y: theme.shadows.dropFirst().first?.y ?? 0)
     }
 }
 

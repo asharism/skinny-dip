@@ -20,10 +20,10 @@ struct NativeEditorGutter {
     /// Digits reserved for the widest number, from `LineNumbering.digits`.
     var digits: Int = 2
 
-    /// Between the hairline and the text.
-    var gap: CGFloat { 8 * theme.zoom }
+    /// Between the hairline and the text. Fixed: Zoom scales only the digits.
+    var gap: CGFloat { 8 }
     /// Either side of the numbers, inside the gutter column.
-    var margin: CGFloat { 8 * theme.zoom }
+    var margin: CGFloat { 8 }
     static let hairline: CGFloat = 1
 
     var digitWidth: CGFloat {
