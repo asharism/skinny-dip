@@ -24,6 +24,10 @@ _Avoid_: multiple cursors, multi-caret, column mode
 Searching and replacing text in the Markdown Source from the Editor's find bar; it never searches the Preview.
 _Avoid_: search panel, find in preview
 
+**Task**:
+A list item with a checkbox (`- [ ]` open, `- [x]` done) that the user checks and unchecks in the Editor or by clicking it in the Preview; a list of Tasks is a checklist.
+_Avoid_: todo, checkbox item, task list item
+
 ## Window
 
 **Window**:
@@ -47,8 +51,8 @@ A named palette (window tint, text, accent, syntax colors) applied to the window
 _Avoid_: skin, color scheme
 
 **Zoom**:
-The single scale factor (⌘+ / ⌘− / ⌘0) applied to the whole window: Tab strip, Cards, Editor and Preview.
-_Avoid_: font size, text size
+The single scale factor (⌘+ / ⌘− / ⌘0) applied to the text of the Editor and the Preview; the Chrome, Tab strip and Card headers and footers keep their size.
+_Avoid_: font size, text size, page zoom
 
 **Scroll Sync**:
 The Preview following the Editor's scroll position, block by block; one-way, Editor to Preview.
@@ -63,6 +67,10 @@ _Avoid_: untitled file, temp file, draft
 **Recently Closed**:
 The list of Scratch Documents whose Tabs were closed in the last 30 days, reopened with ⇧⌘T.
 _Avoid_: trash, history
+
+**Pinned Document**:
+A saved document the user pinned so its Tab reopens on every launch; Scratch Documents can't be pinned, and closing a pinned Tab unpins it.
+_Avoid_: favorite, starred, sticky tab
 
 **Duplicate**:
 Opening an unsaved copy of the current document as a new Scratch Document in the next Tab.
