@@ -26,6 +26,9 @@ The script builds `.build/agent` under `com.hitesh.SkinnyDipAgent` (never the re
 | `selector` | `selector` | `NSApp.sendAction` down the responder chain, e.g. `"selectLine:"` |
 | `setPasteboard` | `text` | writes the general pasteboard; the previous string returns when the script ends |
 | `focusEditor`, `focusPreview` | | moves first responder (Preview must be visible) |
+| `togglePreviewZoom` | | maximises or restores the Preview Card, as its header button does |
+| `clickTask` | `line` | clicks the Task box for that 1-based source line in the Preview page; the page's click handler posts `toggleTask` as a real click would |
+| `previewHTML` | | records the Preview's rendered `#content` HTML in `note` |
 | `wait` | `ms` | sleeps |
 | `snapshot` | `path` | PNG of the window; the path must sit inside `~/Library/Containers/com.hitesh.SkinnyDipAgent/Data/tmp/` |
 | `dumpText` | | records state only |
@@ -56,6 +59,6 @@ Read the `text` of the `menu` step: `"a **word** b"` means the menu path worked.
 
 - No real keyboard: `key` builds an `NSEvent` and dispatches it in-process; text-input paths like dead keys, IME and key repeat are not covered.
 - No Writing Tools UI, no live dictation, no system dialogs.
-- The Preview takes focus but gets no clicks or drags; use CGEvent mouse drags from outside for those.
+- The Preview takes focus but gets no mouse clicks or drags (`clickTask` clicks a box through the page); use CGEvent mouse drags from outside for those.
 - Undo groups never close between steps (they close at the end of a real event), so all of a script's edits form one group: Edit ▸ Undo shows as disabled and `undo:` reverts the whole script. Check undo in `NativeEditorTests`, not here.
 - Debug builds only: the hook is `#if DEBUG` (`SkinnyDip/Platform/DebugDrive+Mac.swift`).

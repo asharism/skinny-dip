@@ -52,7 +52,7 @@ extension MarkdownEditing {
 
     // MARK: Helpers
 
-    private struct Change {
+    struct Change {
         var range: Range<Int>
         var replacement: String
     }
@@ -79,7 +79,7 @@ extension MarkdownEditing {
 
     /// One edit covering every change, with the selection carried along. A
     /// multi-line selection ends up covering the same lines, now whole.
-    private static func edit(_ state: EditorState, lines: [LineRange], changes: [Change]) -> TextEdit? {
+    static func edit(_ state: EditorState, lines: [LineRange], changes: [Change]) -> TextEdit? {
         guard let first = changes.first, let last = changes.last else { return nil }
         let text = state.text as NSString
         var replacement = ""
@@ -108,7 +108,7 @@ extension MarkdownEditing {
     /// Where old offset `x` lands after `changes`. An offset exactly at an
     /// insertion moves after it when `sticky`; one inside a removed span lands
     /// at the end of what replaced it.
-    private static func map(_ x: Int, through changes: [Change], sticky: Bool) -> Int {
+    static func map(_ x: Int, through changes: [Change], sticky: Bool) -> Int {
         var x = x
         for change in changes.reversed() {
             let r = change.range
@@ -132,7 +132,7 @@ extension MarkdownEditing {
         return prefix
     }
 
-    private static func isBlank(_ line: LineRange, in text: String) -> Bool {
+    static func isBlank(_ line: LineRange, in text: String) -> Bool {
         line.text(in: text).allSatisfy { $0 == " " || $0 == "\t" }
     }
 

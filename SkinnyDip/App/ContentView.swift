@@ -152,6 +152,10 @@ struct ContentView: View {
             guard let window, note.object as? NSWindow === window else { return }
             showPreview.toggle()
         }
+        .onReceive(NotificationCenter.default.publisher(for: .togglePreviewZoom)) { note in
+            guard let window, note.object as? NSWindow === window else { return }
+            toggleZoom(.preview)
+        }
         .onReceive(NotificationCenter.default.publisher(for: .adoptScratchDocument)) { note in
             guard let host = note.object as? NSWindow, host === window else { return }
             guard let id = note.userInfo?["id"] as? UUID else { return }

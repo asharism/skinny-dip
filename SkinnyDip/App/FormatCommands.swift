@@ -45,6 +45,11 @@ struct FormatCommands: Commands {
             Button("Delete Line") { send(#selector(NativeEditorTextView.deleteLines(_:))) }
                 .keyboardShortcut("k", modifiers: [.command, .shift])
             // Select Line (⌘L) moved to the Selection menu (#117).
+
+            // Tasks: ⌘Return (#135)
+            Divider()
+            Button("Toggle Task") { send(#selector(NativeEditorTextView.skinnyDipToggleTask(_:))) }
+                .keyboardShortcut(.return, modifiers: .command)
         }
     }
 
