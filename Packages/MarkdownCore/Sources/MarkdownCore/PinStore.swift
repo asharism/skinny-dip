@@ -75,6 +75,17 @@ public final class PinStore {
         }
     }
 
+    /// Makes the bookmark of a pinned file again from its current URL. A save
+    /// that replaces the file (NSDocument's safe save) gives it a new file ID,
+    /// and a bookmark to the old one can't follow a later rename.
+    public func refreshBookmark(for url: URL) {
+        guard let index = index(of: url), let bookmark = try? bookmarks.bookmark(for: url) else { return }
+        pins[index].url = url
+        guard bookmark != pins[index].bookmark else { return }
+        pins[index].bookmark = bookmark
+        save()
+    }
+
     /// Puts the pins in the order of `urls` (the Tabs left to right); pins not
     /// in `urls` keep their relative order after them.
     public func reorder(_ urls: [URL]) {

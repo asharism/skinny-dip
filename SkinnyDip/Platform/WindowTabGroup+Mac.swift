@@ -156,6 +156,7 @@ final class WindowTabModel: ObservableObject {
                 #endif
                 items = next
             }
+            PinnedDocuments.shared.scheduleFrontRefresh()
         }
     }
 

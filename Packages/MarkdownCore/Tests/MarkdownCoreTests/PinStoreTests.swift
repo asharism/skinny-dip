@@ -99,6 +99,31 @@ struct PinStoreTests {
         #expect(!store.isPinned(a))
     }
 
+    /// A safe save replaces the file; the bookmark is made again from the
+    /// current path, so a rename after it still resolves.
+    @Test func refreshBookmarkFollowsAReplacedFile() throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("PinStoreTests-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let a = folder.appendingPathComponent("a.md")
+        try Data("a".utf8).write(to: a)
+        let defaults = UserDefaults(suiteName: "PinStoreTests-\(UUID().uuidString)")!
+        let store = PinStore(defaults: defaults, bookmarks: PlainBookmarks())
+        try store.pin(a)
+
+        // Replace the file the way a safe save does: a new file moved over it.
+        let temp = folder.appendingPathComponent("temp.md")
+        try Data("saved".utf8).write(to: temp)
+        _ = try FileManager.default.replaceItemAt(a, withItemAt: temp)
+        store.refreshBookmark(for: a)
+        let renamed = folder.appendingPathComponent("renamed.md")
+        try FileManager.default.moveItem(at: a, to: renamed)
+
+        let resolved = PinStore(defaults: defaults, bookmarks: PlainBookmarks()).resolveAll()
+        #expect(resolved.count == 1)
+        #expect(resolved.first.map { PinStore.same($0, renamed) } == true)
+    }
+
     /// Real bookmarks on disk: a renamed file still resolves; a deleted or
     /// trashed one doesn't.
     @Test func plainBookmarksFollowARenameAndSkipADeletedFile() throws {

@@ -46,20 +46,13 @@ final class PinnedDocuments: ObservableObject {
     /// app's real pins.
     var store: PinStore
     /// The front Tab, for File ▸ Pin Tab. Commands don't re-read the key window
-    /// by themselves, so this publishes when it changes.
+    /// by themselves, so this publishes when it changes. `WindowTabModel.refresh`
+    /// (key window, Tab, and document changes) asks for it.
     @Published private(set) var front = FrontTab()
     private var frontPending = false
-    private var observers: [NSObjectProtocol] = []
 
     private init() {
         store = PinStore(defaults: .standard, bookmarks: SecurityScopedBookmarks())
-        let refresh: @Sendable (Notification) -> Void = { _ in
-            Task { @MainActor in PinnedDocuments.shared.scheduleFrontRefresh() }
-        }
-        observers = [
-            NotificationCenter.default.addObserver(forName: NSWindow.didBecomeKeyNotification, object: nil, queue: .main, using: refresh),
-            NotificationCenter.default.addObserver(forName: .tabsDidChange, object: nil, queue: .main, using: refresh),
-        ]
     }
 
     /// True when there are pins to open, before any is resolved.
@@ -123,10 +116,20 @@ final class PinnedDocuments: ObservableObject {
         NotificationCenter.default.post(name: .tabsDidChange, object: nil)
     }
 
-    /// Quit: the next launch opens the pins in the order their Tabs have now.
-    func rememberTabOrder() {
+    /// A pinned file was saved. A safe save gives the file a new file ID, so the
+    /// bookmark is made again while its path is known.
+    func noteSaved(_ document: NSDocument) {
+        guard let url = document.fileURL, !document.isDraft, store.isPinned(url) else { return }
+        store.refreshBookmark(for: url)
+    }
+
+    /// Quit, after the last saves: fresh bookmarks, and the next launch opens
+    /// the pins in the order their Tabs have now.
+    func prepareForQuit() {
         let urls = Self.documentGroups().flatMap { $0.windows.compactMap { fileURL(of: $0) } }
-        store.reorder(urls.filter { store.isPinned($0) })
+        let pinned = urls.filter { store.isPinned($0) }
+        pinned.forEach(store.refreshBookmark)
+        store.reorder(pinned)
     }
 
     /// Moves the pinned Tabs of `group` to its left, in pin order, keeping the
@@ -214,10 +217,10 @@ final class PinnedDocuments: ObservableObject {
         return groups
     }
 
-    private func scheduleFrontRefresh() {
+    func scheduleFrontRefresh() {
         guard !frontPending else { return }
         frontPending = true
-        // Never publish from inside the update that posted the change (#128).
+        // Never publish from inside the update that asked (#128).
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
             frontPending = false

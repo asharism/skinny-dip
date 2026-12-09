@@ -32,8 +32,8 @@ final class SkinnyDipApplication: NSApplication {
     /// Tests call it (or `terminate` with `continuesTermination == false`) so
     /// they don't have to quit the test host.
     func prepareForTermination() {
-        PinnedDocuments.shared.rememberTabOrder()
         ScratchSession.shared.prepareForQuit()
+        PinnedDocuments.shared.prepareForQuit()
     }
 
     override func sendAction(_ action: Selector, to target: Any?, from sender: Any?) -> Bool {

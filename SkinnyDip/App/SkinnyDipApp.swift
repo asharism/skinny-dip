@@ -21,6 +21,10 @@ private final class SkinnyDipAppDelegate: NSObject, NSApplicationDelegate {
     private func openUntitledIfNothingOpened() {
         guard didLaunch, didRestore, !didCheckUntitled else { return }
         didCheckUntitled = true
+        // DocumentTabs hears that restoring finished on a later turn and then marks
+        // every document window placed. A pinned file opening by then would keep
+        // a window of its own instead of joining the first Window.
+        DocumentTabs.finishRestoring()
         PinnedDocuments.shared.openAtLaunch { [weak self] _ in
             self?.openUntitledUnlessSomethingOpened()
         }
