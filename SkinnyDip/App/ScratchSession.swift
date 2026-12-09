@@ -33,6 +33,9 @@ final class ScratchSession: ObservableObject {
     /// `autosavingDelay` stays 0: that timer covers every edited document, and an
     /// untitled Scratch Document has no file, so it fails and asks to save.
     private var autosaveTasks: [ObjectIdentifier: Task<Void, Never>] = [:]
+    private var saveEchoHistories: [ObjectIdentifier: SaveEchoHistory] = [:]
+    /// Editor text at the last `noteCommittedEdit`, used when an autosave finishes.
+    private var latestCommittedText: [ObjectIdentifier: String] = [:]
     private var lives: [UUID: Live] = [:]
     private var scratchByWindow: [ObjectIdentifier: UUID] = [:]
     private var openDocuments: [ObjectIdentifier: OpenDocument] = [:]
@@ -249,7 +252,7 @@ final class ScratchSession: ObservableObject {
     /// document at the same address (#123, #124).
     func noteWindowClosing(_ window: NSWindow) {
         if let document = window.windowController?.document as? NSDocument {
-            autosaveTasks.removeValue(forKey: ObjectIdentifier(document))?.cancel()
+            dropSavedFileAutosaveState(for: document)
         }
         // Closing a pinned Tab unpins it; quitting closes every window and doesn't.
         PinnedDocuments.shared.windowClosing(window, terminating: isTerminating)
@@ -294,7 +297,7 @@ final class ScratchSession: ObservableObject {
     /// change, including one that arrives while an autosave of the previous
     /// change is still writing: AppKit's change-count token is how that save
     /// tells the later edit apart. Untitled documents stay with the scratch store.
-    func noteCommittedEdit(in window: NSWindow?) {
+    func noteCommittedEdit(in window: NSWindow?, text: String) {
         guard let document = window?.windowController?.document as? NSDocument else { return }
         guard let url = document.fileURL, isUserFile(url) else { return }
         document.updateChangeCount(.changeDone)
@@ -302,19 +305,72 @@ final class ScratchSession: ObservableObject {
         // is still a draft writes the previous checkpoint back.
         guard !document.isDraft else { return }
         let key = ObjectIdentifier(document)
+        // The text the file had when it opened is a save too: a sync client can
+        // replay it right after our first autosave.
+        if saveEchoHistories[key] == nil, let opened = try? String(contentsOf: url, encoding: .utf8) {
+            var history = SaveEchoHistory()
+            history.recordSaved(opened, at: .distantPast)
+            saveEchoHistories[key] = history
+        }
+        latestCommittedText[key] = text
         autosaveTasks[key]?.cancel()
-        autosaveTasks[key] = Task { @MainActor [weak document] in
+        autosaveTasks[key] = Task { @MainActor [weak self, weak document] in
             try? await Task.sleep(for: .seconds(1))
-            guard !Task.isCancelled, let document else { return }
+            guard !Task.isCancelled, let self, let document else { return }
             guard document.isDocumentEdited || document.hasUnautosavedChanges else { return }
             guard let url = document.fileURL, !document.isDraft, self.isUserFile(url) else { return }
-            document.autosave(withImplicitCancellability: true) { [weak document] _ in
-                // AppKit clears the change count before this runs. The next turn
-                // is when the Tab dot and the footer can read the clean state.
-                DispatchQueue.main.async { [weak document] in
-                    if let document { PinnedDocuments.shared.noteSaved(document) }
-                    NotificationCenter.default.post(name: .tabsDidChange, object: nil)
-                }
+            let wroteText = self.latestCommittedText[key] ?? text
+            self.autosaveUserFile(document, key: key, wroteText: wroteText, retryingConflict: false)
+        }
+    }
+
+    /// Whether a binding change is a sync client replaying an older autosave.
+    func isStaleSaveEcho(_ text: String, in window: NSWindow?) -> Bool {
+        guard let document = window?.windowController?.document as? NSDocument else { return false }
+        guard let history = saveEchoHistories[ObjectIdentifier(document)] else { return false }
+        return history.isStaleEcho(text, now: Date())
+    }
+
+    private func dropSavedFileAutosaveState(for document: NSDocument) {
+        let key = ObjectIdentifier(document)
+        autosaveTasks.removeValue(forKey: key)?.cancel()
+        saveEchoHistories.removeValue(forKey: key)
+        latestCommittedText.removeValue(forKey: key)
+    }
+
+    private func autosaveUserFile(
+        _ document: NSDocument,
+        key: ObjectIdentifier,
+        wroteText: String,
+        retryingConflict: Bool
+    ) {
+        document.autosave(withImplicitCancellability: true) { [weak self, weak document] error in
+            guard let self, let document else { return }
+            if !retryingConflict,
+               let error = error as NSError?,
+               error.domain == NSCocoaErrorDomain,
+               error.code == 67000,
+               let url = document.fileURL,
+               let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
+               let modDate = attrs[.modificationDate] as? Date {
+                document.fileModificationDate = modDate
+                // The retry writes what the document holds now, which may be a later commit.
+                let latest = self.latestCommittedText[key] ?? wroteText
+                self.autosaveUserFile(document, key: key, wroteText: latest, retryingConflict: true)
+                return
+            }
+            // A window closed mid-save dropped this document's state; recording
+            // now would hand its history to a document reusing the address.
+            if error == nil, self.latestCommittedText[key] != nil {
+                var history = self.saveEchoHistories[key] ?? SaveEchoHistory()
+                history.recordSaved(wroteText, at: Date())
+                self.saveEchoHistories[key] = history
+            }
+            // AppKit clears the change count before this runs. The next turn
+            // is when the Tab dot and the footer can read the clean state.
+            DispatchQueue.main.async { [weak document] in
+                if let document { PinnedDocuments.shared.noteSaved(document) }
+                NotificationCenter.default.post(name: .tabsDidChange, object: nil)
             }
         }
     }

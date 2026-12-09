@@ -149,6 +149,20 @@ struct NativeEditorView: NSViewRepresentable {
                 applyGutterInsets(to: textView)
             }
             guard let textView, parent.text != lastEditorText, !isBindingSyncPending, !isApplyingRemoteEdit else { return }
+            if ScratchSession.shared.isStaleSaveEcho(parent.text, in: textView.window) {
+                isBindingSyncPending = true
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, let textView = self.textView else { return }
+                    self.isBindingSyncPending = false
+                    let current = textView.string
+                    self.lastEditorText = current
+                    if self.parent.text != current {
+                        self.parent.text = current
+                        ScratchSession.shared.noteCommittedEdit(in: textView.window, text: current)
+                    }
+                }
+                return
+            }
             replaceAll(with: parent.text, in: textView)
         }
 
@@ -190,6 +204,7 @@ struct NativeEditorView: NSViewRepresentable {
         private func replaceAll(with text: String, in textView: NativeEditorTextView) {
             isApplyingRemoteEdit = true
             defer { isApplyingRemoteEdit = false }
+            let previousCaret = textView.selectedRange().location
             textView.multiCollapse()
             let whole = NSRange(location: 0, length: (textView.string as NSString).length)
             textView.breakUndoCoalescing()
@@ -200,7 +215,9 @@ struct NativeEditorView: NSViewRepresentable {
             textView.breakUndoCoalescing()
             lastEditorText = text
             linesDidChange()
-            textView.setSelectedRange(NSRange(location: 0, length: 0))
+            let length = (text as NSString).length
+            let caret = min(max(0, previousCaret), length)
+            textView.setSelectedRange(NSRange(location: caret, length: 0))
             highlighter?.highlightNow()
         }
 
@@ -255,7 +272,7 @@ struct NativeEditorView: NSViewRepresentable {
             // Marking that schedules an autosave of a file that did not change.
             guard parent.text != newText else { return }
             parent.text = newText
-            ScratchSession.shared.noteCommittedEdit(in: textView.window)
+            ScratchSession.shared.noteCommittedEdit(in: textView.window, text: newText)
         }
 
         /// The document binding changed from outside the text view (a reload).
@@ -297,7 +314,7 @@ struct NativeEditorView: NSViewRepresentable {
                 self.lastEditorText = current
                 guard self.parent.text != current else { return }
                 self.parent.text = current
-                ScratchSession.shared.noteCommittedEdit(in: textView.window)
+                ScratchSession.shared.noteCommittedEdit(in: textView.window, text: current)
             }
         }
 
