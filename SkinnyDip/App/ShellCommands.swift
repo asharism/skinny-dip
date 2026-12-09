@@ -102,15 +102,15 @@ struct ViewCommands: Commands {
             Toggle("Scroll Sync", isOn: $scrollSync)
             lineNumbersItem
             Divider()
+            // Never disabled: SwiftUI Commands keep the enabled state they had at
+            // launch, so ⌘0 stayed dead after zooming from 100%. ZoomLevel clamps,
+            // so Zoom In at 200% and Actual Size at 100% are no-ops.
             Button("Zoom In") { uiZoom = ZoomLevel(uiZoom).next().value }
                 .keyboardShortcut("+", modifiers: .command)
-                .disabled(ZoomLevel(uiZoom).isMaximum)
             Button("Zoom Out") { uiZoom = ZoomLevel(uiZoom).previous().value }
                 .keyboardShortcut("-", modifiers: .command)
-                .disabled(ZoomLevel(uiZoom).isMinimum)
             Button("Actual Size") { uiZoom = ZoomLevel.reset().value }
                 .keyboardShortcut("0", modifiers: .command)
-                .disabled(ZoomLevel(uiZoom).value == 1)
         }
     }
 
