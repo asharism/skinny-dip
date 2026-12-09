@@ -140,6 +140,13 @@ private struct Renderer: MarkupVisitor {
         let task = sourceLineAnchors ? previewTask(item) : nil
 
         var html = "<li>"
+        // An empty Task (`- [ ] ` / `- [x] `, nothing after the marker) has a
+        // checkbox and no Paragraph. The marker only rides on a paragraph, so
+        // without this the item renders as an empty bullet and Copy drops the box.
+        if !item.children.contains(where: { $0 as? Paragraph != nil }) {
+            html += taskText(marker, "", task: task)
+            marker = ""
+        }
         for child in item.children {
             if isTight, let paragraph = child as? Paragraph {
                 html += taskText(marker, visitChildren(of: paragraph), task: task)
@@ -165,8 +172,15 @@ private struct Renderer: MarkupVisitor {
 
     /// The marker and the item's first paragraph. In the Preview the box is a
     /// clickable span and a done Task's own text is wrapped, so it can be
-    /// dimmed and struck through without striking its nested items.
+    /// dimmed and struck through without striking its nested items. An empty
+    /// Task has no text: the glyph alone, with no trailing space and no done wrapper.
     private func taskText(_ marker: String, _ text: String, task: (line: Int, checked: Bool)?) -> String {
+        if text.isEmpty {
+            guard !marker.isEmpty else { return "" }
+            let glyph = String(marker.dropLast())
+            guard let task else { return glyph }
+            return "<span data-task-line=\"\(task.line)\" data-task-checked=\"\(task.checked)\">\(glyph)</span>"
+        }
         guard let task, !marker.isEmpty else { return marker + text }
         let box = "<span data-task-line=\"\(task.line)\" data-task-checked=\"\(task.checked)\">\(marker.dropLast())</span> "
         return task.checked ? box + "<span data-task-done>\(text)</span>" : box + text
