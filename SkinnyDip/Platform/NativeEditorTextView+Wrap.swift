@@ -64,7 +64,7 @@ extension NativeEditorTextView {
         let range = replacementRange.location == NSNotFound ? selectedRange() : replacementRange
         let replacement = (string as? String) ?? (string as? NSAttributedString)?.string ?? "`"
         let after = MultiSelectionSnapshot(
-            selections: [(NSRange(location: NSMaxRange(range) + replacement.utf16.count, length: 0), true)],
+            selections: [(NSRange(location: range.location + replacement.utf16.count, length: 0), true)],
             affinity: before.affinity
         )
         // The one and only native text mutation on the literal route.

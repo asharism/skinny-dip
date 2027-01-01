@@ -313,6 +313,7 @@ struct BacktickEditorTests {
         defer { harness.teardown() }
         let textView = try harness.focus()
         textView.setSelectedRange(NSRange(location: 1, length: 3))
+        let affinity = textView.selectionAffinity
         harness.event {
             textView.insertText("`", replacementRange: NSRange(location: 1, length: 3))
         }
@@ -320,10 +321,17 @@ struct BacktickEditorTests {
         #expect(textView.undoManager?.canUndo == true)
         #expect(textView.string == "h`o")
         #expect(textView.selectedRange() == NSRange(location: 2, length: 0))
+        #expect(textView.selectionAffinity == affinity)
         textView.undoManager?.undo()
         #expect(textView.undoManager?.canUndo == false)
         #expect(textView.string == "hello")
         #expect(textView.selectedRange() == NSRange(location: 1, length: 3))
+        #expect(textView.selectionAffinity == affinity)
+        textView.undoManager?.redo()
+        #expect(textView.undoManager?.canRedo == false)
+        #expect(textView.string == "h`o")
+        #expect(textView.selectedRange() == NSRange(location: 2, length: 0))
+        #expect(textView.selectionAffinity == affinity)
     }
 
     @Test func multiMarkedTextGuardPreservesLiteralPolicy() async throws {
