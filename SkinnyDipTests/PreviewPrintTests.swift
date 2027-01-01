@@ -307,6 +307,34 @@ struct PreviewPrintTests {
         #expect(!printed)
     }
 
+    @Test func webContentTerminationShowsRetryableFailure() async throws {
+        let window = PrintTestWindow()
+        defer {
+            window.close()
+            PreviewPrinter.cancelActivePrints()
+        }
+        var didPrint = false
+        PreviewPrinter.performPrint = { _, _, _, _ in didPrint = true }
+        defer { PreviewPrinter.resetPrintHook() }
+
+        PreviewPrinter.print(markdown: "# Process termination", title: "", window: window)
+        let printer = try #require(PreviewPrinter.printer(for: window))
+        await PrintWait.yieldUntil { printer.isWaitingForNavigation }
+        printer.webViewWebContentProcessDidTerminate(printer.webView)
+        await PrintWait.yieldUntil {
+            window.attachedSheet != nil || PreviewPrinter.performPrintIsUnclaimed(for: window)
+        }
+        let sheet = try #require(window.attachedSheet, "WebContent termination is a failure, not a cancellation")
+        func labels(in view: NSView) -> [String] {
+            ([(view as? NSTextField)?.stringValue] + view.subviews.flatMap(labels(in:))).compactMap { $0 }
+        }
+        let text = sheet.contentView.map(labels(in:)) ?? []
+        #expect(text.contains("Couldn’t Print"))
+        #expect(text.contains("The Preview didn’t finish loading. Please try again."))
+        #expect(PreviewPrinter.performPrintIsUnclaimed(for: window))
+        #expect(!didPrint)
+    }
+
     @Test func readinessFailureHasConciseRetryMessage() {
         let error = PreviewPrinter.printFailure().localizedDescription
         #expect(error == "Couldn’t Print")
@@ -330,6 +358,13 @@ struct PreviewPrintTests {
         #expect(print.keyEquivalent == "p")
         #expect(print.keyEquivalentModifierMask == .command)
         #expect(fileMenu.items.contains { $0.title == "Page Setup…" })
+    }
+}
+
+@MainActor private final class PrintTestWindow: NSWindow {
+    init() {
+        super.init(contentRect: NSRect(x: 0, y: 0, width: 500, height: 300), styleMask: [.titled, .closable], backing: .buffered, defer: false)
+        isReleasedWhenClosed = false
     }
 }
 

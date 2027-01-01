@@ -9,7 +9,8 @@ import WebKit
 /// matter; `theme.css` gives the page its paper style under `@media print`.
 @MainActor
 final class PreviewPrinter: NSObject, WKNavigationDelegate, WKUIDelegate {
-    enum Failure: Error { case missingPage, readinessTimeout, cancelled }
+    /// Process termination is a retryable failure, unlike intentional close or cancellation.
+    enum Failure: Error { case missingPage, readinessTimeout, cancelled, webContentTerminated }
 
     /// Readiness covers navigation and rendering, including remote images.
     static let readinessTimeout: TimeInterval = 15
@@ -35,6 +36,7 @@ final class PreviewPrinter: NSObject, WKNavigationDelegate, WKUIDelegate {
     private var cancelPreparation: RaceCancellation?
     private var printingWindow: NSWindow?
     private var navigationContinuation: CheckedContinuation<Void, Error>?
+    var isWaitingForNavigation: Bool { navigationContinuation != nil }
     private let startNavigation: (WKWebView, URL, URL) -> Void
     /// Injected only by deterministic readiness tests; normal printing calls the
     /// live page directly, without keeping another reference to this printer.
@@ -445,7 +447,7 @@ final class PreviewPrinter: NSObject, WKNavigationDelegate, WKUIDelegate {
     }
 
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
-        failLoading(with: Failure.cancelled)
+        failLoading(with: Failure.webContentTerminated)
     }
 }
 /// The "Print header and footer" checkbox in the print panel; WKWebView's
