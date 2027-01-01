@@ -248,6 +248,11 @@ struct ContentView: View {
                     .font(.system(size: metrics.captionFont))
                     .foregroundStyle(Color(theme.muted))
                 Spacer(minLength: 0)
+                #if os(macOS)
+                GoToHeadingButton(foreground: Color(theme.muted))
+                    .frame(width: 24, height: 24)
+                    .accessibilityIdentifier("GoToHeadingButton")
+                #endif
                 IconButton(systemName: "plus.square.on.square", help: "Duplicate (⇧⌘S)", label: "Duplicate", foreground: Color(theme.muted), hoverFill: Color(theme.strip)) {
                     guard let window else { return }
                     ScratchSession.shared.duplicate(window: window)

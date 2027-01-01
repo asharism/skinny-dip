@@ -8,6 +8,7 @@ import MarkdownCore
 /// never AppKit's own RTF copy, and ⌘V is Paste as Markdown.
 final class NativeEditorTextView: NSTextView, EditorResponder {
     weak var editorCoordinator: NativeEditorView.Coordinator?
+    var headingPicker: GoToHeadingViewController?
     /// Tests point this at a private pasteboard.
     var pasteboard: NSPasteboard = .general
 

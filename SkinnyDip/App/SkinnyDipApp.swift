@@ -188,6 +188,7 @@ struct SkinnyDipApp: App {
             SelectionCommands()
             TabCommands()
             DocumentCommands()
+            GoToHeadingCommands()
             ViewCommands()
             UpdateCommands()
         }

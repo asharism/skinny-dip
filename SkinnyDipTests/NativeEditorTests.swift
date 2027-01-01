@@ -996,6 +996,7 @@ final class NativeEditorHarness {
     private(set) var scrollView: NSScrollView?
     private(set) var textView: NativeEditorTextView!
     private var window: NSWindow?
+    var hostWindow: NSWindow { window! }
 
     init(text: String) {
         model = NativeEditorModel(text: text)
