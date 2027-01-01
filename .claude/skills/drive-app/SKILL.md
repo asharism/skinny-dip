@@ -26,6 +26,11 @@ The script builds `.build/agent` under `com.hitesh.SkinnyDipAgent` (never the re
 | `selector` | `selector` | `NSApp.sendAction` down the responder chain, e.g. `"selectLine:"` |
 | `setPasteboard` | `text` | writes the general pasteboard; the previous string returns when the script ends |
 | `focusEditor`, `focusPreview` | | moves first responder (Preview must be visible) |
+| `headingShortcut` | | checks the real View ▸ Go to Heading… item is `⌘⇧O`; also records its enabled state |
+| `headingCommand` | | invokes Go to Heading for the drive's explicit focused-document window; this is not a claim that an inactive OS window accepted a foreground keystroke |
+| `headingState` | | records whether the native picker is open, its filter/selection, and the accessible rows and empty-state label |
+| `headingFilter` | `text` | types filters through the native search field while the picker is open |
+| `clickEditorAction` | `item` | presses the Editor Card button through its native accessibility node; `item` is `Go to Heading` or `Maximise Editor` |
 | `togglePreviewZoom` | | maximises or restores the Preview Card, as its header button does |
 | `clickTask` | `line` | clicks the Task box for that 1-based source line in the Preview page; the page's click handler posts `toggleTask` as a real click would |
 | `previewHTML` | | records the Preview's rendered `#content` HTML in `note` |
@@ -52,8 +57,8 @@ Read the `text` of the `menu` step: `"a **word** b"` means the menu path worked.
 ## Verify like this
 
 - Assert on the result's `text` and `selection`, not on `ok` alone: `ok` means the step ran, not that the feature behaved.
-- Exercise both paths of a shortcut: the `menu` step and the `key` step.
-- `keyWindow: false` or a `firstResponder` other than `NativeEditorTextView` means the menu validated against the wrong target; fix the script before trusting the result.
+- Exercise both paths of a shortcut: the `menu` step and the `key` step. `headingShortcut` additionally checks the real SwiftUI menu registration.
+- `keyWindow: false` or a `firstResponder` other than `NativeEditorTextView` means the command cannot be claimed as a successful foreground-keyboard test. For native picker behavior only, `headingCommand` explicitly resolves the driver window; keep the foreground failure separate in the evidence. AppKit's `NSRunningApplication` and Apple Events `activate` were both tried in a shell-launched agent build on macOS 26 and left `NSApp.isActive == false`; that environment is not evidence that the foreground shortcut worked.
 
 ## Limits
 

@@ -18,12 +18,16 @@ enum EditorResponders {
     /// The Edit menu sends these down the responder chain; the editor answers them.
     static let undoSelector = NSSelectorFromString("skinnyDipUndo:")
     static let redoSelector = NSSelectorFromString("skinnyDipRedo:")
+    static let goToHeadingSelector = NSSelectorFromString("presentHeadingPicker:")
 
     /// The editor in the key window: the first responder or one of its ancestors,
     /// else the editor anywhere in the window. A different text field holding focus
     /// (Settings, an open panel, a rename field) means no editor.
     static func active() -> (any EditorResponder)? {
-        let window = NSApp.keyWindow
+        active(in: NSApp.keyWindow)
+    }
+
+    static func active(in window: NSWindow?) -> (any EditorResponder)? {
         if let editor = enclosing(window?.firstResponder) { return editor }
         if window?.firstResponder is NSTextView { return nil }
         return descendant(in: window?.contentView)

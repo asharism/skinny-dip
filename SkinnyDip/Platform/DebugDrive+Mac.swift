@@ -198,9 +198,11 @@ final class DriveExecutor {
         }
     }
 
-    private func focusEditor() throws {
+    private func focusEditor() async throws {
         let (window, textView) = try editor()
-        NSApp.activate(ignoringOtherApps: true)
+        NSApp.activate()
+        // Give a newly opened SwiftUI document time to publish its focus/key-window state.
+        try await Task.sleep(for: .milliseconds(100))
         window.makeKeyAndOrderFront(nil)
         guard window.makeFirstResponder(textView) else { throw Failure("editor refused first responder") }
     }
@@ -208,7 +210,7 @@ final class DriveExecutor {
     private func perform(_ step: DriveStep, record: inout DriveStepResult) async throws {
         switch step.step {
         case "setText":
-            try focusEditor()
+            try await focusEditor()
             let textView = try editor().textView
             guard let text = step.text else { throw Failure("setText needs `text`") }
             let whole = NSRange(location: 0, length: (textView.string as NSString).length)
@@ -221,14 +223,51 @@ final class DriveExecutor {
             guard NSMaxRange(range) <= (textView.string as NSString).length else { throw Failure("range outside the text") }
             textView.setSelectedRange(range)
         case "multiCarets":
-            try focusEditor()
+            try await focusEditor()
             let textView = try editor().textView
             guard let locations = step.locations else { throw Failure("multiCarets needs `locations`") }
             let length = (textView.string as NSString).length
             guard locations.allSatisfy({ $0 >= 0 && $0 <= length }) else { throw Failure("caret outside the text") }
             textView.multiExtras = locations.map { NSRange(location: $0, length: 0) }
         case "focusEditor":
-            try focusEditor()
+            try await focusEditor()
+        case "headingShortcut":
+            guard let menu = NSApp.mainMenu?.items.first(where: { $0.submenu?.title == "View" })?.submenu,
+                  let item = menu.items.first(where: { $0.title == "Go to Heading…" }) else {
+                throw Failure("missing View > Go to Heading…")
+            }
+            let expected: NSEvent.ModifierFlags = [.command, .shift]
+            guard item.keyEquivalent == "o", item.keyEquivalentModifierMask == expected else {
+                throw Failure("expected ⌘⇧O; got \(item.keyEquivalent), \(item.keyEquivalentModifierMask)")
+            }
+            record.note = "Real View menu shortcut ⌘⇧O; enabled=\(item.isEnabled)"
+        case "headingCommand":
+            let window = try editor().window
+            guard GoToHeadingCommands.isAvailable(in: window) else { throw Failure("document window is unavailable") }
+            GoToHeadingCommands.open(in: window)
+            record.note = "Explicit focused-document seam; not a claim of foreground keystroke delivery"
+        case "headingRouting":
+            let (window, textView) = try editor()
+            record.note = "document=\(window.windowNumber), key=\(window.isKeyWindow), appActive=\(NSApp.isActive), policy=\(NSApp.activationPolicy().rawValue), appKey=\(NSApp.keyWindow?.windowNumber ?? -1), selected=\(DocumentCommands.focusedDocumentWindow(window)?.windowNumber ?? -1), available=\(GoToHeadingCommands.isAvailable(in: window)), active=\(EditorResponders.active(in: window) === textView), globalActive=\(EditorResponders.active() === textView)"
+        case "headingFilter":
+            let textView = try editor().textView
+            guard let picker = textView.headingPicker, let text = step.text else { throw Failure("open Go to Heading and supply filter text") }
+            picker.searchField.stringValue = text
+            textView.headingPickerSearch(picker.searchField)
+        case "headingState":
+            let textView = try editor().textView
+            guard let picker = textView.headingPicker else { throw Failure("Go to Heading is not open") }
+            let labels = (0..<picker.tableView.numberOfRows).compactMap { row in
+                picker.tableView.rowView(atRow: row, makeIfNecessary: true)?.accessibilityLabel()
+            }
+            record.note = "Filter document headings: \(picker.searchField.stringValue); rows: \(picker.tableView.numberOfRows); selected: \(picker.tableView.selectedRow); empty: \(picker.emptyLabel.isHidden ? "no" : picker.emptyLabel.stringValue); \(labels.joined(separator: " | "))"
+        case "clickEditorAction":
+            let window = try editor().window
+            guard let name = step.item, let content = window.contentView,
+                  let button = Self.accessibleButton(named: name, in: content),
+                  button.accessibilityPerformPress()
+            else { throw Failure("no accessible Editor action \(step.item ?? "?")") }
+            try await Task.sleep(for: .milliseconds(100))
         case "focusHelp":
             let panel = NSPanel(
                 contentRect: NSRect(x: 0, y: 0, width: 360, height: 180),
@@ -311,7 +350,7 @@ final class DriveExecutor {
             ) as? String
             record.note = html
         case "menu":
-            try focusEditor()
+            try await focusEditor()
             guard let menu = step.menu, let item = step.item else { throw Failure("menu needs `menu` and `item`") }
             record.note = try performMenu(menu, item)
         case "menuState":
@@ -328,11 +367,15 @@ final class DriveExecutor {
                   NSPasteboard.general.data(forType: .html) != nil
             else { throw Failure("rich editor command did not write the expected Markdown and HTML") }
         case "key":
-            try focusEditor()
+            let hasModifiers = step.modifiers?.isEmpty == false
+            // Once a native picker owns focus, Arrow/Return/Escape must reach its
+            // field editor, not refocus the underlying document and dismiss it.
+            let pickerOpen = try editor().textView.headingPicker != nil
+            if hasModifiers || !pickerOpen { try await focusEditor() }
             guard let key = step.key else { throw Failure("key needs `key`") }
             record.note = try sendKey(key, modifiers: step.modifiers ?? [])
         case "selector":
-            try focusEditor()
+            try await focusEditor()
             guard let name = step.selector else { throw Failure("selector needs `selector`") }
             let selector = Selector(name)
             let sender: Any? = step.tag.map { _ in NSMenuItem(title: "", action: nil, keyEquivalent: "") } ?? nil
@@ -457,10 +500,43 @@ final class DriveExecutor {
 
     /// Dispatches as `NSApplication.sendEvent` does for a key down: the window's key equivalents,
     /// then the main menu, then the first responder's `keyDown`.
+    private static func accessibleButton(named name: String, in view: NSView) -> NSAccessibilityProtocol? {
+        accessibleButton(named: name, in: view as NSAccessibilityProtocol)
+    }
+
+    private static func accessibleButton(named name: String, in element: NSAccessibilityProtocol) -> NSAccessibilityProtocol? {
+        var visited = Set<ObjectIdentifier>()
+        func find(_ element: NSAccessibilityProtocol, depth: Int) -> NSAccessibilityProtocol? {
+            guard depth < 64,
+                  let object = element as? NSObject,
+                  visited.insert(ObjectIdentifier(object)).inserted else { return nil }
+            if element.accessibilityLabel() == name, element.accessibilityRole() == .button {
+                return element
+            }
+            let children = element.accessibilityChildren() ?? []
+            for child in children {
+                guard let child = child as? NSAccessibilityProtocol else { continue }
+                if let result = find(child, depth: depth + 1) { return result }
+            }
+            // Some native controls have no accessibilityChildren until pressed.
+            // Visit the native subtree in that case, but never both routes at once.
+            if children.isEmpty, let view = element as? NSView {
+                for child in view.subviews {
+                    if let result = find(child, depth: depth + 1) { return result }
+                }
+            }
+            return nil
+        }
+        return find(element, depth: 0)
+    }
+
     private func sendKey(_ name: String, modifiers: [String]) throws -> String {
         guard let flags = DriveKey.flags(modifiers) else { throw Failure("modifiers are \(DriveKey.known)") }
         guard let (characters, keyCode) = DriveKey.resolve(name) else { throw Failure("unknown key \(name)") }
-        let window = try editor().window
+        let documentWindow = try editor().window
+        let hasModifiers = flags.contains(.command) || flags.contains(.control) || flags.contains(.option)
+        let pickerOpen = try editor().textView.headingPicker != nil
+        let window = !hasModifiers && pickerOpen ? (NSApp.keyWindow ?? documentWindow) : documentWindow
         let shifted = flags.contains(.shift) ? characters.uppercased() : characters
         guard let event = NSEvent.keyEvent(
             with: .keyDown, location: .zero, modifierFlags: flags, timestamp: ProcessInfo.processInfo.systemUptime,
