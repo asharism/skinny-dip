@@ -8,6 +8,10 @@ public enum BareHTML {
     public static func render(_ source: String, options: RenderOptions = .default) -> String {
         HTMLRenderer.render(source, options: options, codeLanguageHints: false)
     }
+
+    static func analyze(_ source: String, options: RenderOptions) -> HTMLAnalysis {
+        HTMLRenderer.analyze(source, options: options, codeLanguageHints: false)
+    }
 }
 
 /// Preview-only HTML: same Bare semantics as `BareHTML`, plus `data-lang` on fenced
@@ -25,6 +29,20 @@ enum HTMLRenderer {
         codeLanguageHints: Bool,
         sourceLineAnchors: Bool = false
     ) -> String {
+        analyze(
+            source,
+            options: options,
+            codeLanguageHints: codeLanguageHints,
+            sourceLineAnchors: sourceLineAnchors
+        ).html
+    }
+
+    static func analyze(
+        _ source: String,
+        options: RenderOptions,
+        codeLanguageHints: Bool,
+        sourceLineAnchors: Bool = false
+    ) -> HTMLAnalysis {
         // Smart punctuation would turn typed quotes and dashes into curly ones (ADR-0002).
         let document = Document(parsing: source, options: .disableSmartOpts)
         var renderer = Renderer(
@@ -32,7 +50,7 @@ enum HTMLRenderer {
             codeLanguageHints: codeLanguageHints,
             sourceLineAnchors: sourceLineAnchors
         )
-        return renderer.visit(document)
+        return HTMLAnalysis(html: renderer.visit(document), omissions: renderer.omissions)
     }
 }
 
@@ -43,6 +61,8 @@ private struct Renderer: MarkupVisitor {
     let sourceLineAnchors: Bool
     private var isInsideLink = false
     private var tableAlignments: [Table.ColumnAlignment?] = []
+
+    var omissions: [CopyOmission] = []
 
     init(options: RenderOptions, codeLanguageHints: Bool, sourceLineAnchors: Bool) {
         self.options = options
@@ -266,6 +286,9 @@ private struct Renderer: MarkupVisitor {
         let content = visitChildren(of: link)
         // Only links that work in someone else's inbox; anything else is just its text.
         guard let destination = link.destination, Self.isPasteSafe(destination, schemes: ["http", "https", "mailto"]) else {
+            if let line = link.range?.lowerBound.line {
+                omissions.append(CopyOmission(kind: .unsupportedLink, sourceLine: line))
+            }
             return content
         }
         return "<a href=\"\(escape(destination))\">\(content)</a>"
@@ -275,6 +298,9 @@ private struct Renderer: MarkupVisitor {
         let alt = escape(image.plainText)
         // A local path means nothing in someone else's inbox, so it renders as its alt text.
         guard let source = image.source, Self.isPasteSafe(source, schemes: ["http", "https"]) else {
+            if let line = image.range?.lowerBound.line {
+                omissions.append(CopyOmission(kind: .localImage, sourceLine: line))
+            }
             return alt
         }
         return "<img src=\"\(escape(source))\" alt=\"\(alt)\">"

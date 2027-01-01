@@ -21,8 +21,23 @@ enum CopyKind: String {
     }
 }
 
+struct CopyFeedbackEvent {
+    let kind: CopyKind
+    let confirmation: String
+    let omissions: [CopyOmission]
+}
+
 @MainActor
 enum CopyFeedback {
+    static func event(in notification: Notification, documentID: UUID, kind allowedKind: CopyKind? = nil) -> CopyFeedbackEvent? {
+        guard let id = notification.userInfo?["documentID"] as? String, id == documentID.uuidString,
+              let kind = CopyKind(raw: notification.userInfo?["kind"] as? String ?? ""),
+              allowedKind == nil || allowedKind == kind
+        else { return nil }
+        let omissions = kind == .markdown ? [] : notification.userInfo?["omissions"] as? [CopyOmission] ?? []
+        return CopyFeedbackEvent(kind: kind, confirmation: kind.confirmation, omissions: omissions)
+    }
+
     static func message(in notification: Notification, documentID: UUID, kind allowedKind: CopyKind? = nil) -> String? {
         guard let id = notification.userInfo?["documentID"] as? String, id == documentID.uuidString,
               let kind = CopyKind(raw: notification.userInfo?["kind"] as? String ?? ""),
@@ -31,9 +46,10 @@ enum CopyFeedback {
         return kind.confirmation
     }
 
-    static func post(_ kind: CopyKind, documentID: UUID?) {
+    static func post(_ kind: CopyKind, documentID: UUID?, omissions: [CopyOmission] = []) {
         var info: [String: Any] = ["kind": kind.rawValue]
         if let documentID { info["documentID"] = documentID.uuidString }
+        if kind != .markdown, !omissions.isEmpty { info["omissions"] = omissions }
         NotificationCenter.default.post(name: .skinnyDipDidCopy, object: nil, userInfo: info)
         NSAccessibility.post(
             element: NSApp as Any,
@@ -138,4 +154,5 @@ struct CopySplitButton: View {
         }
     }
 }
+
 #endif

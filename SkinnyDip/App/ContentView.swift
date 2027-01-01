@@ -20,6 +20,7 @@ struct ContentView: View {
     @State private var canPasteFromPasteboard = NSPasteboard.general.canPasteFromPasteboard
     @StateObject private var previewState = DocumentPreviewState()
     @StateObject private var editor = EditorController()
+    @StateObject private var copyStatus: EditorOnlyCopyStatusModel
     @StateObject private var tabs = WindowTabModel()
     private var window: NSWindow? { windowAnchor.window }
     @State private var zoomed: CardKind?
@@ -78,6 +79,16 @@ struct ContentView: View {
 
     private var documentID: UUID { document.scratchID ?? localID }
 
+    init(document: Binding<MarkdownDocument>, fileURL: URL? = nil) {
+        _document = document
+        self.fileURL = fileURL
+        let initialID = document.wrappedValue.scratchID ?? UUID()
+        _localID = State(initialValue: initialID)
+        _copyStatus = StateObject(wrappedValue: EditorOnlyCopyStatusModel(documentID: {
+            document.wrappedValue.scratchID ?? initialID
+        }, acceptsHTML: true))
+    }
+
     private var stacked: Bool { paneOrientation == "stacked" }
 
     private var themeVars: [String: String] {
@@ -109,11 +120,12 @@ struct ContentView: View {
                 .padding(.bottom, metrics.cardPadding)
                 .padding(.top, metrics.cardPaddingTop)
             }
-            .overlay(alignment: .bottom) {
+            .overlay(alignment: .bottomTrailing) {
+                // With Preview visible, put its disclosure beside the copy confirmation,
+                // not in a separate window-level overlay competing with WKWebView.
                 if !showPreview || zoomed == .editor || soakHidesPreview {
-                    EditorOnlyCopyStatus(theme: theme, document: $document, localID: localID)
-                        .allowsHitTesting(false)
-                        .accessibilityHidden(true)
+                    EditorOnlyCopyStatus(theme: theme, model: copyStatus)
+                        .padding(.trailing, metrics.cardPadding)
                 }
             }
         }
@@ -135,6 +147,8 @@ struct ContentView: View {
             registerWindow()
         }
         .onChange(of: document.source) { _, newValue in
+            // A notice explains the bytes of its copy, not the document's later edits.
+            copyStatus.sourceDidChange(newValue)
             if document.pinnedTitle != nil, newValue != duplicateBaseline {
                 document.pinnedTitle = nil
             }
@@ -144,6 +158,7 @@ struct ContentView: View {
             scheduleWords(immediate: false)
             noteScratchEdit()
         }
+        .onChange(of: documentID) { _, _ in copyStatus.dismissOmissions() }
         .onChange(of: demotesHeadings) { refreshPreview() }
         .onChange(of: bordersTables) { refreshPreview() }
         .onChange(of: newlinesAsBreaks) { refreshPreview() }
@@ -337,7 +352,13 @@ struct ContentView: View {
                 syncActive: showPreview && zoomed == nil,
                 viewport: editor.viewport,
                 highlightLine: currentBlockLine,
-                onCopyStateChange: { previewCopyState = $0 }
+                onCopyStateChange: { previewCopyState = $0 },
+                prepareCopy: { [editor, document] in
+                    editor.preparedSource(fallback: document.source)
+                },
+                copyNotice: AnyView(
+                    EditorOnlyCopyStatus(theme: theme, model: copyStatus, receiver: "Preview", showsConfirmation: false)
+                )
             )
         } footer: {
             previewFooter
@@ -356,11 +377,7 @@ struct ContentView: View {
             controller: editor
         )
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .focusedSceneValue(\.copySource, CopySource(
-            markdown: document.source,
-            selection: selection,
-            documentID: documentID
-        ))
+        .focusedSceneValue(\.copySource, editorCopySource)
         .focusedSceneValue(\.editorHistoryMenuState, EditorHistoryMenuState(canUndo: canUndo, canRedo: canRedo))
         .focusedSceneValue(\.editorPasteboardMenuState, editorPasteboardMenuState)
         .onAppear { refreshPasteboardMenuState() }
@@ -619,7 +636,23 @@ struct ContentView: View {
         }
     }
 
+    private var editorCopySource: CopySource {
+        var published = CopySource(markdown: document.source, selection: selection, documentID: documentID)
+        published.prepareForCopy = { [editor, copyStatus, document, selection, localID] _ in
+            // Read the binding at command time: an external reload with no pending
+            // native edit must not be overwritten by the old text-view contents.
+            let latest = CopySource(
+                markdown: document.source,
+                selection: selection,
+                documentID: document.scratchID ?? localID
+            )
+            return copyStatus.preparedForCopy(editor.preparedCopySource(fallback: latest))
+        }
+        return published
+    }
+
     private func copyRich() {
+        editor.flushPendingEdit()
         CopyWriter.writeRichText(markdown: document.source, selection: selection, documentID: documentID)
     }
 
@@ -628,6 +661,7 @@ struct ContentView: View {
     }
 
     private func copyHTML() {
+        editor.flushPendingEdit()
         CopyWriter.writeHTML(markdown: document.source, selection: selection, documentID: documentID)
     }
     #endif

@@ -37,10 +37,10 @@ struct CopyCommands: Commands {
             Button("Copy", action: copy)
                 .keyboardShortcut("c")
                 .disabled(!(pasteboardMenuState?.canCopy ?? true))
-            Button("Copy as Rich Text") { write(.richText) }
+            Button("Copy as Rich Text") { Self.write(.richText, source: source) }
                 .keyboardShortcut("c", modifiers: [.command, .shift])
                 .disabled(source == nil || !(pasteboardMenuState?.canCopyRichText ?? true))
-            Button("Copy as HTML") { write(.html) }
+            Button("Copy as HTML") { Self.write(.html, source: source) }
                 .keyboardShortcut("c", modifiers: [.command, .option])
                 .disabled(source == nil || !(pasteboardMenuState?.canCopyRichText ?? true))
             Button("Paste as Markdown", action: paste)
@@ -57,16 +57,31 @@ struct CopyCommands: Commands {
     /// to the system Copy, so copying still works everywhere.
     private func copy() {
         guard source != nil else { return send(#selector(NSText.copy(_:))) }
-        write(.plain)
+        Self.write(.plain, source: source)
     }
 
-    private func write(_ command: CopyCommand) {
-        if let preview = PreviewWebView.focused() {
+    @MainActor
+    /// Shared by the Edit menu and its keyboard shortcuts. Direct tests exercise
+    /// this production seam without making a focused/key window a prerequisite.
+    static func write(
+        _ command: CopyCommand,
+        source: CopySource?,
+        clipboard: any Clipboard = MacClipboard(),
+        preview: PreviewWebView? = PreviewWebView.focused()
+    ) {
+        if let preview {
             preview.copySelection(command)
             return
         }
         guard let source else { return }
-        CopyWriter.write(command, markdown: source.markdown, selection: source.selection, documentID: source.documentID)
+        let current = command == .plain ? source : source.preparedForCopy
+        CopyWriter.write(
+            command,
+            markdown: current.markdown,
+            selection: current.selection,
+            documentID: current.documentID,
+            clipboard: clipboard
+        )
     }
 
     private func paste() {

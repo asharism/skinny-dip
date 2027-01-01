@@ -216,12 +216,35 @@ final class DriveExecutor {
             let whole = NSRange(location: 0, length: (textView.string as NSString).length)
             textView.insertText(text, replacementRange: whole)
             textView.setSelectedRange(NSRange(location: (text as NSString).length, length: 0))
+            // Synthetic input must reach the Source binding before a subsequent
+            // copy or tab switch; user typing reaches it on the debounce.
+            textView.editorCoordinator?.flushPendingEdit()
+            try await Task.sleep(for: .milliseconds(250))
         case "select":
             let textView = try editor().textView
             guard let location = step.location, let length = step.length else { throw Failure("select needs `location` and `length`") }
             let range = NSRange(location: location, length: length)
             guard NSMaxRange(range) <= (textView.string as NSString).length else { throw Failure("range outside the text") }
             textView.setSelectedRange(range)
+            try await Task.sleep(for: .milliseconds(250))
+        case "selectTab":
+            // The Tabs menus guard on a key window. Drive the native tab group
+            // itself in this non-key DEBUG harness, then assert its selection.
+            try editor().textView.editorCoordinator?.flushPendingEdit()
+            guard let oneBased = step.line, oneBased > 0,
+                  let group = DocumentTabs.frontDocumentWindow()?.tabGroup,
+                  oneBased <= group.windows.count else {
+                throw Failure("selectTab needs a native tab number in `line`")
+            }
+            let selected = group.windows[oneBased - 1]
+            group.selectedWindow = selected
+            selected.makeKeyAndOrderFront(nil)
+            guard group.selectedWindow === selected,
+                  let selectedEditor = Self.findEditor(in: selected) else {
+                throw Failure("native tab selection did not publish an Editor")
+            }
+            record.note = "native tab \(oneBased): \(selectedEditor.string)"
+            try await Task.sleep(for: .milliseconds(300))
         case "multiCarets":
             try await focusEditor()
             let textView = try editor().textView
@@ -263,11 +286,14 @@ final class DriveExecutor {
             record.note = "Filter document headings: \(picker.searchField.stringValue); rows: \(picker.tableView.numberOfRows); selected: \(picker.tableView.selectedRow); empty: \(picker.emptyLabel.isHidden ? "no" : picker.emptyLabel.stringValue); \(labels.joined(separator: " | "))"
         case "clickEditorAction":
             let window = try editor().window
-            guard let name = step.item, let content = window.contentView,
-                  let button = Self.accessibleButton(named: name, in: content),
-                  button.accessibilityPerformPress()
-            else { throw Failure("no accessible Editor action \(step.item ?? "?")") }
-            try await Task.sleep(for: .milliseconds(100))
+            guard let name = step.item, let content = window.contentView else {
+                throw Failure("missing accessible Editor action context")
+            }
+            guard let button = Self.accessibleButton(named: name, in: content) else {
+                throw Failure("no accessible Editor action \(name); native: \(Self.nativeAccessibilityLabels(in: content))")
+            }
+            guard button.accessibilityPerformPress() else { throw Failure("accessibility rejected \(name)") }
+            try await Task.sleep(for: .milliseconds(150))
         case "focusHelp":
             let panel = NSPanel(
                 contentRect: NSRect(x: 0, y: 0, width: 360, height: 180),
@@ -276,7 +302,8 @@ final class DriveExecutor {
             panel.title = "Command routing test"
             NSApp.activate(ignoringOtherApps: true)
             panel.makeKeyAndOrderFront(nil)
-            defer { panel.close() }
+            try await Task.sleep(for: .milliseconds(1))
+            panel.close()
         case "focusPreview":
             let window = try editor().window
             NSApp.activate(ignoringOtherApps: true)
@@ -349,6 +376,47 @@ final class DriveExecutor {
                 "return document.getElementById('content').innerHTML", contentWorld: .page
             ) as? String
             record.note = html
+        case "copyOmissionState":
+            let window = try editor().window
+            record.note = try await Self.copyOmissionState(in: window)
+            if let item = step.item,
+               let expected = try JSONSerialization.jsonObject(with: Data(item.utf8)) as? [String: Any],
+               let actual = try JSONSerialization.jsonObject(with: Data((record.note ?? "").utf8)) as? [String: Any] {
+                for (key, value) in expected {
+                    guard (actual[key] as? NSObject)?.isEqual(value as? NSObject) == true else {
+                        throw Failure("copyOmissionState \(key) expected \(value), got \(String(describing: actual[key]))")
+                    }
+                }
+            }
+        case "previewSelect":
+            let window = try editor().window
+            guard let preview = Self.findPreview(in: window) as? PreviewWebView else { throw Failure("no Preview in the window (hidden?)") }
+            let selected = try await preview.callAsyncJavaScript(
+                "const block = document.querySelector('#content > [data-source-line]'); if (!block) return false; const range = document.createRange(); range.selectNodeContents(block); const selection = window.getSelection(); selection.removeAllRanges(); selection.addRange(range); return selectedSourceLines();",
+                contentWorld: .page
+            )
+            guard selected != nil else { throw Failure("no Preview block selected") }
+            // A real WebKit selection, then the normal Copy responder; no Source edit.
+            window.makeFirstResponder(preview)
+            try await Task.sleep(for: .milliseconds(100))
+        case "copyPreview":
+            let window = try editor().window
+            guard let preview = Self.findPreview(in: window) as? PreviewWebView else { throw Failure("no Preview in the window (hidden?)") }
+            guard let item = step.item, item == "rich" || item == "html" else { throw Failure("copyPreview needs `item: rich` or `html`") }
+            window.makeFirstResponder(preview)
+            // A previous copy must not satisfy this probe if the new copy is incomplete.
+            NSPasteboard.general.clearContents()
+            await preview.copySelection(item == "rich" ? .richText : .html).value
+            guard NSPasteboard.general.string(forType: .string) != nil else { throw Failure("Preview copy did not write the pasteboard") }
+        case "assertEditorHitTesting":
+            let window = try editor().window
+            let editor = try editor().textView
+            guard let editorScroll = editor.enclosingScrollView,
+                  let clip = editorScroll.superview,
+                  let hit = window.contentView?.hitTest(clip.convert(NSPoint(x: clip.bounds.midX, y: clip.bounds.midY), to: nil))
+            else { throw Failure("could not hit-test Editor") }
+            guard hit === clip || hit.isDescendant(of: editorScroll) else { throw Failure("empty notice area intercepted Editor: \(type(of: hit))") }
+            record.note = "Editor hit: \(type(of: hit))"
         case "menu":
             try await focusEditor()
             guard let menu = step.menu, let item = step.item else { throw Failure("menu needs `menu` and `item`") }
@@ -500,16 +568,50 @@ final class DriveExecutor {
 
     /// Dispatches as `NSApplication.sendEvent` does for a key down: the window's key equivalents,
     /// then the main menu, then the first responder's `keyDown`.
+    private static func nativeAccessibilityLabels(in content: NSView) -> String {
+        var labels: [String] = []
+        var visited: Set<ObjectIdentifier> = []
+        var count = 0
+        func find(_ element: NSAccessibilityProtocol, depth: Int) {
+            guard depth < 64 else { return }
+            count += 1
+            if let object = element as? NSObject {
+                guard visited.insert(ObjectIdentifier(object)).inserted else { return }
+            }
+            if element.accessibilityRole() == .button {
+                labels.append([
+                    element.accessibilityLabel(),
+                    element.accessibilityValue() as? String,
+                    element.accessibilityIdentifier(),
+                ].compactMap { $0 }.joined(separator: "/"))
+            }
+            for child in element.accessibilityChildren() ?? [] {
+                if let child = child as? NSAccessibilityProtocol { find(child, depth: depth + 1) }
+            }
+            if let view = element as? NSView {
+                for child in view.subviews { find(child, depth: depth + 1) }
+            }
+        }
+        find(content, depth: 0)
+        return "elements=\(count), buttons=\(labels.joined(separator: " | "))"
+    }
+
     private static func accessibleButton(named name: String, in view: NSView) -> NSAccessibilityProtocol? {
         accessibleButton(named: name, in: view as NSAccessibilityProtocol)
     }
 
     private static func accessibleButton(named name: String, in element: NSAccessibilityProtocol) -> NSAccessibilityProtocol? {
         var visited = Set<ObjectIdentifier>()
+        let hostWindow = (element as? NSView)?.window
         func find(_ element: NSAccessibilityProtocol, depth: Int) -> NSAccessibilityProtocol? {
             guard depth < 64,
                   let object = element as? NSObject,
                   visited.insert(ObjectIdentifier(object)).inserted else { return nil }
+            // SwiftUI can retain accessibility children whose AppKit views have
+            // already been detached. They are not live document actions.
+            if let view = element as? NSView {
+                guard view.window === hostWindow, !view.isHiddenOrHasHiddenAncestor else { return nil }
+            }
             if element.accessibilityLabel() == name, element.accessibilityRole() == .button {
                 return element
             }
@@ -518,9 +620,10 @@ final class DriveExecutor {
                 guard let child = child as? NSAccessibilityProtocol else { continue }
                 if let result = find(child, depth: depth + 1) { return result }
             }
-            // Some native controls have no accessibilityChildren until pressed.
-            // Visit the native subtree in that case, but never both routes at once.
-            if children.isEmpty, let view = element as? NSView {
+            // Visit AppKit descendants too: SwiftUI overlay hosts can expose a
+            // partial accessibilityChildren array while their native subtree holds
+            // the disclosure's actual accessible controls.
+            if let view = element as? NSView {
                 for child in view.subviews {
                     if let result = find(child, depth: depth + 1) { return result }
                 }
@@ -528,6 +631,70 @@ final class DriveExecutor {
             return nil
         }
         return find(element, depth: 0)
+    }
+
+    static func accessibleElements(identifier: String, in element: NSAccessibilityProtocol) -> [NSAccessibilityProtocol] {
+        var found: [NSAccessibilityProtocol] = []
+        var visited = Set<ObjectIdentifier>()
+        let hostWindow = (element as? NSView)?.window
+        func find(_ element: NSAccessibilityProtocol) {
+            guard let object = element as? NSObject,
+                  visited.insert(ObjectIdentifier(object)).inserted else { return }
+            if let view = element as? NSView {
+                guard view.window === hostWindow, !view.isHiddenOrHasHiddenAncestor else { return }
+            }
+            if element.accessibilityIdentifier() == identifier { found.append(element) }
+            let children = element.accessibilityChildren() ?? []
+            for child in children {
+                if let child = child as? NSAccessibilityProtocol { find(child) }
+            }
+            if let view = element as? NSView {
+                for child in view.subviews { find(child) }
+            }
+        }
+        find(element)
+        return found
+    }
+
+    private static func copyOmissionState(in window: NSWindow) async throws -> String {
+        // Feedback is delivered on the main queue before SwiftUI redraws.
+        try await Task.sleep(for: .milliseconds(150))
+        guard let content = window.contentView else {
+            throw Failure("no document content")
+        }
+        content.layoutSubtreeIfNeeded()
+        content.displayIfNeeded()
+        var state: [String: Any] = [
+            "preview": accessibleElements(identifier: "SkinnyPreviewCopyOmissionDisclosure", in: content).count,
+            "editor": accessibleElements(identifier: "SkinnyEditorCopyOmissionDisclosure", in: content).count,
+            "disclosure": accessibleButton(named: "What was simplified?", in: content) == nil ? 0 : 1,
+            "hide": accessibleButton(named: "Hide copy simplification details", in: content) == nil ? 0 : 1,
+            "dismiss": accessibleButton(named: "Dismiss copy simplification details", in: content) == nil ? 0 : 1,
+        ]
+        for (receiver, prefix) in [("Editor", "editor"), ("Preview", "preview")] {
+            guard let view = accessibleElements(identifier: "Skinny\(receiver)CopyOmissionDisclosure", in: content).first as? NSView else { continue }
+            let hit = content.hitTest(view.convert(NSPoint(x: view.bounds.midX, y: view.bounds.midY), to: content))
+            state["\(prefix)NoticeFrame"] = NSStringFromRect(view.convert(view.bounds, to: window.contentView))
+            state["\(prefix)Visible"] = !view.isHiddenOrHasHiddenAncestor && (hit === view || hit?.isDescendant(of: view) == true || hit.map { view.isDescendant(of: $0) } == true)
+        }
+
+        if let preview = findPreview(in: window) as? PreviewWebView {
+            state["previewFrame"] = NSStringFromRect(preview.frame)
+            state["previewSource"] = preview.markdown
+            state["editorSource"] = PreviewWebView.editor(in: window)?.string
+            state["editorVisible"] = PreviewWebView.editor(in: window)?.isHiddenOrHasHiddenAncestor == false
+            if let scroll = try? await preview.callAsyncJavaScript("return scrollRoot().scrollTop", contentWorld: .page) as? Double {
+                state["previewScroll"] = scroll
+            }
+            if let range = try? await preview.callAsyncJavaScript("return selectedSourceLines()", contentWorld: .page) {
+                state["previewSelection"] = String(describing: range)
+            }
+        }
+        let pasteboard = NSPasteboard.general
+        if let text = pasteboard.string(forType: .string) { state["plainText"] = text }
+        if let html = pasteboard.data(forType: .html) { state["htmlBytes"] = html.base64EncodedString() }
+        let data = try JSONSerialization.data(withJSONObject: state)
+        return String(data: data, encoding: .utf8) ?? "{}"
     }
 
     private func sendKey(_ name: String, modifiers: [String]) throws -> String {

@@ -167,11 +167,15 @@ final class NativeEditorTextView: NSTextView, EditorResponder {
 
     @discardableResult
     private func write(_ command: CopyCommand) -> Bool {
+        // Commit before feedback so its Source update precedes the notice rather
+        // than arriving after Copy and looking like a subsequent user edit.
+        editorCoordinator?.flushPendingEdit()
         // Multi-Selection (#121): the ranges joined with newlines; rich copy
         // renders the joined text with the whole document's link definitions.
         let selections = multiSanitizedSelections
         if selections.count > 1 {
-            let joined = MarkdownEditing.joinedCopy(selections: selections.map { $0.range.location..<NSMaxRange($0.range) }, in: string)
+            let ranges = selections.map { $0.range.location..<NSMaxRange($0.range) }.filter { !$0.isEmpty }.sorted { $0.lowerBound < $1.lowerBound }
+            let joined = MarkdownEditing.joinedCopy(selections: ranges, in: string)
             guard !joined.isEmpty else { return false }
             let clipboard = MacClipboard(pasteboard: pasteboard)
             let options = RenderSettings.options()
@@ -180,11 +184,13 @@ final class NativeEditorTextView: NSTextView, EditorResponder {
                 clipboard.write(plainText: joined)
                 CopyFeedback.post(.markdown, documentID: documentID)
             case .richText:
-                clipboard.write(CopyAsRichText.payload(forJoined: joined, in: string, options: options))
-                CopyFeedback.post(.richText, documentID: documentID)
+                let payload = CopyAsRichText.payload(forJoined: joined, in: string, options: options, selections: ranges)
+                clipboard.write(payload)
+                CopyFeedback.post(.richText, documentID: documentID, omissions: payload.omissions)
             case .html:
-                clipboard.write(plainText: CopyAsHTML.text(forJoined: joined, in: string, options: options))
-                CopyFeedback.post(.html, documentID: documentID)
+                let output = CopyAsHTML.output(forJoined: joined, in: string, options: options, selections: ranges)
+                clipboard.write(plainText: output.html)
+                CopyFeedback.post(.html, documentID: documentID, omissions: output.omissions)
             }
             return true
         }

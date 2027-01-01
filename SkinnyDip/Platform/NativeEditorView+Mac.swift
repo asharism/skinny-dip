@@ -110,6 +110,7 @@ struct NativeEditorView: NSViewRepresentable {
             textView.writingToolsBehavior = .complete
 
             textView.editorCoordinator = self
+            parent.controller.nativeTextView = textView
             self.textView = textView
             self.scrollView = scrollView
             lastTextWidth = textView.bounds.width
@@ -368,18 +369,23 @@ struct NativeEditorView: NSViewRepresentable {
         /// wait out the debounce, or the last keystrokes never reach the file.
         /// A binding that moved without a pending edit is an external reload the
         /// text view has not drawn yet; copying the view back would drop it.
-        func flushPendingEdit() {
+        @discardableResult
+        func flushPendingEdit() -> String? {
             let hadPending = isBindingSyncPending
             debounceTask?.cancel()
             isBindingSyncPending = false
-            guard hadPending, let textView else { return }
+            guard hadPending, let textView else { return nil }
             let newText = textView.string
             lastEditorText = newText
             // An undo that lands before the debounce leaves the binding as it was.
             // Marking that schedules an autosave of a file that did not change.
-            guard parent.text != newText else { return }
-            parent.text = newText
-            ScratchSession.shared.noteCommittedEdit(in: textView.window, text: newText)
+            if parent.text != newText {
+                parent.text = newText
+                ScratchSession.shared.noteCommittedEdit(in: textView.window, text: newText)
+            }
+            // A SwiftUI binding may not deliver this write to an existing ContentView
+            // value until the next update. A copy started now uses the committed Source.
+            return newText
         }
 
         /// The document binding changed from outside the text view (a reload).
