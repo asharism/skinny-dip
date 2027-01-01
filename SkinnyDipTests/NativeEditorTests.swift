@@ -1000,7 +1000,36 @@ final class NativeEditorModel {
     }
 }
 
-/// A native editor in an offscreen window, built the way `makeNSView` builds it.
+/// AppKit's closure-based registration reaches this ObjC entry point too;
+/// counting both surfaces proves that an event really owns no text history.
+private final class NativeEventUndoManager: UndoManager {
+    private(set) var actionCount = 0
+    private(set) var registeredTargets: [String] = []
+    weak var textView: NativeEditorTextView?
+    var traceEnabled: Bool { ProcessInfo.processInfo.environment["SKINNYDIP_BACKTICK_TRACE"] == "1" }
+
+    override func registerUndo(withTarget target: Any, selector: Selector, object: Any?) {
+        actionCount += 1
+        registeredTargets.append("selector:\(NSStringFromSelector(selector)) target:\(String(describing: type(of: target)))")
+        super.registerUndo(withTarget: target, selector: selector, object: object)
+    }
+    override func __registerUndoWithTarget(_ target: Any, handler: @escaping @MainActor @Sendable (Any) -> Void) {
+        actionCount += 1
+        registeredTargets.append("closure target:\(String(describing: type(of: target)))")
+        super.__registerUndoWithTarget(target, handler: handler)
+    }
+    override func undo() { traceSnapshot("undo:begin"); super.undo(); traceSnapshot("undo:end") }
+    override func redo() { traceSnapshot("redo:begin"); super.redo(); traceSnapshot("redo:end") }
+
+    func traceSnapshot(_ prefix: String) {
+        guard traceEnabled, let textView else { return }
+        trace("\(prefix) count:\(actionCount) level:\(groupingLevel) text:\(String(textView.string.prefix(300)).debugDescription) selectedRanges:\(textView.selectedRanges) selections:\(textView.multiSelections) undo:\(canUndo) targets:\(registeredTargets)")
+    }
+    func trace(_ message: String) {
+        if traceEnabled { FileHandle.standardError.write(Data((message + "\n").utf8)) }
+    }
+}
+
 @MainActor
 final class NativeEditorHarness {
     let model: NativeEditorModel
@@ -1013,7 +1042,7 @@ final class NativeEditorHarness {
     private var window: NSWindow?
     var hostWindow: NSWindow { window! }
 
-    init(text: String, documentID: UUID = UUID()) {
+    init(text: String, documentID: UUID = UUID(), debugManagedInputHistory: Bool = false) {
         self.documentID = documentID
         model = NativeEditorModel(text: text)
         var vars = ThemeStore().resolved(mode: ThemeSelection.matchSystem, fixed: ThemeSelection.defaultLight, light: ThemeSelection.defaultLight, dark: ThemeSelection.defaultDark, systemIsDark: false).cssVariables()
@@ -1022,7 +1051,13 @@ final class NativeEditorHarness {
         vars["--zoom"] = "1.0"
         themeVars = vars
         let view = makeView()
+#if DEBUG
+        NativeEditorView.testUndoManagerFactory = debugManagedInputHistory ? { NativeEventUndoManager() } : nil
         coordinator = view.makeCoordinator()
+        NativeEditorView.testUndoManagerFactory = nil
+#else
+        coordinator = view.makeCoordinator()
+#endif
         let scrollView = coordinator.makeScrollView()
         let window = NSWindow(
             contentRect: NSRect(x: 0, y: 0, width: 480, height: 300),
@@ -1044,6 +1079,10 @@ final class NativeEditorHarness {
         self.window = window
         textView = coordinator.textView
         textView.undoManager?.groupsByEvent = false
+        if let undoManager = textView.undoManager as? NativeEventUndoManager {
+            precondition(textView.undoManager === undoManager)
+            undoManager.textView = textView
+        }
         window.layoutIfNeeded()
         window.displayIfNeeded()
         coordinator.update(from: view)
@@ -1071,13 +1110,33 @@ final class NativeEditorHarness {
         window?.displayIfNeeded()
     }
 
-    /// AppKit groups undo by event. Hosted tests get no events, so each
-    /// simulated keystroke or menu command is its own group.
+    var undoRegistrationCount: Int? {
+        (textView.undoManager as? NativeEventUndoManager)?.actionCount
+    }
+
+    /// Hosted tests explicitly create event-scope groups. Close and discard
+    /// only the group this event created and proved contains no registration;
+    /// never infer ownership from canUndo and never pop an ancestor group.
     func event(_ body: () -> Void) {
-        let undoManager = textView.undoManager!
+        guard let undoManager = textView.undoManager as? NativeEventUndoManager else {
+            let undoManager = textView.undoManager
+            undoManager?.beginUndoGrouping()
+            body()
+            undoManager?.endUndoGrouping()
+            return
+        }
+        let startLevel = undoManager.groupingLevel
+        let startActions = undoManager.actionCount
+        let startRange = textView.selectedRange()
         undoManager.beginUndoGrouping()
         body()
         undoManager.endUndoGrouping()
+        let addedActions = undoManager.actionCount - startActions
+        if addedActions == 0, startLevel == 0, undoManager.groupingLevel == 0 {
+            undoManager.undoNestedGroup()
+        }
+        undoManager.trace("INPUT level:\(startLevel)->\(undoManager.groupingLevel) actions:\(addedActions) selection:\(startRange)->\(textView.selectedRange()) undo:\(undoManager.canUndo)")
+        if addedActions > 0 { undoManager.traceSnapshot("INPUT registered") }
     }
 
     /// What SwiftUI does after a binding changes.

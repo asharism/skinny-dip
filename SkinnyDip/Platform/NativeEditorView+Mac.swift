@@ -25,6 +25,12 @@ struct NativeEditorView: NSViewRepresentable {
         Coordinator(parent: self)
     }
 
+#if DEBUG
+    /// Hosted native-input tests count actual registrations at the one manager
+    /// the Coordinator gives NSTextView. Production retains this nil default.
+    @MainActor static var testUndoManagerFactory: (() -> UndoManager)?
+#endif
+
     func makeNSView(context: Context) -> NSScrollView {
         context.coordinator.makeScrollView()
     }
@@ -44,7 +50,11 @@ struct NativeEditorView: NSViewRepresentable {
         private weak var scrollView: NSScrollView?
         private var highlighter: NativeHighlighter?
         private var theme: NativeEditorTheme
+#if DEBUG
+        private let undoManager = NativeEditorView.testUndoManagerFactory?() ?? UndoManager()
+#else
         private let undoManager = UndoManager()
+#endif
         /// The text the binding last saw from us, so an update that carries it is no echo.
         private var lastEditorText: String
         private var isApplyingRemoteEdit = false
@@ -298,6 +308,7 @@ struct NativeEditorView: NSViewRepresentable {
             // Centralize both the initial acceptance and explicit undo/redo:
             // the model must never remain at the opposite undo state while the
             // delegate suppresses the local-edit feedback path.
+            nativeEditorTrace("REPLACEMENT phase:before-save modelSource:\(parent.text.debugDescription) nativeSource:\(textView.string.debugDescription) snapshot:\(snapshot.selections) primary:\(textView.selectedRange()) term:\(textView.occurrenceTerm ?? "nil") added:\(textView.occurrenceAdded) group:\(textView.undoManager?.groupingLevel ?? -1)")
             completeAcceptedReplacement(of: textView, snapshot: snapshot)
             return true
         }
@@ -306,6 +317,7 @@ struct NativeEditorView: NSViewRepresentable {
             of textView: NativeEditorTextView,
             snapshot: NativeEditorTextView.MultiSelectionSnapshot
         ) {
+            nativeEditorTrace("REPLACEMENT phase:begin currentSource:\(textView.string.debugDescription) modelSource:\(parent.text.debugDescription) snapshot:\(snapshot.selections) group:\(textView.undoManager?.groupingLevel ?? -1)")
             parent.text = textView.string
             lastEditorText = textView.string
             // Reflow belongs to the document version before either the initial
@@ -315,6 +327,7 @@ struct NativeEditorView: NSViewRepresentable {
             // Saved term/offsets from a prior occurrence cannot survive a
             // replacement or an undo that changes the restored selection text.
             textView.occurrenceSessionEndedByExternalSelection()
+            nativeEditorTrace("REPLACEMENT phase:end currentSource:\(textView.string.debugDescription) modelSource:\(parent.text.debugDescription) range:\(textView.selectedRange()) term:\(textView.occurrenceTerm ?? "nil") added:\(textView.occurrenceAdded)")
             linesDidChange()
             highlighter?.highlightNow()
         }

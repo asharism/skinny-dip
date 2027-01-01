@@ -142,7 +142,12 @@ extension NativeEditorTextView {
     }
 
     override func setSelectedRanges(_ ranges: [NSValue], affinity: NSSelectionAffinity, stillSelecting: Bool) {
-        occurrenceSessionEndedByExternalSelection()
+        let oldRanges = selectedRanges
+        nativeEditorTrace("OCCURRENCES phase:before ranges:\(oldRanges)->\(ranges) term:\(occurrenceTerm ?? "nil") added:\(occurrenceAdded) applying:\(occurrenceApplying) group:\(undoManager?.groupingLevel ?? -1)")
+        if ranges.map(\.rangeValue) != oldRanges.map(\.rangeValue) {
+            occurrenceSessionEndedByExternalSelection()
+            nativeEditorTrace("OCCURRENCES phase:external-clear term:\(occurrenceTerm ?? "nil") added:\(occurrenceAdded)")
+        }
         // AppKit owning several ranges (column, find Select All): our extras
         // step aside so selections are not counted twice.
         if ranges.count != 1, !multiApplying { multiExtras = [] }
@@ -184,4 +189,12 @@ extension NativeEditorTextView {
         }
     }
 }
+#if DEBUG
+/// Opt-in native-owner checkpoints. Ordinary input and tests do no logging
+/// or event spinning; the Captain enables this for the exact-head trace.
+func nativeEditorTrace(_ message: String) {
+    guard ProcessInfo.processInfo.environment["SKINNYDIP_BACKTICK_TRACE"] == "1" else { return }
+    FileHandle.standardError.write(Data((message + "\n").utf8))
+}
+#endif
 #endif

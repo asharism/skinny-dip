@@ -48,7 +48,50 @@ extension NativeEditorTextView {
         // An insert the Multi-Selection declined (autocorrect, marked text):
         // collapse so no stale extra caret survives a single-selection insert.
         if multiSelections.count > 1, !hasMarkedText(), !isWritingToolsActive { multiCollapse() }
+        // Native literal insertion remains AppKit's, including its delegate,
+        // replacement-range, and text-history ownership. Add only selection
+        // restoration for Backtick's exact original/post-insertion snapshots.
+        if typed == "`", multiSelections.count == 1, !hasMarkedText(), !isWritingToolsActive {
+            insertNativeLiteralBacktick(string, replacementRange: replacementRange)
+            return
+        }
         super.insertText(string, replacementRange: replacementRange)
+    }
+
+    private func insertNativeLiteralBacktick(_ string: Any, replacementRange: NSRange) {
+        let before = multiSelectionSnapshot
+        let oldSource = self.string
+        let range = replacementRange.location == NSNotFound ? selectedRange() : replacementRange
+        let replacement = (string as? String) ?? (string as? NSAttributedString)?.string ?? "`"
+        let after = MultiSelectionSnapshot(
+            selections: [(NSRange(location: NSMaxRange(range) + replacement.utf16.count, length: 0), true)],
+            affinity: before.affinity
+        )
+        // The one and only native text mutation on the literal route.
+        super.insertText(string, replacementRange: replacementRange)
+        let newSource = self.string
+        multiRestoreSelections(after)
+        registerNativeLiteralSelectionUndo(before: before, oldSource: oldSource, after: after, newSource: newSource)
+    }
+
+    /// Join AppKit's already-open literal-input group; never open another one
+    /// or replace text a second time. The inverse restores the range only when
+    /// its expected Source is current so an intervening edit cannot be undone
+    /// into a stale selection. Recursion joins the other direction's group.
+    private func registerNativeLiteralSelectionUndo(
+        before: MultiSelectionSnapshot,
+        oldSource: String,
+        after: MultiSelectionSnapshot,
+        newSource: String
+    ) {
+        guard allowsUndo, let undoManager else { return }
+        undoManager.registerUndo(withTarget: self) { textView in
+            guard textView.string == newSource, textView.multiSelections.count == 1 else { return }
+            textView.multiRestoreSelections(before)
+            textView.registerNativeLiteralSelectionUndo(
+                before: after, oldSource: newSource, after: before, newSource: oldSource
+            )
+        }
     }
 
     @objc func skinnyDipToggleBold(_ sender: Any?) {

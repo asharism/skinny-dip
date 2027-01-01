@@ -66,10 +66,30 @@ extension NativeEditorTextView {
     /// its caller can parse once before any mutation and retain literal input
     /// for a caret that does not receive a special edit.
     func performBacktick(_ command: (EditorState) -> TextEdit?) -> Bool {
-        if multiSelections.count > 1 {
-            return performMulti(command, precombined: true)
+        let snapshot = multiSelectionSnapshot
+        guard !hasMarkedText(), !isWritingToolsActive else { return false }
+        let primary = snapshot.selections.firstIndex { $0.isPrimary } ?? (snapshot.selections.count - 1)
+        let state = EditorState(
+            text: string,
+            selections: snapshot.selections.map { $0.range.location..<NSMaxRange($0.range) },
+            primaryIndex: primary
+        )
+        guard let edit = command(state) else { return false }
+        let spans = edit.spans.map {
+            MultiSpan(range: NSRange(location: $0.range.lowerBound, length: $0.range.count), replacement: $0.replacement)
         }
-        return perform(command)
+        let after = edit.selections.enumerated().map {
+            (NSRange(location: $0.element.lowerBound, length: $0.element.count), $0.offset == edit.primaryIndex)
+        }
+        // One Backtick edit is still a native input transaction, even when it
+        // has one span. multiApply keeps NSTextView's native inverse out of its
+        // explicit source/selection transaction, preserving the exact primary
+        // and affinity. Its marker-only branch handles every skipped closer.
+        multiApply(spans, after: after, skipPrimaryAffinity: edit.isSelectionOnly)
+#if DEBUG
+        nativeEditorTrace("BACKTICK performed selection-only:\(edit.isSelectionOnly) spans:\(spans.count) text:\(string.debugDescription) selections:\(multiSelections) group:\(undoManager?.groupingLevel ?? -1)")
+#endif
+        return true
     }
 
     /// Applies `edit` as one undo step whose undo restores the old text and the
@@ -80,21 +100,6 @@ extension NativeEditorTextView {
     /// redo the same way. A selection-only edit just moves the selection, with
     /// no undo step.
     func apply(_ edit: TextEdit) {
-        if edit.spans.count > 1 && !edit.isSelectionOnly {
-            // Boundary-only text edits need one native undo transaction and
-            // the exact primary/affinity restoration of a Multi-Selection.
-            // A one-range pair and a selection move retain the established
-            // single-selection Apply path, including its affinity and
-            // one-level inverse. Keep every other single-span path unchanged.
-            let spans = edit.spans.map {
-                MultiSpan(range: NSRange(location: $0.range.lowerBound, length: $0.range.count), replacement: $0.replacement)
-            }
-            let after = edit.selections.enumerated().map {
-                (NSRange(location: $0.element.lowerBound, length: $0.element.count), $0.offset == edit.primaryIndex)
-            }
-            multiApply(spans, after: after, skipPrimaryAffinity: edit.isSelectionOnly)
-            return
-        }
         let selection = NSRange(location: edit.selection.lowerBound, length: edit.selection.count)
         guard !edit.isSelectionOnly else {
             setSelectedRange(selection)
