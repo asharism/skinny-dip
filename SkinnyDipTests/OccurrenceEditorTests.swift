@@ -208,8 +208,53 @@ struct OccurrenceEditorTests {
         #expect(textView.undoManager?.canUndo == false)
     }
 
+    @Test func mergedRangesDoNotAddTheSameLogicalOccurrenceAgain() throws {
+        let harness = NativeEditorHarness(text: "catcat")
+        defer { harness.teardown() }
+        let textView = try harness.focus()
+        textView.setSelectedRange(NSRange(location: 0, length: 3))
+        harness.press("d", .command, keyCode: 2)
+        #expect(textView.selectedRanges.map(\.rangeValue) == [NSRange(location: 0, length: 6)])
+        #expect(textView.occurrenceAdded == [
+            NSRange(location: 0, length: 3), NSRange(location: 3, length: 3),
+        ])
+        #expect(textView.occurrenceAdded.last == NSRange(location: 3, length: 3))
+        harness.press("d", .command, keyCode: 2)
+        #expect(textView.occurrenceAdded == [
+            NSRange(location: 0, length: 3), NSRange(location: 3, length: 3),
+        ])
+        #expect(textView.selectedRanges.map(\.rangeValue) == [NSRange(location: 0, length: 6)])
+        #expect(textView.string == "catcat")
+        #expect(textView.undoManager?.canUndo == false)
+    }
+
+    @Test func selectAllStartsAFreshSessionAndClearsTheRestartSeed() throws {
+        let harness = NativeEditorHarness(text: "cat one cat", debugManagedInputHistory: true)
+        defer { harness.teardown() }
+        let textView = try harness.focus()
+        textView.setSelectedRange(NSRange(location: 0, length: 0))
+        harness.press("d", .command, keyCode: 2)
+        harness.press("d", .command, keyCode: 2)
+        harness.model.text = "dog one cat"
+        harness.update()
+        #expect(textView.occurrenceTerm == nil)
+        #expect(textView.occurrenceAdded.isEmpty)
+        #expect(textView.occurrenceRestartSeed?.term == "cat")
+        #expect(textView.undoManager?.canUndo == true)
+        let replacementUndoCount = try #require(harness.undoRegistrationCount)
+        // The actual native primary is dog, not a retained cat. Select All
+        // starts that different session and must consume the pending cat seed.
+        textView.skinnyDipSelectAllOccurrences(nil)
+        #expect(textView.occurrenceRestartSeed == nil)
+        #expect(textView.occurrenceTerm == "dog")
+        #expect(textView.occurrenceAdded == [NSRange(location: 0, length: 3)])
+        #expect(textView.selectedRanges.map(\.rangeValue) == [NSRange(location: 0, length: 3)])
+        #expect(textView.string == "dog one cat")
+        #expect(harness.undoRegistrationCount == replacementUndoCount)
+    }
+
     @Test func pluralRestatementComparesTheFullPrimaryAndExtrasSelection() throws {
-        let harness = NativeEditorHarness(text: "cat one cat")
+        let harness = NativeEditorHarness(text: "cat one cat", debugManagedInputHistory: true)
         defer { harness.teardown() }
         let textView = try harness.focus()
         textView.setSelectedRange(NSRange(location: 0, length: 0))
@@ -242,26 +287,40 @@ struct OccurrenceEditorTests {
         #expect(textView.occurrenceTerm == nil)
         #expect(textView.occurrenceAdded.isEmpty)
 
-        // A plural native call would drop a retained empty extra. Even if the
-        // input enumerates it, that is a real collapse, not a no-change event.
+        // Reacquire a real session, then restore a nonempty cat primary plus a
+        // genuinely disjoint empty extra. Restatement alone cannot create a term.
+        textView.setSelectedRange(NSRange(location: 8, length: 3))
+        harness.press("d", .command, keyCode: 2)
+        #expect(textView.occurrenceTerm == "cat")
         textView.multiRestoreSelections(NativeEditorTextView.MultiSelectionSnapshot(
             selections: [
-                (NSRange(location: 8, length: 3), false),
-                (NSRange(location: 0, length: 0), true),
+                (NSRange(location: 0, length: 0), false),
+                (NSRange(location: 8, length: 3), true),
             ],
             affinity: textView.selectionAffinity
         ))
-        let emptyPrimary = textView.selectedRange()
-        #expect(emptyPrimary == NSRange(location: 0, length: 0))
+        let primaryWithEmptyExtra = textView.selectedRange()
+        #expect(primaryWithEmptyExtra == NSRange(location: 8, length: 3))
+        #expect(textView.multiExtras == [NSRange(location: 0, length: 0)])
         #expect(textView.occurrenceTerm == "cat")
+        let restatementUndoCount = try #require(harness.undoRegistrationCount)
+        // The incoming ranges and affinity are exactly the retained state, but
+        // AppKit cannot keep the empty extra. This is an external collapse, not
+        // an unchanged restatement; the complete selection and session must agree.
         textView.setSelectedRanges(
-            [emptyPrimary, NSRange(location: 8, length: 0)].map { NSValue(range: $0) },
+            [primaryWithEmptyExtra, NSRange(location: 0, length: 0)].map { NSValue(range: $0) },
             affinity: textView.selectionAffinity, stillSelecting: false
         )
         #expect(textView.occurrenceTerm == nil)
         #expect(textView.occurrenceAdded.isEmpty)
+        #expect(textView.occurrenceRestartSeed == nil)
+        #expect(textView.multiExtras.isEmpty)
+        #expect(textView.selectedRanges.map(\.rangeValue) == [NSRange(location: 8, length: 3)])
+        #expect(textView.multiSanitizedSelections.map { [$0.range.location, $0.range.length, $0.isPrimary ? 1 : 0] } == [
+            [8, 3, 1],
+        ])
         #expect(textView.string == "cat one cat")
-        #expect(textView.undoManager?.canUndo == false)
+        #expect(harness.undoRegistrationCount == restatementUndoCount)
     }
 
     @Test func singleSetterRangeChangeInvalidatesEvenWithAnUnchangedPrimaryAPIValue() throws {

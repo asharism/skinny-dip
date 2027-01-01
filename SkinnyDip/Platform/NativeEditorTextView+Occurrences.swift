@@ -94,7 +94,12 @@ extension NativeEditorTextView {
                   of: term,
                   wholeWord: occurrenceWholeWord,
                   after: primary.location..<NSMaxRange(primary),
-                  existing: selections.map { $0.range.location..<NSMaxRange($0.range) },
+                  existing: selections.map { $0.range.location..<NSMaxRange($0.range) } +
+                      // Native range merging may hide an already-added logical
+                      // match (adjacent cats become one selected span). Keep
+                      // that logical match out of the search without flattening
+                      // the occurrence history or changing generic merge rules.
+                      occurrenceAdded.map { $0.location..<NSMaxRange($0) },
                   in: string
               )
         else { return }
@@ -109,6 +114,9 @@ extension NativeEditorTextView {
     /// ⇧⌘L: every match at once, with the session's matching rule (or the
     /// start rule when no session is open). The last match is primary.
     @objc func skinnyDipSelectAllOccurrences(_ sender: Any?) {
+        // A fresh all-occurrences command establishes its own logical session.
+        // It must not leave a consumed-by-Add-Next restart seed behind.
+        occurrenceRestartSeed = nil
         let selections = multiSanitizedSelections
         if occurrenceTerm == nil {
             guard let primary = selections.first(where: { $0.isPrimary })?.range ?? selections.last?.range,
@@ -188,12 +196,12 @@ extension NativeEditorTextView {
                 affinity: affinity
             )
         } else {
-            // A native plural restatement replaces all custom extras. Compare
-            // its full incoming selection (the first range is AppKit's primary),
-            // not just the ranges exposed by the old primary-plus-extras state.
-            // It is identical only if it retains every custom empty selection;
-            // all nonempty matches may validly become AppKit-owned ranges.
-            (multiExtras.isEmpty || multiExtras.allSatisfy { ranges.contains(NSValue(range: $0)) }) &&
+            // Only an entirely nonempty restatement can preserve a session
+            // while AppKit owns multiple ranges. It drops every empty range,
+            // whether that empty selection is our primary or a custom extra.
+            // Nonempty extras may validly become AppKit-owned ranges.
+            ranges.allSatisfy { $0.rangeValue.length > 0 } &&
+                multiSanitizedSelections.allSatisfy { $0.range.length > 0 } &&
                 occurrenceSelectionsAreUnchanged(
                     ranges.enumerated().map { ($0.element.rangeValue, $0.offset == 0) },
                     affinity: affinity
