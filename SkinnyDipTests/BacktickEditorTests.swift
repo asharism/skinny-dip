@@ -114,10 +114,10 @@ struct BacktickEditorTests {
         let textView = try harness.focus()
         let ranges = [NSRange(location: 0, length: 3), NSRange(location: 8, length: 3)]
         textView.setSelectedRanges(ranges.map { NSValue(range: $0) }, affinity: .downstream, stillSelecting: false)
-        let expectedRanges = [NSRange(location: 0, length: 1), NSRange(location: 8, length: 1)]
+        let expectedRanges = [NSRange(location: 1, length: 3), NSRange(location: 11, length: 3)]
 
-        try type("x", keyCode: 7, harness)
-        #expect(textView.string == "x bar x")
+        try type("`", harness)
+        #expect(textView.string == "`foo` bar `foo`")
         #expect(textView.selectedRanges.map(\.rangeValue) == expectedRanges)
         #expect(textView.multiSelections.map(\.isPrimary) == [true, false])
         #expect(textView.multiExtras.isEmpty)

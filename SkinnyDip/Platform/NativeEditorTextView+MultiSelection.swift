@@ -95,12 +95,14 @@ extension NativeEditorTextView {
     }
 
     /// AppKit cannot restore an arbitrary primary among several nonempty ranges:
-    /// `setSelectedRanges` picks their first range. Keep the requested primary
-    /// in `selectedRange`; `multiExtras` and `drawBackground` already support
-    /// nonempty spans. A historical primary therefore wins over range order.
+    /// `setSelectedRanges` picks their first range. Record whether AppKit owned
+    /// multiple ranges so native edits can retain that representation. Other
+    /// snapshots keep their historical primary in `selectedRange`; `multiExtras`
+    /// and `drawBackground` support their nonempty spans and empty carets.
     struct MultiSelectionSnapshot {
         var selections: [(range: NSRange, isPrimary: Bool)]
         var affinity: NSSelectionAffinity
+        var usesNativeRanges = false
 
         func mapped(toUTF16Length length: Int) -> Self {
             let clamped = selections.map { selection -> (range: NSRange, isPrimary: Bool) in
@@ -108,12 +110,16 @@ extension NativeEditorTextView {
                 let end = min(max(NSMaxRange(selection.range), start), length)
                 return (NSRange(location: start, length: end - start), selection.isPrimary)
             }
-            return Self(selections: clamped, affinity: affinity)
+            return Self(selections: clamped, affinity: affinity, usesNativeRanges: usesNativeRanges)
         }
     }
 
     var multiSelectionSnapshot: MultiSelectionSnapshot {
-        MultiSelectionSnapshot(selections: multiSanitizedSelections, affinity: selectionAffinity)
+        MultiSelectionSnapshot(
+            selections: multiSanitizedSelections,
+            affinity: selectionAffinity,
+            usesNativeRanges: selectedRanges.count > 1
+        )
     }
 
     /// Restore a complete snapshot after a native edit or external replacement.
@@ -129,10 +135,11 @@ extension NativeEditorTextView {
         // occurrence session. Real external edits invalidate that session in
         // the coordinator after restoring this snapshot.
         occurrenceApplying = true
-        // A historical primary may be later in native order, including among
-        // genuinely nonempty spans. setSelectedRange collapses all of those to
-        // a caret, so restore that case through AppKit's selectedRanges setter.
-        if merged.contains(where: { $0.range.length > 0 }) {
+        // Only genuine native multiple ranges return to AppKit, and only when
+        // every restored range is nonempty. A primary-plus-extras selection can
+        // also become entirely nonempty after wrapping; keep its historical
+        // primary rather than letting AppKit promote the first range.
+        if snapshot.usesNativeRanges && merged.allSatisfy({ $0.range.length > 0 }) {
             setSelectedRanges(merged.map { NSValue(range: $0.range) }, affinity: snapshot.affinity, stillSelecting: false)
             multiExtras = []
         } else if skipPrimaryAffinity {
@@ -209,14 +216,20 @@ extension NativeEditorTextView {
         after: [(range: NSRange, isPrimary: Bool)],
         undoable: Bool = true,
         coalesce: Bool = false,
-        skipPrimaryAffinity: Bool = false
+        skipPrimaryAffinity: Bool = false,
+        usesNativeRanges: Bool? = nil
     ) {
         let before = multiSelectionSnapshot
+        let nativeRanges = usesNativeRanges ?? before.usesNativeRanges
         // Empty deletions in TextEdit are selection markers, not text changes.
         // Do not call shouldChangeText/didChangeText or register an undo step.
         guard !spans.allSatisfy({ $0.range.length == 0 && $0.replacement.isEmpty }) else {
             multiRestoreSelections(
-                MultiSelectionSnapshot(selections: after, affinity: before.affinity),
+                MultiSelectionSnapshot(
+                    selections: after,
+                    affinity: before.affinity,
+                    usesNativeRanges: nativeRanges
+                ),
                 skipPrimaryAffinity: true
             )
             return
@@ -253,7 +266,11 @@ extension NativeEditorTextView {
         }
         if changed { didChangeText() }
         multiRestoreSelections(
-            MultiSelectionSnapshot(selections: after, affinity: before.affinity),
+            MultiSelectionSnapshot(
+                selections: after,
+                affinity: before.affinity,
+                usesNativeRanges: nativeRanges
+            ),
             skipPrimaryAffinity: skipPrimaryAffinity
         )
         if !coalesce { breakUndoCoalescing() }
@@ -270,7 +287,12 @@ extension NativeEditorTextView {
             delta += length - span.range.length
         }
         undoManager?.registerUndo(withTarget: self) {
-            $0.multiApply(inverse, after: before.selections, skipPrimaryAffinity: skipPrimaryAffinity)
+            $0.multiApply(
+                inverse,
+                after: before.selections,
+                skipPrimaryAffinity: skipPrimaryAffinity,
+                usesNativeRanges: before.usesNativeRanges
+            )
         }
     }
 
