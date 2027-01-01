@@ -35,6 +35,18 @@ struct MenuRoutingTests {
         #expect(CopyCommands.redoSelector == NSSelectorFromString("skinnyDipRedo:"))
     }
 
+    @Test func printDoesNotTargetANonDocumentPanel() throws {
+        // Bare xctest document windows crash AppKit's tab-group machinery.
+        // The real app drive covers an enabled document and a focused panel;
+        // this isolated target check must never invoke Print's lifecycle.
+        let panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 300, height: 200), styleMask: [.titled], backing: .buffered, defer: false)
+        defer { panel.close() }
+        #expect(DocumentCommands.focusedDocumentWindow(panel) == nil)
+        var printed = false
+        DocumentCommands.printDocument(in: panel, sender: { _ in printed = true })
+        #expect(!printed)
+    }
+
     // MARK: ADR-0012 Format menu
 
     /// The Format menu is installed for the Editing Commands, and hidden only

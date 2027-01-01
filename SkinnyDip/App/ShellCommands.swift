@@ -3,6 +3,21 @@ import AppKit
 import SwiftUI
 import MarkdownCore
 
+@MainActor
+final class DocumentCommandWindowState: ObservableObject {
+    static let shared = DocumentCommandWindowState()
+    @Published private(set) var revision = 0
+    private var observers: [NSObjectProtocol] = []
+
+    private init() {
+        for name in [NSWindow.didBecomeKeyNotification, NSWindow.didResignKeyNotification, NSApplication.didBecomeActiveNotification] {
+            observers.append(NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.revision += 1 }
+            })
+        }
+    }
+}
+
 struct TabCommands: Commands {
     var body: some Commands {
         CommandGroup(replacing: .newItem) {
@@ -27,6 +42,7 @@ struct TabCommands: Commands {
 }
 
 struct DocumentCommands: Commands {
+    @ObservedObject private var keyWindowState = DocumentCommandWindowState.shared
     @ObservedObject private var session = ScratchSession.shared
     @ObservedObject private var pins = PinnedDocuments.shared
     private let relative = {
@@ -34,6 +50,11 @@ struct DocumentCommands: Commands {
         formatter.unitsStyle = .abbreviated
         return formatter
     }()
+
+    private var documentWindowFocused: Bool {
+        _ = keyWindowState.revision
+        return Self.focusedDocumentWindow != nil
+    }
 
     var body: some Commands {
         CommandGroup(after: .saveItem) {
@@ -66,17 +87,42 @@ struct DocumentCommands: Commands {
         }
         CommandGroup(replacing: .printItem) {
             Button("Page Setup…") {
-                if let window = NSApp.keyWindow ?? NSApp.mainWindow {
-                    NSPageLayout().beginSheet(using: NSPrintInfo.shared, on: window)
-                } else {
-                    NSApp.runPageLayout(nil)
-                }
+                guard let window = Self.focusedDocumentWindow else { return }
+                NSPageLayout().beginSheet(using: NSPrintInfo.shared, on: window)
             }
+            .disabled(!documentWindowFocused)
             Button("Print…") {
-                NotificationCenter.default.post(name: .printDocument, object: nil)
+                Self.printDocument()
             }
+            .disabled(!documentWindowFocused)
             .keyboardShortcut("p", modifiers: .command)
         }
+
+    }
+
+    @MainActor
+    static var focusedDocumentWindow: NSWindow? {
+        focusedDocumentWindow(NSApp.keyWindow)
+    }
+
+    /// Resolve the target and emit in one decision. Tests inject the notification
+    /// sender so they never launch Print's lifecycle or its known test-host crash.
+    static func printDocument(
+        in keyWindow: NSWindow? = nil,
+        selectedTab: (NSWindow) -> NSWindow? = { $0.tabGroup?.selectedWindow },
+        sender: (NSWindow) -> Void = { NotificationCenter.default.post(name: .printDocument, object: $0) }
+    ) {
+        guard let window = focusedDocumentWindow(keyWindow ?? NSApp.keyWindow, selectedTab: selectedTab) else { return }
+        sender(window)
+    }
+
+    /// Respond at invocation/validation time; never fall back to a background tab.
+    static func focusedDocumentWindow(_ keyWindow: NSWindow?, selectedTab: (NSWindow) -> NSWindow? = { $0.tabGroup?.selectedWindow }) -> NSWindow? {
+        guard let window = keyWindow,
+              window.tabbingIdentifier == "SkinnyDipDocument",
+              !(window is NSPanel)
+        else { return nil }
+        return selectedTab(window) ?? window
     }
 }
 
