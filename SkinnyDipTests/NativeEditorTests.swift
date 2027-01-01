@@ -392,6 +392,66 @@ struct NativeEditorTests {
         #expect(harness.controller.viewport.fraction < 0.5)
     }
 
+    @Test func resizingWindowKeepsEditorViewport() async throws {
+        let text = (1...200).map {
+            "Paragraph \($0): The reading place must remain stable when the window size changes and long text wraps differently."
+        }.joined(separator: "\n\n")
+        let harness = NativeEditorHarness(text: text)
+        defer { harness.teardown() }
+
+        harness.textView.window?.makeFirstResponder(harness.textView)
+        harness.coordinator.scrollToLine(200)
+        try await harness.waitForController { $0.viewport.topLine == 200 }
+        let before = harness.controller.viewport
+
+        harness.textView.window?.setContentSize(NSSize(width: 240, height: 300))
+        harness.display()
+        try await Task.sleep(for: .milliseconds(100))
+        let after = try #require(harness.coordinator.currentViewport())
+        #expect(after == before)
+        #expect(harness.controller.viewport == before)
+    }
+
+    @Test func deliberateScrollDuringReflowSupersedesPendingRestoration() async throws {
+        let text = (1...200).map {
+            "Paragraph \($0): The reading place must remain stable when the window size changes and long text wraps differently."
+        }.joined(separator: "\n\n")
+        let harness = NativeEditorHarness(text: text)
+        defer { harness.teardown() }
+
+        harness.textView.window?.makeFirstResponder(harness.textView)
+        harness.coordinator.scrollToLine(200)
+        try await harness.waitForController { $0.viewport.topLine == 200 }
+        harness.textView.window?.setContentSize(NSSize(width: 240, height: 300))
+        harness.coordinator.scrollToLine(120)
+        harness.display()
+
+        try await harness.waitForController { $0.viewport.topLine == 120 }
+        try await Task.sleep(for: .milliseconds(100))
+        #expect(harness.coordinator.currentViewport()?.topLine == 120)
+        #expect(harness.controller.viewport.topLine == 120)
+    }
+
+    @Test func zoomingTextKeepsEditorViewport() async throws {
+        let text = (1...200).map {
+            "Paragraph \($0): The reading place must remain stable when the text size changes and long text wraps differently."
+        }.joined(separator: "\n\n")
+        let harness = NativeEditorHarness(text: text)
+        defer { harness.teardown() }
+
+        harness.coordinator.scrollToLine(200)
+        try await harness.waitForController { $0.viewport.topLine == 200 }
+        let before = harness.controller.viewport
+
+        harness.themeVars["--editor-font-size"] = "26.0px"
+        harness.themeVars["--zoom"] = "2.0"
+        harness.update()
+        harness.display()
+        try await Task.sleep(for: .milliseconds(100))
+        #expect(harness.coordinator.currentViewport() == before)
+        #expect(harness.controller.viewport == before)
+    }
+
     @Test func tabCloseReleasesTextView() async throws {
         weak var textView: NativeEditorTextView?
         weak var coordinator: NativeEditorView.Coordinator?
