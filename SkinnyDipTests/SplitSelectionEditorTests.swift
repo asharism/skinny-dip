@@ -8,9 +8,11 @@ import Testing
 /// This is in-process UI coverage, not a claim of physical keyboard fidelity.
 @MainActor
 struct SplitSelectionEditorTests {
-    @Test func menuInvokesLogicalSourceSplitWithoutChangingSourceOrTextUndo() throws {
+    @Test func menuExposesMenuOnlySplitAndItsResponderPreservesSourceAndTextUndo() throws {
         let menu = try #require(NSApp.mainMenu?.items.first { $0.title == SelectionCommands.menuTitle }?.submenu)
         let item = try #require(menu.items.first { $0.title == NativeEditorTextView.splitSelectionMenuTitle })
+        #expect(item.keyEquivalent.isEmpty)
+        #expect(item.isEnabled)
         #expect(item.toolTip?.contains("Markdown Source") == true)
         let allOccurrences = try #require(menu.items.first { $0.title == "Select All Occurrences" })
         #expect(allOccurrences.keyEquivalent.lowercased() == "l")
@@ -21,18 +23,17 @@ struct SplitSelectionEditorTests {
 
         let harness = NativeEditorHarness(text: "zero one\ntwo\nthree four")
         defer { harness.teardown() }
-        let editor = try harness.focus()
-        harness.hostWindow.makeKeyAndOrderFront(nil)
-        #expect(NSApp.keyWindow === harness.hostWindow)
+        _ = try harness.focus()
         harness.textView.setSelectedRange(NSRange(location: 5, length: 14))
         harness.textView.setSelectedRanges(
             harness.textView.selectedRanges, affinity: .upstream, stillSelecting: false
         )
         #expect(harness.textView.selectionAffinity == .upstream)
 
-        // SwiftUI's materialized item uses its private `menuAction:` selector;
-        // click it so the actual Button closure routes through the responder.
-        menu.performActionForItem(at: try #require(menu.items.firstIndex(of: item)))
+        // Invoke the same helper as the menu Button through the native responder.
+        // The materialized item above proves its menu label/help/bindings; window
+        // injection avoids the inactive hosted runner's unavailable key window.
+        SelectionCommands.splitSelection(in: harness.hostWindow)
         #expect(harness.textView.string == "zero one\ntwo\nthree four")
         #expect(selections(harness.textView) == [[5, 5, 0], [9, 3, 0], [13, 5, 1]])
         #expect(harness.controller.selectionCount == 3)
@@ -235,8 +236,6 @@ struct SplitSelectionEditorTests {
         let harness = NativeEditorHarness(text: "cat cat cat")
         defer { harness.teardown() }
         let editor = try harness.focus()
-        harness.hostWindow.makeKeyAndOrderFront(nil)
-        #expect(NSApp.keyWindow === harness.hostWindow)
         editor.setSelectedRange(NSRange(location: 0, length: 0))
         harness.press("l", [.command, .shift], keyCode: 37)
         #expect(editor.occurrenceAdded.count == 3)
@@ -250,7 +249,7 @@ struct SplitSelectionEditorTests {
         let undo = try #require(menu.items.first { $0.title == "Undo Selection" })
         #expect(editor.validateUserInterfaceItem(undo))
         #expect(editor.splitSelectionHistory == nil)
-        menu.performActionForItem(at: try #require(menu.items.firstIndex(of: undo)))
+        SelectionCommands.undoSelection(in: harness.hostWindow)
         #expect(editor.occurrenceAdded.count == 2)
         #expect(editor.selectedRanges.count == 2)
 
@@ -314,8 +313,6 @@ struct SplitSelectionEditorTests {
         let harness = NativeEditorHarness(text: text)
         defer { harness.teardown() }
         let editor = try harness.focus()
-        harness.hostWindow.makeKeyAndOrderFront(nil)
-        #expect(NSApp.keyWindow === harness.hostWindow)
         editor.setSelectedRange(NSRange(location: 0, length: text.utf16.count))
         editor.skinnyDipSplitSelectionIntoLines(nil)
         try #require(editor.splitSelectionHistory != nil)
@@ -334,8 +331,10 @@ struct SplitSelectionEditorTests {
 
         let menu = try #require(NSApp.mainMenu?.items.first { $0.title == SelectionCommands.menuTitle }?.submenu)
         let undo = try #require(menu.items.first { $0.title == "Undo Selection" })
+        #expect(undo.keyEquivalent.lowercased() == "u")
+        #expect(undo.keyEquivalentModifierMask == .command)
         #expect(editor.validateUserInterfaceItem(undo))
-        menu.performActionForItem(at: try #require(menu.items.firstIndex(of: undo)))
+        SelectionCommands.undoSelection(in: harness.hostWindow)
         #expect(editor.occurrenceAdded.count == 2)
         #expect(editor.selectedRanges.count == 2)
         #expect(editor.string == text)

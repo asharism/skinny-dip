@@ -19,9 +19,9 @@ struct SelectionCommands: Commands {
                 .keyboardShortcut("d")
             Button("Select All Occurrences") { send(#selector(NativeEditorTextView.skinnyDipSelectAllOccurrences(_:))) }
                 .keyboardShortcut("l", modifiers: [.command, .shift])
-            Button(NativeEditorTextView.splitSelectionMenuTitle) { send(#selector(NativeEditorTextView.skinnyDipSplitSelectionIntoLines(_:))) }
+            Button(NativeEditorTextView.splitSelectionMenuTitle) { Self.splitSelection() }
                 .help("Split each selected logical Markdown Source line into its own selection. Soft-wrapped rows are not split.")
-            Button("Undo Selection") { send(#selector(NativeEditorTextView.skinnyDipUndoSelection(_:))) }
+            Button("Undo Selection") { Self.undoSelection() }
                 .keyboardShortcut("u")
 
             // Empty carets (#119)
@@ -39,6 +39,21 @@ struct SelectionCommands: Commands {
 
     private func send(_ action: Selector) {
         NSApp.sendAction(action, to: nil, from: nil)
+    }
+
+    static func splitSelection(in window: NSWindow? = nil) {
+        sendNativeAction(#selector(NativeEditorTextView.skinnyDipSplitSelectionIntoLines(_:)), in: window)
+    }
+
+    static func undoSelection(in window: NSWindow? = nil) {
+        sendNativeAction(#selector(NativeEditorTextView.skinnyDipUndoSelection(_:)), in: window)
+    }
+
+    /// The menu uses the key window in the app. A hosted test supplies its own
+    /// window because an inactive test runner cannot make an offscreen window key.
+    private static func sendNativeAction(_ action: Selector, in window: NSWindow?) {
+        guard let editor = EditorResponders.active(in: window ?? NSApp.keyWindow) else { return }
+        NSApp.sendAction(action, to: editor, from: nil)
     }
 
     static let menuTitle = "Selection"
