@@ -478,12 +478,12 @@ struct BacktickEditorTests {
         let harness = makeHarness(text: "one two ")
         defer { harness.teardown() }
         let textView = try harness.focus()
-        textView.setSelectedRange(NSRange(location: 7, length: 1), affinity: .upstream, stillSelecting: false)
+        textView.setSelectedRange(NSRange(location: 8, length: 0), affinity: .upstream, stillSelecting: false)
         harness.event {
             textView.setMarkedText(
                 "👋🏽",
                 selectedRange: NSRange(location: 4, length: 0),
-                replacementRange: NSRange(location: 7, length: 1)
+                replacementRange: NSRange(location: 8, length: 0)
             )
         }
         try #require(textView.hasMarkedText())
@@ -496,21 +496,21 @@ struct BacktickEditorTests {
         let original = textView.string
         let registrations = try #require(harness.undoRegistrationCount)
         #expect(original == "one two 👋🏽")
-        #expect(textView.selectedRange() == NSRange(location: 11, length: 0))
+        #expect(textView.selectedRange() == NSRange(location: 12, length: 0))
         #expect(before.selections.map { [$0.range.location, $0.range.length, $0.isPrimary ? 1 : 0] } == [
-            [0, 3, 0], [11, 0, 1],
+            [0, 3, 0], [12, 0, 1],
         ])
         #expect(!before.usesNativeRanges)
 
         try type("`", harness)
         let expected = "`one` two 👋🏽``"
         let wrappedExtra = NSRange(location: 1, length: 3)
-        let pairedPrimary = NSRange(location: 14, length: 0)
+        let pairedPrimary = NSRange(location: 15, length: 0)
         #expect(textView.string == expected)
         #expect(!textView.hasMarkedText())
         #expect(textView.selectedRange() == pairedPrimary)
         #expect(textView.multiSelections.map { [$0.range.location, $0.range.length, $0.isPrimary ? 1 : 0] } == [
-            [1, 3, 0], [14, 0, 1],
+            [1, 3, 0], [15, 0, 1],
         ])
         #expect(textView.multiExtras == [wrappedExtra])
         #expect(textView.selectionAffinity == before.affinity)
@@ -519,9 +519,9 @@ struct BacktickEditorTests {
 
         textView.undoManager?.undo()
         #expect(textView.string == original)
-        #expect(textView.selectedRange() == NSRange(location: 11, length: 0))
+        #expect(textView.selectedRange() == NSRange(location: 12, length: 0))
         #expect(textView.multiSelections.map { [$0.range.location, $0.range.length, $0.isPrimary ? 1 : 0] } == [
-            [0, 3, 0], [11, 0, 1],
+            [0, 3, 0], [12, 0, 1],
         ])
         #expect(textView.multiExtras == [extra])
         #expect(textView.selectionAffinity == before.affinity)
@@ -531,7 +531,7 @@ struct BacktickEditorTests {
         #expect(textView.string == expected)
         #expect(textView.selectedRange() == pairedPrimary)
         #expect(textView.multiSelections.map { [$0.range.location, $0.range.length, $0.isPrimary ? 1 : 0] } == [
-            [1, 3, 0], [14, 0, 1],
+            [1, 3, 0], [15, 0, 1],
         ])
         #expect(textView.multiExtras == [wrappedExtra])
         #expect(textView.selectionAffinity == before.affinity)
