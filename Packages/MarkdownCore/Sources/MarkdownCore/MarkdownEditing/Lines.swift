@@ -8,11 +8,23 @@ extension MarkdownEditing {
     /// Swaps the touched lines with the line above (`up`) or below. The
     /// selection moves with them. `nil` at the top or bottom.
     public static func moveLines(_ state: EditorState, up: Bool) -> TextEdit? {
-        let text = state.text
-        guard let block = touchedBlock(state) else { return nil }
+        guard let move = lineMove(lineRanges(touching: state.selection, in: state.text), up: up, text: state.text)
+        else { return nil }
+        return TextEdit(
+            range: move.range,
+            replacement: move.replacement,
+            selection: move.map(state.selection.lowerBound)..<move.map(state.selection.upperBound)
+        )
+    }
+
+    /// One run's single-selection transformation, shared by Multi-Selection
+    /// Move Lines so each original range uses exactly this offset mapping.
+    static func lineMove(_ lines: [LineRange], up: Bool, text: String) -> LineMove? {
+        guard let first = lines.first, let last = lines.last else { return nil }
+        if lines.count == 1, last.terminator == .none, last.content.isEmpty { return nil }
+        let block = (first: first, last: last)
         let blockText = substring(text, block.first.start..<block.last.content.upperBound)
         let blockLength = block.last.content.upperBound - block.first.start
-        let selection = state.selection
 
         if up {
             guard block.first.start > 0 else { return nil }
@@ -23,11 +35,7 @@ extension MarkdownEditing {
             func map(_ offset: Int) -> Int {
                 offset > block.last.content.upperBound ? afterBlock : offset - (block.first.start - above.start)
             }
-            return TextEdit(
-                range: above.start..<block.last.full.upperBound,
-                replacement: replacement,
-                selection: map(selection.lowerBound)..<map(selection.upperBound)
-            )
+            return LineMove(range: above.start..<block.last.full.upperBound, replacement: replacement, map: map)
         } else {
             guard block.last.terminator != .none else { return nil }
             let below = lineRange(containing: block.last.full.upperBound, in: text)
@@ -38,11 +46,7 @@ extension MarkdownEditing {
             func map(_ offset: Int) -> Int {
                 offset > block.last.content.upperBound ? below.full.upperBound : offset + shift
             }
-            return TextEdit(
-                range: block.first.start..<below.full.upperBound,
-                replacement: replacement,
-                selection: map(selection.lowerBound)..<map(selection.upperBound)
-            )
+            return LineMove(range: block.first.start..<below.full.upperBound, replacement: replacement, map: map)
         }
     }
 
@@ -125,4 +129,10 @@ extension MarkdownEditing {
         guard offset < string.length else { return offset }
         return string.rangeOfComposedCharacterSequence(at: offset).location
     }
+}
+
+struct LineMove {
+    let range: Range<Int>
+    let replacement: String
+    let map: (Int) -> Int
 }
