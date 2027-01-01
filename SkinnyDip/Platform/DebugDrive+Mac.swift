@@ -1,5 +1,6 @@
 #if os(macOS) && DEBUG
 import AppKit
+import MarkdownCore
 
 /// Debug builds only: the in-app drive script. Synthetic keyboard input and menu clicks from
 /// outside the process never reach the editor, so an agent hands the app a JSON list of steps
@@ -20,6 +21,9 @@ struct DriveStep: Codable, Equatable {
     var modifiers: [String]?
     var selector: String?
     var ms: Int?
+    var expectedTopLine: Int?
+    var width: Double?
+    var height: Double?
     var path: String?
     /// Sender tag for the `selector` step (find panel actions read it).
     var tag: Int?
@@ -66,6 +70,9 @@ struct DriveStepResult: Codable, Equatable {
     var selections: [[Int]]?
     var keyWindow: Bool?
     var firstResponder: String?
+    var editorScroll: Double?
+    var topLine: Int?
+    var previewScroll: Double?
 }
 
 struct DriveResult: Codable, Equatable {
@@ -186,6 +193,8 @@ final class DriveExecutor {
             let range = textView.selectedRange()
             record.selection = [range.location, range.length]
             record.selections = textView.multiSelections.map { [$0.range.location, $0.range.length] }
+            record.editorScroll = textView.enclosingScrollView.map { Double($0.contentView.bounds.origin.y) }
+            record.topLine = textView.editorCoordinator?.currentViewport()?.topLine
         }
     }
 
@@ -235,6 +244,28 @@ final class DriveExecutor {
             window.makeKeyAndOrderFront(nil)
             guard let preview = Self.findPreview(in: window) else { throw Failure("no Preview in the window (hidden?)") }
             guard window.makeFirstResponder(preview) else { throw Failure("Preview refused first responder") }
+        case "togglePreview":
+            let window = try editor().window
+            NotificationCenter.default.post(name: .togglePreview, object: window)
+            try await Task.sleep(for: .milliseconds(300))
+        case "scrollEditor":
+            guard let line = step.line else { throw Failure("scrollEditor needs `line`") }
+            try editor().textView.editorCoordinator?.scrollToLine(line)
+        case "resizeWindow":
+            guard let width = step.width, let height = step.height else { throw Failure("resizeWindow needs `width` and `height`") }
+            let window = try editor().window
+            window.setContentSize(NSSize(width: width, height: height))
+            try await Task.sleep(for: .milliseconds(300))
+        case "previewScroll":
+            let window = try editor().window
+            guard let preview = Self.findPreview(in: window) as? PreviewWebView else { throw Failure("no Preview in the window (hidden?)") }
+            if let line = step.line {
+                _ = try await preview.callAsyncJavaScript("return syncToLine(line)", arguments: ["line": line], contentWorld: .page)
+                try await Task.sleep(for: .milliseconds(100))
+            }
+            let scroll = try await preview.callAsyncJavaScript("return scrollRoot().scrollTop", contentWorld: .page)
+            record.note = "preview scroll \(String(describing: scroll))"
+            if let scroll = scroll as? NSNumber { record.previewScroll = scroll.doubleValue }
         case "togglePreviewZoom":
             let window = try editor().window
             NotificationCenter.default.post(name: .togglePreviewZoom, object: window)
@@ -254,6 +285,24 @@ final class DriveExecutor {
             try await Task.sleep(for: .milliseconds(100))
             let width = Self.findEditorWidth(in: window)
             record.note = "clicked; editor width \(width)"
+        case "previewTaskSemantics":
+            let window = try editor().window
+            guard let preview = Self.findPreview(in: window) as? PreviewWebView else { throw Failure("no Preview in the window (hidden?)") }
+            guard let json = try await preview.callAsyncJavaScript(
+                "return JSON.stringify([...document.querySelectorAll('[data-task-line]')].map(box => ({line: Number(box.dataset.taskLine), role: box.getAttribute('role'), checked: box.getAttribute('aria-checked'), focused: document.activeElement === box})))",
+                contentWorld: .page
+            ) as? String else { throw Failure("could not read Preview Tasks") }
+            record.note = json
+        case "spaceTask":
+            let window = try editor().window
+            guard let preview = Self.findPreview(in: window) as? PreviewWebView else { throw Failure("no Preview in the window (hidden?)") }
+            guard let line = step.line else { throw Failure("spaceTask needs `line`") }
+            let found = try await preview.callAsyncJavaScript(
+                "const box = document.querySelector(`[data-task-line=\"${line}\"]`); if (!box) return false; box.focus(); const down = new KeyboardEvent('keydown', {key: ' ', code: 'Space', bubbles: true, cancelable: true}); if (box.dispatchEvent(down)) return false; const up = new KeyboardEvent('keyup', {key: ' ', code: 'Space', bubbles: true, cancelable: true}); box.dispatchEvent(up); return true;",
+                arguments: ["line": line], contentWorld: .page
+            ) as? Bool
+            guard found == true else { throw Failure("Space did not reach a Preview Task") }
+            try await Task.sleep(for: .milliseconds(200))
         case "previewHTML":
             let window = try editor().window
             guard let preview = Self.findPreview(in: window) as? PreviewWebView else { throw Failure("no Preview in the window (hidden?)") }
@@ -268,6 +317,16 @@ final class DriveExecutor {
         case "menuState":
             guard let menu = step.menu, let item = step.item else { throw Failure("menuState needs `menu` and `item`") }
             record.note = try menuState(menu, item)
+        case "copyRich":
+            let textView = try editor().textView
+            let (markdown, selection) = textView.copySource()
+            let expected = CopyAsMarkdown.text(for: markdown, selection: selection)
+            textView.skinnyDipCopyRichText(nil)
+            try await Task.sleep(for: .milliseconds(100))
+            record.note = "editor rich copy: correct Markdown and HTML"
+            guard NSPasteboard.general.string(forType: .string) == expected,
+                  NSPasteboard.general.data(forType: .html) != nil
+            else { throw Failure("rich editor command did not write the expected Markdown and HTML") }
         case "key":
             try focusEditor()
             guard let key = step.key else { throw Failure("key needs `key`") }
@@ -316,8 +375,45 @@ final class DriveExecutor {
             guard let path = step.path else { throw Failure("snapshot needs `path`") }
             await DebugSnapshot.capture(to: URL(fileURLWithPath: path))
             guard FileManager.default.fileExists(atPath: path) else { throw Failure("no snapshot written to \(path)") }
+        case "simulatePrintFailure":
+            PreviewPrinter.performPrint = { _, _, _, _ in
+                throw PreviewPrinter.Failure.readinessTimeout
+            }
+        case "printDocument":
+            // Drive a particular document Window for feedback validation without
+            // requiring a real key-equivalent event. Shortcut routing has its own test.
+            let (window, editor) = try editor()
+            PreviewPrinter.print(markdown: editor.string, title: window.title, window: window)
+        case "simulatePrintPreparationFailure":
+            PreviewPrinter.performPrint = { _, _, _, _ in
+                throw NSError(domain: NSCocoaErrorDomain, code: NSUserCancelledError)
+            }
+        case "restorePrint":
+            PreviewPrinter.resetPrintHook()
+        case "readSheets":
+            let window = try editor().window
+            func labels(in view: NSView) -> [String] {
+                ([(view as? NSTextField)?.stringValue] + view.subviews.flatMap(labels(in:))).compactMap { $0 }.filter { !$0.isEmpty }
+            }
+            let context = "document key=\(window.isKeyWindow); app key=\(NSApp.keyWindow?.windowNumber ?? -1); main=\(NSApp.mainWindow?.windowNumber ?? -1); document=\(window.windowNumber)"
+            let descriptions = (window.attachedSheet.map { [$0] } ?? window.sheets).map { "\(type(of: $0)): \(labels(in: $0.contentView ?? NSView()))" }
+            record.note = "\(context); \(descriptions.joined(separator: " | "))"
+        case "clickSheetButton":
+            let window = try editor().window
+            guard let sheet = window.attachedSheet ?? window.sheets.first,
+                  let button = sheet.contentView.flatMap(Self.findButton(in:)) else {
+                throw Failure("no Print feedback button")
+            }
+            record.note = button.title
+            button.performClick(nil)
         case "dumpText":
             break
+        case "assertViewport":
+            let textView = try editor().textView
+            let line = textView.editorCoordinator?.currentViewport()?.topLine
+            guard line == step.expectedTopLine else {
+                throw Failure("expected Editor top line \(String(describing: step.expectedTopLine)); got \(line.map(String.init) ?? "unknown")")
+            }
         default:
             throw Failure("unknown step \(step.step)")
         }
@@ -334,6 +430,12 @@ final class DriveExecutor {
             throw Failure("no item \(itemTitle) in \(menuTitle); have \(submenu.items.map(\.title))")
         }
         return "\(itemTitle): \(item.isEnabled ? "enabled" : "disabled")"
+    }
+
+    private static func findButton(in view: NSView) -> NSButton? {
+        if let button = view as? NSButton { return button }
+        for child in view.subviews { if let found = findButton(in: child) { return found } }
+        return nil
     }
 
     private func performMenu(_ menuTitle: String, _ itemTitle: String) throws -> String {

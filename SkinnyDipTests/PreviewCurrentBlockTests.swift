@@ -66,6 +66,33 @@ struct PreviewCurrentBlockTests {
         #expect(before == after)
     }
 
+    @Test func resizeKeepsPreviewScrollPosition() async throws {
+        let markdown = (1...300).map { "Paragraph \($0)\n\n" }.joined()
+        let (webView, _) = try await Self.loadedPreview(markdown: markdown)
+        _ = try await webView.callAsyncJavaScript(
+            "scrollRoot().scrollTop = 2000; return scrollRoot().scrollTop",
+            contentWorld: .page
+        )
+        let before = try await Self.scrollTop(webView)
+        #expect(before == 2000)
+
+        var frame = webView.frame
+        frame.size.width = 400
+        webView.frame = frame
+        try await Task.sleep(for: .milliseconds(100))
+
+        let after = try await Self.scrollTop(webView)
+        #expect(abs(after - before) < 1)
+    }
+
+    private static func scrollTop(_ webView: WKWebView) async throws -> Double {
+        let value = try await webView.callAsyncJavaScript(
+            "return scrollRoot().scrollTop",
+            contentWorld: .page
+        )
+        return value as? Double ?? -1
+    }
+
     private static func highlighted(_ webView: WKWebView) async throws -> [String] {
         let lines = try await webView.callAsyncJavaScript(
             "return Array.from(document.querySelectorAll('.current-block')).map((el) => el.getAttribute('data-source-line'))",
@@ -74,7 +101,7 @@ struct PreviewCurrentBlockTests {
         return lines as? [String] ?? []
     }
 
-    private static func loadedPreview() async throws -> (PreviewWebView, PreviewView.Coordinator) {
+    private static func loadedPreview(markdown: String = Self.markdown) async throws -> (PreviewWebView, PreviewView.Coordinator) {
         let coordinator = PreviewView.Coordinator()
         coordinator.scrollSync = false
         let webView = PreviewWebView(frame: NSRect(x: 0, y: 0, width: 640, height: 480), configuration: WKWebViewConfiguration())

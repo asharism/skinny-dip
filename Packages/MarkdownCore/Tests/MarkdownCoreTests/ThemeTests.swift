@@ -98,6 +98,9 @@ struct ThemeTests {
         for url in files {
             let file = try JSONDecoder().decode(ThemeFile.self, from: Data(contentsOf: url))
             let theme = file.resolve()
+            // The checked Task is a non-text indicator, not a text contrast test.
+            #expect(RGBA.contrast(theme.onAccent, theme.accent) >= 3, "\(file.id) checked Task indicator contrast")
+            #expect(theme.cssVariables()["--on-accent"] == theme.onAccent.css, "\(file.id) Preview on-accent role")
             let surface = theme.card.composited(over: RGBA(hex: file.background))
             for color in [theme.foreground, theme.muted, theme.heading, theme.emphasis, theme.link, theme.code] {
                 #expect(RGBA.contrast(color, surface) >= 4.5, "\(file.id) text contrast")
@@ -141,7 +144,7 @@ struct ThemeTests {
         #expect(Set(variables.keys) == [
             "--fg", "--muted", "--accent", "--selection", "--heading", "--marker",
             "--emphasis", "--link", "--code", "--quote", "--border", "--border2",
-            "--code-bg", "--cursor", "--current-line", "--gutter-bg", "--gutter-border",
+            "--code-bg", "--cursor", "--current-line", "--gutter-bg", "--gutter-border", "--on-accent",
         ])
         #expect(variables["--fg"] == "#2b2b2b")
     }

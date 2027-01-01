@@ -109,6 +109,13 @@ struct ContentView: View {
                 .padding(.bottom, metrics.cardPadding)
                 .padding(.top, metrics.cardPaddingTop)
             }
+            .overlay(alignment: .bottom) {
+                if !showPreview || zoomed == .editor || soakHidesPreview {
+                    EditorOnlyCopyStatus(theme: theme, document: $document, localID: localID)
+                        .allowsHitTesting(false)
+                        .accessibilityHidden(true)
+                }
+            }
         }
         .ignoresSafeArea(edges: .top)
         .toolbarBackgroundVisibility(.hidden, for: .windowToolbar)
