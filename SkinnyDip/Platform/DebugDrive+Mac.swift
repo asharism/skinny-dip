@@ -20,6 +20,9 @@ struct DriveStep: Codable, Equatable {
     var modifiers: [String]?
     var selector: String?
     var ms: Int?
+    var expectedTopLine: Int?
+    var width: Double?
+    var height: Double?
     var path: String?
     /// Sender tag for the `selector` step (find panel actions read it).
     var tag: Int?
@@ -66,6 +69,9 @@ struct DriveStepResult: Codable, Equatable {
     var selections: [[Int]]?
     var keyWindow: Bool?
     var firstResponder: String?
+    var editorScroll: Double?
+    var topLine: Int?
+    var previewScroll: Double?
 }
 
 struct DriveResult: Codable, Equatable {
@@ -183,6 +189,8 @@ final class DriveExecutor {
             let range = textView.selectedRange()
             record.selection = [range.location, range.length]
             record.selections = textView.selectedRanges.map { [$0.rangeValue.location, $0.rangeValue.length] }
+            record.editorScroll = textView.enclosingScrollView.map { Double($0.contentView.bounds.origin.y) }
+            record.topLine = textView.editorCoordinator?.currentViewport()?.topLine
         }
     }
 
@@ -223,6 +231,24 @@ final class DriveExecutor {
             window.makeKeyAndOrderFront(nil)
             guard let preview = Self.findPreview(in: window) else { throw Failure("no Preview in the window (hidden?)") }
             guard window.makeFirstResponder(preview) else { throw Failure("Preview refused first responder") }
+        case "scrollEditor":
+            guard let line = step.line else { throw Failure("scrollEditor needs `line`") }
+            try editor().textView.editorCoordinator?.scrollToLine(line)
+        case "resizeWindow":
+            guard let width = step.width, let height = step.height else { throw Failure("resizeWindow needs `width` and `height`") }
+            let window = try editor().window
+            window.setContentSize(NSSize(width: width, height: height))
+            try await Task.sleep(for: .milliseconds(300))
+        case "previewScroll":
+            let window = try editor().window
+            guard let preview = Self.findPreview(in: window) as? PreviewWebView else { throw Failure("no Preview in the window (hidden?)") }
+            if let line = step.line {
+                _ = try await preview.callAsyncJavaScript("return syncToLine(line)", arguments: ["line": line], contentWorld: .page)
+                try await Task.sleep(for: .milliseconds(100))
+            }
+            let scroll = try await preview.callAsyncJavaScript("return scrollRoot().scrollTop", contentWorld: .page)
+            record.note = "preview scroll \(String(describing: scroll))"
+            if let scroll = scroll as? NSNumber { record.previewScroll = scroll.doubleValue }
         case "togglePreviewZoom":
             let window = try editor().window
             NotificationCenter.default.post(name: .togglePreviewZoom, object: window)
@@ -287,6 +313,12 @@ final class DriveExecutor {
             guard FileManager.default.fileExists(atPath: path) else { throw Failure("no snapshot written to \(path)") }
         case "dumpText":
             break
+        case "assertViewport":
+            let textView = try editor().textView
+            let line = textView.editorCoordinator?.currentViewport()?.topLine
+            guard line == step.expectedTopLine else {
+                throw Failure("expected Editor top line \(String(describing: step.expectedTopLine)); got \(line.map(String.init) ?? "unknown")")
+            }
         default:
             throw Failure("unknown step \(step.step)")
         }
