@@ -188,19 +188,20 @@ struct OccurrenceEditorTests {
         #expect(textView.occurrenceTerm == nil)
         #expect(textView.occurrenceAdded.isEmpty)
 
+        // The single setter is unchanged only when the entire current
+        // selection is the one primary, without custom extras to collapse.
         textView.multiSetSelections([(NSRange(location: 0, length: 0), true)])
         harness.press("d", .command, keyCode: 2)
-        textView.multiRestoreSelections(NativeEditorTextView.MultiSelectionSnapshot(
-            selections: [
-                (NSRange(location: 0, length: 3), false),
-                (NSRange(location: 4, length: 0), true),
-            ],
-            affinity: textView.selectionAffinity
-        ))
+        let singlePrimary = textView.selectedRange()
+        let singleAffinity = textView.selectionAffinity
+        let singleFlipped: NSSelectionAffinity = singleAffinity == .upstream ? .downstream : .upstream
+        #expect(textView.multiSanitizedSelections.map { [$0.range.location, $0.range.length, $0.isPrimary ? 1 : 0] } == [
+            [0, 3, 1],
+        ])
         #expect(textView.occurrenceTerm == "cat")
-        textView.setSelectedRange(primary, affinity: textView.selectionAffinity, stillSelecting: false)
+        textView.setSelectedRange(singlePrimary, affinity: singleAffinity, stillSelecting: false)
         #expect(textView.occurrenceTerm == "cat")
-        textView.setSelectedRange(primary, affinity: flipped, stillSelecting: false)
+        textView.setSelectedRange(singlePrimary, affinity: singleFlipped, stillSelecting: false)
         #expect(textView.occurrenceTerm == nil)
         #expect(textView.occurrenceAdded.isEmpty)
         #expect(textView.string == "cat cat")
