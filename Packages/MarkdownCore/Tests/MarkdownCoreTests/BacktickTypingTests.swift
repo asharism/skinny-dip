@@ -298,6 +298,28 @@ struct BacktickTypingTests {
         deletesLiterally("‹`›|")
     }
 
+    @Test func nativeHundredLinesUseOneTerminalPairAndNinetyNineLiterals() throws {
+        // Exactly the final caret can create a pair: a trailing space
+        // separates it from ASCII word text and EOF is a valid successor.
+        var lines = (0..<100).map { "item \($0)" }
+        lines[99] += " "
+        let source = lines.joined(separator: "\n")
+        var offset = 0
+        var carets: [Range<Int>] = []
+        for line in lines {
+            let caret = offset + line.utf16.count
+            carets.append(caret..<caret)
+            offset += line.utf16.count + 1
+        }
+        let state = EditorState(text: source, selections: carets, primaryIndex: 0)
+        #expect(state.selections.count == 100)
+        let edit = try #require(MarkdownEditing.typeBacktick(in: state))
+        let after = edit.applied(to: state)
+        #expect(after.text == (lines.dropLast().map { $0 + "`" } + [lines[99] + "``"]).joined(separator: "\n"))
+        #expect(after.selections.count == 100)
+        #expect(edit.inverse(from: state).applied(to: after) == state)
+    }
+
     @Test func oneHundredCaretsUseOneSnapshotAndRoundTrip() throws {
         let marked = (0..<100).map { index in
             "item\(index) \(index == 0 ? "‖" : "|"),"

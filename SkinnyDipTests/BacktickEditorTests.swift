@@ -22,6 +22,29 @@ struct BacktickEditorTests {
         harness.event { window.sendEvent(try! key(character, keyCode: keyCode, in: window)) }
     }
 
+    private func settle(
+        _ textView: NativeEditorTextView,
+        selection: NSRange? = nil,
+        canUndo: Bool? = nil
+    ) async throws {
+        let deadline = Date().addingTimeInterval(2)
+        while Date() < deadline {
+            if (selection == nil || textView.selectedRange() == selection)
+                && (canUndo == nil || textView.undoManager?.canUndo == canUndo) {
+                return
+            }
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+        if let selection {
+            #expect(textView.selectedRange() == selection,
+                    "Native selection did not settle after the balanced input")
+        }
+        if let canUndo {
+            #expect(textView.undoManager?.canUndo == canUndo,
+                    "Native Undo state did not settle after the balanced input")
+        }
+    }
+
     private func carets(_ textView: NativeEditorTextView) -> [Int] {
         textView.multiSelections.map { $0.range.location }.sorted()
     }
@@ -49,7 +72,7 @@ struct BacktickEditorTests {
         try await harness.waitForBinding { $0.text == textView.string }
     }
 
-    @Test func pairedInsertThenDeleteEachUseOneUndo() throws {
+    @Test func pairedInsertThenDeleteEachUseOneUndo() async throws {
         let harness = NativeEditorHarness(text: " ")
         defer { harness.teardown() }
         let textView = try harness.focus()
@@ -57,28 +80,35 @@ struct BacktickEditorTests {
         let affinity = textView.selectionAffinity
 
         try type("`", harness)
+        try await settle(textView, selection: NSRange(location: 2, length: 0), canUndo: true)
         #expect(textView.string == " ``")
         #expect(textView.selectedRange() == NSRange(location: 2, length: 0))
         try type("`", harness) // Outside-raw closer: selection only, no new undo step.
+        try await harness.waitForBinding { _ in textView.selectedRange() == NSRange(location: 3, length: 0) }
+        try await settle(textView, selection: NSRange(location: 3, length: 0), canUndo: true)
         #expect(textView.string == " ``")
         #expect(textView.selectedRange() == NSRange(location: 3, length: 0))
         textView.undoManager?.undo()
+        try await settle(textView, selection: NSRange(location: 1, length: 0), canUndo: false)
         #expect(textView.string == " ")
         #expect(textView.selectedRange() == NSRange(location: 1, length: 0))
         #expect(textView.selectionAffinity == affinity)
         textView.undoManager?.redo()
+        try await settle(textView, selection: NSRange(location: 2, length: 0), canUndo: true)
         #expect(textView.string == " ``")
         #expect(textView.selectedRange() == NSRange(location: 2, length: 0))
 
         harness.event { textView.deleteBackward(nil) }
         #expect(textView.string == " ")
+        try await settle(textView, selection: NSRange(location: 1, length: 0), canUndo: true)
         #expect(textView.selectedRange() == NSRange(location: 1, length: 0))
         textView.undoManager?.undo()
+        try await settle(textView, selection: NSRange(location: 2, length: 0), canUndo: false)
         #expect(textView.string == " ``")
         #expect(textView.selectedRange() == NSRange(location: 2, length: 0))
     }
 
-    @Test func codeBlockBoundariesStayLiteralThroughNativeInputAndUndo() throws {
+    @Test func codeBlockBoundariesStayLiteralThroughNativeInputAndUndo() async throws {
         for (original, range) in [
             ("```\n \n```", 4..<4), ("    code", 4..<4), ("~~~\ncode\n", 9..<9),
             // The trailing newline is part of an unclosed fence's raw scope.
@@ -94,7 +124,17 @@ struct BacktickEditorTests {
             )
             #expect(textView.string == expected, "Input: \(original.debugDescription)")
             #expect(textView.selectedRange() == NSRange(location: range.lowerBound + 1, length: 0), "Input: \(original.debugDescription)")
+            try await settle(
+                textView,
+                selection: NSRange(location: range.lowerBound + 1, length: 0),
+                canUndo: true
+            )
             textView.undoManager?.undo()
+            try await settle(
+                textView,
+                selection: NSRange(location: range.lowerBound, length: range.count),
+                canUndo: false
+            )
             #expect(textView.string == original, "Input: \(original.debugDescription)")
             #expect(textView.selectedRange() == NSRange(location: range.lowerBound, length: range.count), "Input: \(original.debugDescription)")
             harness.teardown()
@@ -107,8 +147,10 @@ struct BacktickEditorTests {
         textView.setSelectedRange(NSRange(location: original.utf16.count, length: 0))
         harness.event { textView.deleteBackward(nil) }
         #expect(textView.string == "```\ncode\n`")
+        try await settle(textView, selection: NSRange(location: original.utf16.count - 1, length: 0), canUndo: true)
         #expect(textView.selectedRange() == NSRange(location: original.utf16.count - 1, length: 0))
         textView.undoManager?.undo()
+        try await settle(textView, selection: NSRange(location: original.utf16.count, length: 0), canUndo: false)
         #expect(textView.string == original)
         #expect(textView.selectedRange() == NSRange(location: original.utf16.count, length: 0))
     }
@@ -135,7 +177,7 @@ struct BacktickEditorTests {
         #expect(textView.selectedRanges.map(\.rangeValue) == expectedRanges)
     }
 
-    @Test func acquiredCloserSkipAndRawBeginDeleteUseCurrentSource() throws {
+    @Test func acquiredCloserSkipAndRawBeginDeleteUseCurrentSource() async throws {
         let original = "before ``code`` after"
         let harness = NativeEditorHarness(text: original)
         defer { harness.teardown() }
@@ -144,6 +186,7 @@ struct BacktickEditorTests {
 
         try type("`", harness)
         #expect(textView.string == original)
+        try await settle(textView, selection: NSRange(location: 15, length: 0), canUndo: false)
         #expect(textView.selectedRange() == NSRange(location: 15, length: 0))
         #expect(textView.undoManager?.canUndo == false)
 
@@ -152,13 +195,15 @@ struct BacktickEditorTests {
         textView.setSelectedRange(NSRange(location: 8, length: 0))
         harness.event { textView.deleteBackward(nil) }
         #expect(textView.string == "before code`` after")
+        try await settle(textView, selection: NSRange(location: 7, length: 0), canUndo: true)
         #expect(textView.selectedRange() == NSRange(location: 7, length: 0))
         textView.undoManager?.undo()
+        try await settle(textView, selection: NSRange(location: 8, length: 0), canUndo: false)
         #expect(textView.string == original)
         #expect(textView.selectedRange() == NSRange(location: 8, length: 0))
     }
 
-    @Test func twoAcquiredClosersSkipTogetherWithoutAnUndoEntry() throws {
+    @Test func twoAcquiredClosersSkipTogetherWithoutAnUndoEntry() async throws {
         let original = " `` ``\n `` ``"
         let harness = NativeEditorHarness(text: original)
         defer { harness.teardown() }
@@ -170,13 +215,14 @@ struct BacktickEditorTests {
 
         try type("`", harness)
         #expect(textView.string == original)
+        try await settle(textView, selection: NSRange(location: 3, length: 0), canUndo: before)
         #expect(carets(textView) == [3, 9])
         #expect(textView.multiSelections.count == 2)
         #expect(textView.selectionAffinity == affinity)
         #expect(textView.undoManager?.canUndo == before)
     }
 
-    @Test func rawBodyAndOutsideAdjacentBackticksSkipWithoutUndo() throws {
+    @Test func rawBodyAndOutsideAdjacentBackticksSkipWithoutUndo() async throws {
         // At 3, the single tick is body content between two-tick delimiters.
         // The final unmatched run has no raw AST span; both adjacent characters
         // around its last caret are ticks, so the outside-raw binding applies.
@@ -190,6 +236,7 @@ struct BacktickEditorTests {
 
         try type("`", harness)
         #expect(textView.string == original)
+        try await settle(textView, selection: NSRange(location: 4, length: 0), canUndo: false)
         #expect(carets(textView) == [4, outsideRun + 1])
         #expect(textView.undoManager?.canUndo == false)
     }
@@ -260,7 +307,7 @@ struct BacktickEditorTests {
         #expect(textView.selectedRange() == NSRange(location: 2, length: 0))
     }
 
-    @Test func declinedRawSelectionFallsBackToLiteralNotLegacyWrap() throws {
+    @Test func declinedRawSelectionFallsBackToLiteralNotLegacyWrap() async throws {
         let original = "before `code` after"
         let selection = NSRange(location: 8, length: 4)
         let harness = NativeEditorHarness(text: original)
@@ -270,8 +317,10 @@ struct BacktickEditorTests {
 
         try type("`", harness)
         #expect(textView.string == (original as NSString).replacingCharacters(in: selection, with: "`"))
+        try await settle(textView, selection: NSRange(location: 9, length: 0), canUndo: true)
         #expect(textView.selectedRange() == NSRange(location: 9, length: 0))
         textView.undoManager?.undo()
+        try await settle(textView, selection: selection, canUndo: false)
         #expect(textView.string == original)
         #expect(textView.selectedRange() == selection)
     }
@@ -288,17 +337,24 @@ struct BacktickEditorTests {
         #expect(textView.selectedRange() == NSRange(location: 2, length: 0))
     }
 
-    @Test func literalBacktickOutsideKeyboardContextStillUsesNativeInsertion() throws {
+    @Test func literalBacktickOutsideKeyboardContextStillUsesNativeInsertion() async throws {
         let harness = NativeEditorHarness(text: "hello")
         defer { harness.teardown() }
         let textView = try harness.focus()
         textView.setSelectedRange(NSRange(location: 1, length: 3))
-        textView.insertText("`", replacementRange: NSRange(location: 1, length: 3))
+        harness.event {
+            textView.insertText("`", replacementRange: NSRange(location: 1, length: 3))
+        }
+        try await settle(textView, selection: NSRange(location: 2, length: 0), canUndo: true)
         #expect(textView.string == "h`o")
         #expect(textView.selectedRange() == NSRange(location: 2, length: 0))
+        textView.undoManager?.undo()
+        try await settle(textView, selection: NSRange(location: 1, length: 3), canUndo: false)
+        #expect(textView.string == "hello")
+        #expect(textView.selectedRange() == NSRange(location: 1, length: 3))
     }
 
-    @Test func multiMarkedTextGuardPreservesLiteralPolicy() throws {
+    @Test func multiMarkedTextGuardPreservesLiteralPolicy() async throws {
         let harness = NativeEditorHarness(text: "one\ntwo")
         defer { harness.teardown() }
         let textView = try harness.focus()
@@ -315,11 +371,16 @@ struct BacktickEditorTests {
         })
         #expect(textView.string == before)
         #expect(textView.hasMarkedText())
+        try await settle(textView, canUndo: false)
         #expect(textView.undoManager?.canUndo == false)
     }
 
     @Test func oneHundredMixedNativeLinesRoundTripEveryRangeInOneUndo() throws {
-        let originals = (0..<100).map { "item \($0)" }
+        var originals = (0..<100).map { "item \($0)" }
+        // The terminal pair caret is after this space, at EOF. Every other
+        // caret follows ASCII word text and therefore stays literal by the
+        // exact pair-boundary guard.
+        originals[99] += " "
         let original = originals.joined(separator: "\n")
         let harness = NativeEditorHarness(text: original)
         defer { harness.teardown() }
