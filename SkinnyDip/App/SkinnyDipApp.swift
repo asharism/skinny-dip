@@ -197,6 +197,7 @@ struct SkinnyDipApp: App {
             GoToHeadingCommands()
             ViewCommands()
             UpdateCommands()
+            MarkdownQuickReferenceCommands()
         }
         #else
         DocumentGroup(newDocument: MarkdownDocument()) { file in
