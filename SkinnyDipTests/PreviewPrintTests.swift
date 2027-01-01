@@ -8,6 +8,7 @@ import MarkdownCore
 
 /// Print (⌘P): the off-screen Preview page, its paper style and its pagination.
 @MainActor
+@Suite(.serialized) // PDF printing uses process-wide AppKit print state.
 struct PreviewPrintTests {
     private static let longDocument = (1...120)
         .map { "## Section \($0)\n\nParagraph \($0) of the printed document." }
@@ -80,16 +81,14 @@ struct PreviewPrintTests {
             styleMask: [.titled], backing: .buffered, defer: false
         )
         defer { window.close() }
-        let done = PrintDone()
-        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
-            done.continuation = continuation
-            operation.runModal(
-                for: window,
-                delegate: done,
-                didRun: #selector(PrintDone.didRun(_:success:contextInfo:)),
-                contextInfo: nil
-            )
-        }
+        let done = PrintDone(printer: printer, operation: operation)
+        operation.runModal(
+            for: window,
+            delegate: done,
+            didRun: #selector(PrintDone.didRun(_:success:contextInfo:)),
+            contextInfo: nil
+        )
+        #expect(PrintWait.wait(for: done, seconds: 10))
         let data = try Data(contentsOf: url)
         return try #require(PDFDocument(data: data))
     }
@@ -225,13 +224,35 @@ extension Task where Success == Never, Failure == Never {
     }
 }
 
-/// AppKit calls `didRun` on its print thread, so this must not be main-actor isolated.
+/// A synchronous wrapper keeps AppKit's wait primitives out of an async context.
+private enum PrintWait {
+    static func wait(for done: PrintDone, seconds: TimeInterval) -> Bool {
+        let deadline = Date().addingTimeInterval(seconds)
+        while !done.completed && Date() < deadline {
+            // The test is main-actor isolated; AppKit's callback uses this run loop.
+            _ = CFRunLoopRunInMode(.defaultMode, 0.01, false)
+        }
+        return done.completed
+    }
+}
+
+/// AppKit can call back on its own thread, so access is locked and no Swift
+/// continuation crosses the WebKit/AppKit printing boundary.
 private final class PrintDone: NSObject, @unchecked Sendable {
-    var continuation: CheckedContinuation<Void, Never>?
+    private let lock = NSLock()
+    private var finished = false
+    private let printer: PreviewPrinter
+    // Retain the operation and its off-screen web view through AppKit's callback.
+    private let operation: NSPrintOperation
+    var completed: Bool { lock.withLock { finished } }
+
+    init(printer: PreviewPrinter, operation: NSPrintOperation) {
+        self.printer = printer
+        self.operation = operation
+    }
 
     @objc func didRun(_ operation: NSPrintOperation, success: Bool, contextInfo: UnsafeMutableRawPointer?) {
-        continuation?.resume()
-        continuation = nil
+        lock.withLock { finished = true }
     }
 }
 #endif
