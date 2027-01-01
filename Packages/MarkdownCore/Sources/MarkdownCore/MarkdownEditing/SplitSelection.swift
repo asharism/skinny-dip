@@ -42,10 +42,7 @@ extension MarkdownEditing {
         let merged = merged(fragments, primaryIndex: primaryFragment ?? fragments.count - 1)
         let next = EditorState(text: state.text, selections: merged.selections, primaryIndex: merged.primaryIndex)
         guard next.selections != state.selections || next.primaryIndex != state.primaryIndex else { return nil }
-        let spans = next.selections.map { selection in
-            TextEdit.Span(range: selection.lowerBound..<selection.lowerBound, replacement: "")
-        }
-        return TextEdit(spans: spans, selections: next.selections, primaryIndex: next.primaryIndex)
+        return TextEdit(spans: [], selections: next.selections, primaryIndex: next.primaryIndex)
     }
 
     private static func snappedCaret(_ offset: Int, in text: String) -> Int {

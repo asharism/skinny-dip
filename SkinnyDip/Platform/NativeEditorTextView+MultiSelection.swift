@@ -123,10 +123,16 @@ extension NativeEditorTextView {
         let merged = multiClampedSelections(snapshot.selections)
         let primary = merged.first(where: { $0.isPrimary }) ?? merged.last ?? (range: NSRange(location: 0, length: 0), isPrimary: true)
         let wasApplying = multiApplying
+        let wasOccurrenceApplying = occurrenceApplying
         multiApplying = true
+        // Atomic snapshot restoration is not a user selection outside the
+        // occurrence session. Real external edits invalidate that session in
+        // the coordinator after restoring this snapshot.
+        occurrenceApplying = true
         // A historical primary, not the first AppKit range, owns selection affinity.
         setSelectedRange(primary.range, affinity: snapshot.affinity, stillSelecting: false)
         multiExtras = merged.filter { !$0.isPrimary }.map(\.range)
+        occurrenceApplying = wasOccurrenceApplying
         multiApplying = wasApplying
         multiRefreshCarets()
         if !wasApplying {

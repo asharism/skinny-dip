@@ -38,7 +38,7 @@ struct SplitSelectionTests {
         #expect(apply(MarkdownEditing.splitSelectionIntoLines, fixture) == nil)
         let edit = try #require(MarkdownEditing.splitSelectionIntoLines(EditFixture.state("«one\ntwo»")))
         #expect(edit.isSelectionOnly)
-        #expect(edit.spans.allSatisfy { $0.range.isEmpty && $0.replacement.isEmpty })
+        #expect(edit.spans.isEmpty)
     }
 
     @Test func emptyCaretsAndPrimarySurviveTouchingDuplicateFragments() throws {

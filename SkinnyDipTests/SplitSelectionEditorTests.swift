@@ -21,7 +21,9 @@ struct SplitSelectionEditorTests {
 
         let harness = NativeEditorHarness(text: "zero one\ntwo\nthree four")
         defer { harness.teardown() }
-        _ = try harness.focus()
+        let editor = try harness.focus()
+        harness.hostWindow.makeKeyAndOrderFront(nil)
+        #expect(NSApp.keyWindow === harness.hostWindow)
         harness.textView.setSelectedRange(NSRange(location: 5, length: 14))
         harness.textView.setSelectedRanges(
             harness.textView.selectedRanges, affinity: .upstream, stillSelecting: false
@@ -128,17 +130,19 @@ struct SplitSelectionEditorTests {
         defer { editor.teardown() }
         let before = NativeEditorTextView.MultiSelectionSnapshot(
             selections: [
-                (NSRange(location: 4, length: 3), true),
+                (NSRange(location: 0, length: 7), true),
                 (NSRange(location: 11, length: 0), false),
             ],
             affinity: .upstream
         )
+        // The primary spans `one` and `two`; the extra caret is in `three`.
         // This existing native gateway supports an extra empty caret alongside
         // a nonempty primary. Compare its real AppKit/external state, not a model.
         editor.textView.multiRestoreAfterExternalReplacement(before)
         #expect(editor.textView.multiExtras == [NSRange(location: 11, length: 0)])
         editor.textView.skinnyDipSplitSelectionIntoLines(nil)
-        #expect(selections(editor.textView) == [[4, 3, 0], [11, 0, 1]])
+        #expect(selections(editor.textView) == [[0, 3, 0], [4, 3, 1], [11, 0, 0]])
+        #expect(editor.textView.splitSelectionHistory != nil)
         #expect(editor.textView.selectionAffinity == .upstream)
         editor.textView.skinnyDipUndoSelection(nil)
         #expect(editor.textView.multiSelections.map(\.range) == before.selections.map(\.range))
@@ -192,7 +196,9 @@ struct SplitSelectionEditorTests {
         defer { edited.teardown() }
         edited.textView.setSelectedRange(NSRange(location: 0, length: 7))
         edited.textView.skinnyDipSplitSelectionIntoLines(nil)
-        edited.textView.insertText("X", replacementRange: NSRange(location: NSNotFound, length: 0))
+        edited.event {
+            edited.textView.insertText("X", replacementRange: NSRange(location: NSNotFound, length: 0))
+        }
         edited.textView.skinnyDipUndoSelection(nil)
         #expect(edited.textView.string == "X\nX")
         #expect(edited.textView.undoManager?.canUndo == true)
@@ -207,10 +213,11 @@ struct SplitSelectionEditorTests {
         editor.setSelectedRange(NSRange(location: 0, length: 9))
         editor.skinnyDipSplitSelectionIntoLines(nil)
         typed.event { typed.press("z", [], keyCode: 6) }
-        #expect(editor.string == "zone\ntwo\nend")
+        // Existing Multi-Selection typing replaces/inserts at every caret.
+        #expect(editor.string == "z\nz\nznd")
         typed.press("u", [.command], keyCode: 32)
-        #expect(editor.string == "zone\ntwo\nend")
-        #expect(selections(editor) == [[4, 0, 1]])
+        #expect(editor.string == "z\nz\nznd")
+        #expect(selections(editor) == [[1, 0, 0], [3, 0, 0], [5, 0, 1]])
         #expect(editor.undoManager?.canUndo == true)
 
         let viewed = NativeEditorHarness(text: "one\ntwo")
@@ -228,6 +235,8 @@ struct SplitSelectionEditorTests {
         let harness = NativeEditorHarness(text: "cat cat cat")
         defer { harness.teardown() }
         let editor = try harness.focus()
+        harness.hostWindow.makeKeyAndOrderFront(nil)
+        #expect(NSApp.keyWindow === harness.hostWindow)
         editor.setSelectedRange(NSRange(location: 0, length: 0))
         harness.press("l", [.command, .shift], keyCode: 37)
         #expect(editor.occurrenceAdded.count == 3)
@@ -305,6 +314,8 @@ struct SplitSelectionEditorTests {
         let harness = NativeEditorHarness(text: text)
         defer { harness.teardown() }
         let editor = try harness.focus()
+        harness.hostWindow.makeKeyAndOrderFront(nil)
+        #expect(NSApp.keyWindow === harness.hostWindow)
         editor.setSelectedRange(NSRange(location: 0, length: text.utf16.count))
         editor.skinnyDipSplitSelectionIntoLines(nil)
         try #require(editor.splitSelectionHistory != nil)

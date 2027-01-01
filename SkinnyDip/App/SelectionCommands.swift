@@ -10,6 +10,8 @@ import SwiftUI
 ///
 /// Each item sends a selector down the responder chain, so it reaches the
 /// focused `NativeEditorTextView`; the matching rules are pure MarkdownCore.
+/// Split Selection into Lines is intentionally menu-only: it has no shortcut,
+/// and ⇧⌘L remains Select All Occurrences.
 struct SelectionCommands: Commands {
     var body: some Commands {
         CommandMenu(Self.menuTitle) {
