@@ -535,6 +535,9 @@ final class DriveExecutor {
         guard let top = main.items.first(where: { $0.title == menuTitle }), let submenu = top.submenu else {
             throw Failure("no menu \(menuTitle); have \(main.items.map(\.title))")
         }
+        // AppKit installs late SwiftUI command targets in applicationWillUpdate
+        // before validating a menu, rather than treating a transient nil target as unavailable.
+        NSApp.updateWindows()
         submenu.delegate?.menuNeedsUpdate?(submenu)
         submenu.update()
         guard let item = submenu.items.first(where: { $0.title == itemTitle }) else {
@@ -555,6 +558,7 @@ final class DriveExecutor {
             throw Failure("no menu \(menuTitle); have \(main.items.map(\.title))")
         }
         // SwiftUI applies a command's state when its menu is about to open.
+        NSApp.updateWindows()
         submenu.delegate?.menuNeedsUpdate?(submenu)
         submenu.update()
         guard let index = submenu.items.firstIndex(where: { $0.title == itemTitle }) else {

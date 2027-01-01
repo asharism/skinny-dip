@@ -7,6 +7,15 @@ import AppKit
 @MainActor
 final class NewTabFromClipboardMenuAdapter: NSObject, NSMenuItemValidation {
     static let shared = NewTabFromClipboardMenuAdapter()
+    private let pasteboard: NSPasteboard
+    private let window: NSWindow?
+
+    /// Production reads general and resolves the front document. Tests may explicitly
+    /// bind their native target to a private board and hosted window without activation.
+    init(pasteboard: NSPasteboard = .general, window: NSWindow? = nil) {
+        self.pasteboard = pasteboard
+        self.window = window
+    }
 
     func installIfPresent() {
         guard let file = NSApp.mainMenu?.items.first(where: { $0.title == "File" })?.submenu else { return }
@@ -22,11 +31,11 @@ final class NewTabFromClipboardMenuAdapter: NSObject, NSMenuItemValidation {
     }
 
     func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
-        Self.validate(menuItem)
+        Self.validate(menuItem, pasteboard: pasteboard)
     }
 
     @objc private func newTabFromClipboard(_ sender: NSMenuItem) {
-        NewTabFromClipboardCommand.perform()
+        NewTabFromClipboardCommand.perform(pasteboard: pasteboard, in: window ?? DocumentTabs.frontDocumentTab())
     }
 }
 #endif

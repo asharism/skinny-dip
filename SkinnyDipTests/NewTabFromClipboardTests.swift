@@ -76,6 +76,72 @@ struct NewTabFromClipboardTests {
         #expect(snapshot(pasteboard) == before)
     }
 
+    @Test func applicationUpdateInstallsAndValidatesTheActualFileTarget() throws {
+        let file = try #require(NSApp.mainMenu?.items.first { $0.title == "File" }?.submenu)
+        let item = try #require(file.items.first { $0.title == NewTabFromClipboardCommand.title })
+        let savedTarget = item.target
+        let savedAction = item.action
+        let savedEnabled = item.isEnabled
+        defer {
+            item.target = savedTarget
+            item.action = savedAction
+            item.isEnabled = savedEnabled
+        }
+        // Model the late SwiftUI Commands assembly seen before applicationWillUpdate.
+        item.target = nil
+        item.isEnabled = false
+
+        NSApp.updateWindows()
+        file.delegate?.menuNeedsUpdate?(file)
+        file.update()
+
+        let adapter = NewTabFromClipboardMenuAdapter.shared
+        #expect(item.target === adapter, "The real application-update lifecycle must install the native target")
+        #expect(item.action == Selector(("newTabFromClipboard:")))
+        // Read-only comparison: this lifecycle test does not mutate the global board.
+        #expect(item.isEnabled == NewTabFromClipboardMenuAdapter.validate(item))
+    }
+
+    @Test func installedFileActionUsesThePrivateClipboardForItsAdjacentDocument() async throws {
+        let original = try await makeHostedDocument(text: "Original *document*\n", selected: NSRange(location: 0, length: 8))
+        let group = try #require(original.window.tabGroup)
+        group.selectedWindow = original.window
+        let file = try #require(NSApp.mainMenu?.items.first { $0.title == "File" }?.submenu)
+        let item = try #require(file.items.first { $0.title == NewTabFromClipboardCommand.title })
+        let savedTarget = item.target
+        let savedAction = item.action
+        let savedEnabled = item.isEnabled
+        let pasteboard = privatePasteboard()
+        let adapter = NewTabFromClipboardMenuAdapter(pasteboard: pasteboard, window: original.window)
+        defer {
+            item.target = savedTarget
+            item.action = savedAction
+            item.isEnabled = savedEnabled
+            pasteboard.clearContents()
+            pasteboard.releaseGlobally()
+        }
+        try set(pasteboard, flavors: [.skinnyDipMarkdown: Data("# Imported\n\n- first\n- second\n".utf8)])
+        let before = snapshot(pasteboard)
+        item.target = adapter // Board injection only; not an application-lifecycle claim.
+        item.action = Selector(("newTabFromClipboard:"))
+        item.isEnabled = false
+        file.update()
+
+        #expect(item.isEnabled)
+        #expect(item.target === adapter)
+        let action = try #require(item.action)
+        #expect(NSApp.sendAction(action, to: item.target, from: item))
+        for _ in 0..<40 where hostedEditor(in: group.windows.first { $0 !== original.window }) == nil {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        let newWindow = try #require(group.windows.first { $0 !== original.window })
+        #expect(hostedEditor(in: newWindow)?.string == "# Imported\n\n- first\n- second\n")
+        #expect(group.selectedWindow === newWindow)
+        #expect(original.editor.string == "Original *document*\n")
+        #expect(original.editor.selectedRange() == NSRange(location: 0, length: 8))
+        #expect(snapshot(pasteboard) == before)
+    }
+
     @Test func fileMenuHasOnlyTheIntendedMenuCommand() throws {
         let file = try #require(NSApp.mainMenu?.items.first { $0.title == "File" }?.submenu)
         let item = try #require(file.items.first { $0.title == NewTabFromClipboardCommand.title })
