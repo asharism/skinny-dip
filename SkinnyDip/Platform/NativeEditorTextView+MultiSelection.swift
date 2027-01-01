@@ -48,8 +48,14 @@ extension NativeEditorTextView {
     /// leave extras past the end after an external edit; spans must be
     /// disjoint and in bounds before they are applied.
     var multiSanitizedSelections: [(range: NSRange, isPrimary: Bool)] {
+        multiClampedSelections(multiSelections)
+    }
+
+    /// Clamp candidate ranges to the current text, retaining primary status
+    /// through the same merge rules as a Multi-Selection edit.
+    func multiClampedSelections(_ selections: [(range: NSRange, isPrimary: Bool)]) -> [(range: NSRange, isPrimary: Bool)] {
         let length = (string as NSString).length
-        let clamped = multiSelections.map { sel -> (range: NSRange, isPrimary: Bool) in
+        let clamped = selections.map { sel -> (range: NSRange, isPrimary: Bool) in
             let loc = min(max(sel.range.location, 0), length)
             let end = min(max(NSMaxRange(sel.range), loc), length)
             return (NSRange(location: loc, length: end - loc), sel.isPrimary)
@@ -83,6 +89,46 @@ extension NativeEditorTextView {
         multiApplying = wasApplying
         multiRefreshCarets()
         // The apply suppressed selection notifications; sync the bindings now.
+        if !wasApplying {
+            editorCoordinator?.textViewDidChangeSelection(Notification(name: NSTextView.didChangeSelectionNotification, object: self))
+        }
+    }
+
+    /// AppKit cannot restore an arbitrary primary among several nonempty ranges:
+    /// `setSelectedRanges` picks their first range. Keep the requested primary
+    /// in `selectedRange`; `multiExtras` and `drawBackground` already support
+    /// nonempty spans. A historical primary therefore wins over range order.
+    struct MultiSelectionSnapshot {
+        var selections: [(range: NSRange, isPrimary: Bool)]
+        var affinity: NSSelectionAffinity
+
+        func mapped(toUTF16Length length: Int) -> Self {
+            let clamped = selections.map { selection -> (range: NSRange, isPrimary: Bool) in
+                let start = min(max(selection.range.location, 0), length)
+                let end = min(max(NSMaxRange(selection.range), start), length)
+                return (NSRange(location: start, length: end - start), selection.isPrimary)
+            }
+            return Self(selections: clamped, affinity: affinity)
+        }
+    }
+
+    var multiSelectionSnapshot: MultiSelectionSnapshot {
+        MultiSelectionSnapshot(selections: multiSanitizedSelections, affinity: selectionAffinity)
+    }
+
+    /// An external document replacement has no unique textual diff. Preserve each
+    /// old UTF-16 offset, clamp it to the nearest valid boundary in the new text,
+    /// and apply the established touch/overlap merge. No content-based guessing.
+    func multiRestoreAfterExternalReplacement(_ snapshot: MultiSelectionSnapshot) {
+        let merged = multiClampedSelections(snapshot.selections)
+        let primary = merged.first(where: { $0.isPrimary }) ?? merged.last ?? (range: NSRange(location: 0, length: 0), isPrimary: true)
+        let wasApplying = multiApplying
+        multiApplying = true
+        // A historical primary, not the first AppKit range, owns selection affinity.
+        setSelectedRange(primary.range, affinity: snapshot.affinity, stillSelecting: false)
+        multiExtras = merged.filter { !$0.isPrimary }.map(\.range)
+        multiApplying = wasApplying
+        multiRefreshCarets()
         if !wasApplying {
             editorCoordinator?.textViewDidChangeSelection(Notification(name: NSTextView.didChangeSelectionNotification, object: self))
         }

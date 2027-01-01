@@ -175,9 +175,9 @@ struct ContentView: View {
             guard let window else { return }
             ScratchSession.shared.duplicate(window: window)
         }
-        .onReceive(NotificationCenter.default.publisher(for: .printDocument)) { _ in
-            // Every Tab's view hears this; only the front document window prints.
-            guard let window, window === (NSApp.keyWindow ?? NSApp.mainWindow) else { return }
+        .onReceive(NotificationCenter.default.publisher(for: .printDocument)) { note in
+            // Only the document window targeted by the File command may print.
+            guard let window, window === NSApp.keyWindow, note.object as? NSWindow === window else { return }
             PreviewPrinter.print(
                 markdown: document.source,
                 options: renderOptions,
@@ -276,6 +276,7 @@ struct ContentView: View {
         } footer: {
             editorFooter
         }
+        .pasteFailureFeedback(documentID: documentID)
     }
 
     private var previewCard: some View {

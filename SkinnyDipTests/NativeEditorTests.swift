@@ -30,6 +30,269 @@ struct NativeEditorTests {
         #expect(harness.textView.string == "Hello world")
     }
 
+    /// Restore/reload keeps affinity at each old offset. Extra carets are not
+    /// in AppKit's selectedRanges, but are still part of the user's selection.
+    @Test func externalReplacementKeepsSelectionStructure() {
+        let harness = NativeEditorHarness(text: "one two three four five")
+        defer { harness.teardown() }
+        harness.textView.setSelectedRange(NSRange(location: 15, length: 4))
+        harness.textView.multiExtras = [4, 8].map { NSRange(location: $0, length: 0) }
+
+        harness.model.text = "one two replacement four five"
+        harness.event { harness.update() }
+
+        #expect(harness.textView.multiSelections.map { [$0.range.location, $0.range.length, $0.isPrimary ? 1 : 0] } == [
+            [4, 0, 0], [8, 0, 0], [15, 4, 1],
+        ])
+        #expect(harness.controller.selectionCount == 3)
+    }
+
+    @Test func externalReplacementClampsAndMergesSelectionsAtTheNewEnd() {
+        let harness = NativeEditorHarness(text: "one two three four five")
+        defer { harness.teardown() }
+        harness.textView.setSelectedRanges([
+            NSValue(range: NSRange(location: 4, length: 3)),
+            NSValue(range: NSRange(location: 15, length: 4)),
+        ], affinity: .downstream, stillSelecting: false)
+        harness.textView.multiBreakTyping()
+
+        harness.model.text = "short"
+        harness.event { harness.update() }
+
+        // Both ends clamp to five; touching ranges merge and retain primary status.
+        #expect(harness.textView.multiSelections.map { [$0.range.location, $0.range.length, $0.isPrimary ? 1 : 0] } == [[4, 1, 1]])
+    }
+
+    @Test func externalReplacementPreservesAppKitMultipleRanges() {
+        let harness = NativeEditorHarness(text: "one two three four five")
+        defer { harness.teardown() }
+        harness.textView.setSelectedRanges([
+            NSValue(range: NSRange(location: 0, length: 3)),
+            NSValue(range: NSRange(location: 4, length: 3)),
+            NSValue(range: NSRange(location: 15, length: 4)),
+        ], affinity: .downstream, stillSelecting: false)
+        harness.textView.multiBreakTyping()
+
+        harness.model.text = "prefix one two three four five"
+        harness.event { harness.update() }
+
+        #expect(harness.textView.multiSelections.map { [$0.range.location, $0.range.length, $0.isPrimary ? 1 : 0] } == [
+            [0, 3, 1], [4, 3, 0], [15, 4, 0],
+        ])
+    }
+
+    @Test func externalReplacementUndoRedoUseTheCurrentTextSize() throws {
+        let harness = NativeEditorHarness(text: "old text")
+        defer { harness.teardown() }
+        harness.model.text = "new external text"
+        harness.event { harness.update(); harness.display() }
+        harness.themeVars["--editor-font-size"] = "26.0px"
+        harness.themeVars["--zoom"] = "2.0"
+        harness.update()
+        let font = NativeEditorTheme(vars: harness.themeVars).font
+        harness.textView.undoManager?.undo()
+        #expect(harness.model.text == "old text")
+        #expect(harness.textView.textStorage?.attribute(.font, at: 0, effectiveRange: nil) as? NSFont == font)
+        harness.textView.undoManager?.redo()
+        #expect(harness.model.text == "new external text")
+        #expect(harness.textView.textStorage?.attribute(.font, at: 0, effectiveRange: nil) as? NSFont == font)
+    }
+
+    @Test func externalReplacementViewportSurvivesUndoRedoAndClampsWhenShortened() throws {
+        let oldText = String(repeating: "one two three four five\n", count: 70)
+        let harness = NativeEditorHarness(text: oldText)
+        defer { harness.teardown() }
+        let scroll = try #require(harness.scrollView)
+        harness.textView.setSelectedRange(NSRange(location: 0, length: 0))
+        harness.textView.sizeToFit()
+        harness.event { scroll.contentView.scroll(to: NSPoint(x: 0, y: 200)) }
+        let original = scroll.contentView.bounds.origin
+        #expect(original.y > 0)
+
+        harness.model.text += "More content"
+        harness.event { harness.update(); harness.display() }
+        #expect(scroll.contentView.bounds.origin == original)
+        harness.model.text = "short"
+        harness.event { harness.update(); harness.display() }
+        #expect(scroll.contentView.bounds.origin.y == 0)
+        harness.textView.undoManager?.undo()
+        #expect(scroll.contentView.bounds.origin == original)
+        harness.textView.undoManager?.redo()
+        #expect(scroll.contentView.bounds.origin.y == 0)
+    }
+
+    @Test func externalReplacementDoesNotRevealOffscreenPrimary() {
+        let harness = NativeEditorHarness(text: String(repeating: "one two three four five\n", count: 70))
+        defer { harness.teardown() }
+        let scroll = try! #require(harness.scrollView)
+        let offset = (harness.model.text as NSString).length - 4
+        harness.textView.setSelectedRange(NSRange(location: offset, length: 4))
+        harness.textView.multiBreakTyping()
+        harness.textView.sizeToFit()
+        harness.event { harness.textView.scrollRangeToVisible(NSRange(location: offset, length: 4)) }
+        #expect(scroll.contentView.bounds.origin.y > 0)
+        harness.event { scroll.contentView.scroll(to: .zero) }
+        #expect(scroll.contentView.bounds.origin.y == 0)
+
+        harness.model.text += "External replacement"
+        harness.event { harness.update(); harness.display() }
+
+        #expect(harness.textView.selectedRange == NSRange(location: offset, length: 4))
+        // An off-screen selection must not pull the viewport to its location.
+        #expect(scroll.contentView.bounds.origin.y == 0)
+    }
+
+    @Test func externalReplacementNoOpPreservesMultipleRangesExactly() {
+        let harness = NativeEditorHarness(text: "one two three four five")
+        defer { harness.teardown() }
+        harness.textView.setSelectedRange(NSRange(location: 2, length: 2), affinity: .upstream, stillSelecting: false)
+        harness.textView.multiExtras = [NSRange(location: 7, length: 0), NSRange(location: 16, length: 0)]
+        harness.model.text = "one two three four five"
+        harness.update()
+        #expect(harness.textView.multiSelections.map { [$0.range.location, $0.range.length, $0.isPrimary ? 1 : 0] } == [[2, 2, 1], [7, 0, 0], [16, 0, 0]])
+        #expect(harness.textView.selectionAffinity == .upstream)
+        #expect(harness.textView.undoManager?.canUndo == false)
+    }
+
+    @Test func equalReplaceAllAtCoordinatorMismatchDoesNotMutateOrRegisterUndo() {
+        let harness = NativeEditorHarness(text: "ONE TWO THREE FOUR FIVE")
+        defer { harness.teardown() }
+        harness.textView.multiApplying = true
+        harness.textView.setSelectedRange(NSRange(location: 2, length: 2), affinity: .upstream, stillSelecting: false)
+        harness.textView.multiExtras = [NSRange(location: 7, length: 0), NSRange(location: 16, length: 0)]
+        harness.textView.multiBreakTyping()
+        harness.textView.multiApplying = false
+        let before = harness.textView.multiSelections.map { [$0.range.location, $0.range.length, $0.isPrimary ? 1 : 0] }
+        // The binding and view agree, but SwiftUI has a marker from an earlier
+        // document version. This genuinely reaches replaceAll's equality guard.
+        harness.coordinator.markBindingStaleForTesting()
+        harness.update()
+        #expect(harness.textView.multiSelections.map { [$0.range.location, $0.range.length, $0.isPrimary ? 1 : 0] } == before)
+        #expect(harness.textView.selectionAffinity == .upstream)
+        #expect(harness.textView.undoManager?.canUndo == false)
+    }
+
+    @Test func externalReplacementUndoRedoRestoreTheCompleteSelectionAndTypeInOldText() {
+        let harness = NativeEditorHarness(text: "zero one two three four")
+        defer { harness.teardown() }
+        harness.textView.multiApplying = true
+        harness.textView.setSelectedRange(NSRange(location: 3, length: 2), affinity: .downstream, stillSelecting: false)
+        harness.textView.multiExtras = [NSRange(location: 9, length: 0), NSRange(location: 0, length: 0)]
+        harness.textView.multiApplying = false
+        let before = harness.textView.multiSelections
+        #expect(before.map(\.isPrimary) == [false, true, false])
+        harness.model.text = "replaced"
+        harness.event { harness.update() }
+        let after = harness.textView.multiSelections
+        #expect(after.map { [$0.range.location, $0.range.length, $0.isPrimary ? 1 : 0] } == [[0, 0, 0], [3, 2, 1], [8, 0, 0]], "Mapped selections: \(after); primary \(harness.textView.selectedRange())")
+        #expect(harness.textView.selectedRange() == NSRange(location: 3, length: 2))
+
+        harness.textView.undoManager?.undo()
+        #expect(harness.textView.string == "zero one two three four")
+        #expect(harness.model.text == "zero one two three four")
+        #expect(harness.textView.multiSelections.map { [$0.range.location, $0.range.length, $0.isPrimary ? 1 : 0] } ==
+                before.map { [$0.range.location, $0.range.length, $0.isPrimary ? 1 : 0] })
+        #expect(harness.textView.selectedRange() == NSRange(location: 3, length: 2))
+
+        // A direct AppKit undo must synchronize the document model; update
+        // cannot mistake the inverse edit for another external replacement.
+        harness.update()
+        #expect(harness.model.text == "zero one two three four")
+        #expect(harness.textView.string == "zero one two three four")
+        harness.textView.undoManager?.redo()
+        #expect(harness.textView.string == "replaced")
+        #expect(harness.model.text == "replaced")
+        harness.update()
+        #expect(harness.textView.string == "replaced")
+        #expect(harness.model.text == "replaced")
+        #expect(harness.textView.multiSelections.map { [$0.range.location, $0.range.length, $0.isPrimary ? 1 : 0] } ==
+                after.map { [$0.range.location, $0.range.length, $0.isPrimary ? 1 : 0] })
+
+        harness.textView.undoManager?.undo()
+        #expect(harness.textView.string == "zero one two three four")
+        harness.event { harness.textView.insertText("X", replacementRange: harness.textView.selectedRange()) }
+        #expect(harness.textView.string == "XzerXone Xtwo three four")
+        #expect(harness.textView.selectedRange().length == 0)
+        #expect(harness.textView.multiSelections.map(\.range) == [
+            NSRange(location: 1, length: 0), NSRange(location: 5, length: 0), NSRange(location: 10, length: 0),
+        ])
+    }
+
+    @Test func refusedExternalReplacementLeavesTextSelectionAndUndoAlone() {
+        let harness = NativeEditorHarness(text: "abc")
+        defer { harness.teardown() }
+        harness.textView.setSelectedRange(NSRange(location: 1, length: 1))
+        harness.coordinator.acceptsExternalReplacement = false
+        harness.model.text = "replacement"
+        harness.update()
+        #expect(harness.textView.string == "abc")
+        #expect(harness.textView.selectedRange() == NSRange(location: 1, length: 1))
+        #expect(harness.textView.undoManager?.canUndo == false)
+        // A refusal must not claim the new binding was already committed.
+        harness.coordinator.acceptsExternalReplacement = true
+        harness.event { harness.update() }
+        #expect(harness.textView.string == "replacement")
+        #expect(harness.textView.undoManager?.canUndo == true)
+    }
+
+    @Test func externalReplacementAffinitySurvivesUndoRedoAndLaterExtension() {
+        for affinity in [NSSelectionAffinity.upstream, .downstream] {
+            let harness = NativeEditorHarness(text: "alpha\nbeta\ngamma")
+            defer { harness.teardown() }
+            harness.textView.setSelectedRange(NSRange(location: 5, length: 1), affinity: affinity, stillSelecting: false)
+            #expect(harness.textView.selectionAffinity == affinity)
+            harness.model.text = "alpha\nbeta\ngamma plus"
+            harness.event { harness.update() }
+            #expect(harness.textView.selectionAffinity == affinity)
+            harness.textView.undoManager?.undo()
+            #expect(harness.textView.selectionAffinity == affinity)
+            harness.textView.undoManager?.redo()
+            #expect(harness.textView.selectionAffinity == affinity)
+            // Native key binding is covered elsewhere. AppKit ignores this
+            // synthetic Shift-arrow in the non-key test-host window; restoration
+            // must nevertheless keep the primary range and affinity above.
+            #expect(harness.textView.selectedRange() == NSRange(location: 5, length: 1))
+            #expect(harness.textView.selectionAffinity == affinity)
+        }
+    }
+
+    @Test func externalReplacementInvalidatesOccurrenceOffsets() throws {
+        let harness = NativeEditorHarness(text: "cat cat")
+        defer { harness.teardown() }
+        _ = try harness.focus()
+        let textView = harness.textView!
+        textView.setSelectedRange(NSRange(location: 0, length: 0))
+        harness.press("d", .command, keyCode: 2)
+        #expect(textView.occurrenceTerm == "cat")
+        harness.press("d", .command, keyCode: 2)
+        #expect(textView.occurrenceAdded == [NSRange(location: 0, length: 3), NSRange(location: 4, length: 3)])
+
+        harness.model.text = "cat cat cat"
+        harness.update()
+        #expect(textView.occurrenceTerm == nil)
+        #expect(textView.occurrenceAdded.isEmpty)
+        harness.press("d", .command, keyCode: 2)
+        #expect(textView.selectedRanges.map(\.rangeValue) == [NSRange(location: 0, length: 3), NSRange(location: 4, length: 3)])
+        #expect(textView.occurrenceAdded.last == NSRange(location: 4, length: 3))
+    }
+
+    @Test func externalReplacementPreservesARequestedNonFirstPrimary() {
+        let harness = NativeEditorHarness(text: "zero one two three four")
+        defer { harness.teardown() }
+        harness.textView.multiApplying = true
+        harness.textView.setSelectedRange(NSRange(location: 15, length: 5), affinity: .downstream, stillSelecting: false)
+        // A requested primary need not be AppKit's first nonempty range.
+        harness.textView.multiExtras = [NSRange(location: 5, length: 3), NSRange(location: 15, length: 0)]
+        harness.textView.multiApplying = false
+        #expect(harness.textView.selectedRange() == NSRange(location: 15, length: 5))
+
+        harness.model.text = "zero one two three four again"
+        harness.event { harness.update() }
+        #expect(harness.textView.selectedRange() == NSRange(location: 15, length: 5))
+        #expect(harness.textView.multiSelections.map { [$0.range.location, $0.range.length, $0.isPrimary ? 1 : 0] } == [[5, 3, 0], [15, 5, 1]])
+        #expect(harness.textView.multiSanitizedSelections.map(\.range) == [NSRange(location: 5, length: 3), NSRange(location: 15, length: 5)])
+    }
+
     @Test func selectionUTF16AroundEmoji() {
         let harness = NativeEditorHarness(text: "a👋🏽b\r\nc")
         defer { harness.teardown() }
@@ -412,6 +675,24 @@ struct NativeEditorTests {
         #expect(harness.controller.viewport == before)
     }
 
+    @Test func clipViewScrollDuringReflowSupersedesPendingRestoration() async throws {
+        let text = (1...200).map {
+            "Paragraph \($0): The reading place must remain stable when the window size changes and long text wraps differently."
+        }.joined(separator: "\n\n")
+        let harness = NativeEditorHarness(text: text)
+        defer { harness.teardown() }
+        harness.coordinator.scrollToLine(200)
+        try await harness.waitForController { $0.viewport.topLine == 200 }
+        harness.textView.window?.setContentSize(NSSize(width: 240, height: 300))
+        let scroll = try #require(harness.scrollView)
+        harness.event { scroll.contentView.scroll(to: NSPoint(x: 0, y: 140)) }
+        harness.display()
+        try await harness.waitForController { $0.viewport.topLine < 200 }
+        try await Task.sleep(for: .milliseconds(100))
+        #expect(harness.coordinator.currentViewport()?.topLine != 200)
+        #expect(harness.controller.viewport.topLine == harness.coordinator.currentViewport()?.topLine)
+    }
+
     @Test func deliberateScrollDuringReflowSupersedesPendingRestoration() async throws {
         let text = (1...200).map {
             "Paragraph \($0): The reading place must remain stable when the window size changes and long text wraps differently."
@@ -712,6 +993,7 @@ final class NativeEditorHarness {
     let controller = EditorController()
     var themeVars: [String: String]
     private(set) var coordinator: NativeEditorView.Coordinator!
+    private(set) var scrollView: NSScrollView?
     private(set) var textView: NativeEditorTextView!
     private var window: NSWindow?
 
@@ -741,6 +1023,7 @@ final class NativeEditorHarness {
         scrollView.frame = window.contentView!.bounds
         scrollView.autoresizingMask = [.width, .height]
         window.contentView!.addSubview(scrollView)
+        self.scrollView = scrollView
         self.window = window
         textView = coordinator.textView
         textView.undoManager?.groupsByEvent = false

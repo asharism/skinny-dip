@@ -48,6 +48,7 @@ enum CopyFeedback {
 
 extension Notification.Name {
     static let skinnyDipDidCopy = Notification.Name("skinnyDipDidCopy")
+    static let skinnyDipPasteFailed = Notification.Name("skinnyDipPasteFailed")
 }
 
 struct CopySplitButton: View {
