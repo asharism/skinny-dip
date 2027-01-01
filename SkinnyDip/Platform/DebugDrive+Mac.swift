@@ -1,5 +1,6 @@
 #if os(macOS) && DEBUG
 import AppKit
+import MarkdownCore
 
 /// Debug builds only: the in-app drive script. Synthetic keyboard input and menu clicks from
 /// outside the process never reach the editor, so an agent hands the app a JSON list of steps
@@ -223,6 +224,10 @@ final class DriveExecutor {
             window.makeKeyAndOrderFront(nil)
             guard let preview = Self.findPreview(in: window) else { throw Failure("no Preview in the window (hidden?)") }
             guard window.makeFirstResponder(preview) else { throw Failure("Preview refused first responder") }
+        case "togglePreview":
+            let window = try editor().window
+            NotificationCenter.default.post(name: .togglePreview, object: window)
+            try await Task.sleep(for: .milliseconds(300))
         case "togglePreviewZoom":
             let window = try editor().window
             NotificationCenter.default.post(name: .togglePreviewZoom, object: window)
@@ -242,6 +247,24 @@ final class DriveExecutor {
             try await Task.sleep(for: .milliseconds(100))
             let width = Self.findEditorWidth(in: window)
             record.note = "clicked; editor width \(width)"
+        case "previewTaskSemantics":
+            let window = try editor().window
+            guard let preview = Self.findPreview(in: window) as? PreviewWebView else { throw Failure("no Preview in the window (hidden?)") }
+            guard let json = try await preview.callAsyncJavaScript(
+                "return JSON.stringify([...document.querySelectorAll('[data-task-line]')].map(box => ({line: Number(box.dataset.taskLine), role: box.getAttribute('role'), checked: box.getAttribute('aria-checked'), focused: document.activeElement === box})))",
+                contentWorld: .page
+            ) as? String else { throw Failure("could not read Preview Tasks") }
+            record.note = json
+        case "spaceTask":
+            let window = try editor().window
+            guard let preview = Self.findPreview(in: window) as? PreviewWebView else { throw Failure("no Preview in the window (hidden?)") }
+            guard let line = step.line else { throw Failure("spaceTask needs `line`") }
+            let found = try await preview.callAsyncJavaScript(
+                "const box = document.querySelector(`[data-task-line=\"${line}\"]`); if (!box) return false; box.focus(); const down = new KeyboardEvent('keydown', {key: ' ', code: 'Space', bubbles: true, cancelable: true}); if (box.dispatchEvent(down)) return false; const up = new KeyboardEvent('keyup', {key: ' ', code: 'Space', bubbles: true, cancelable: true}); box.dispatchEvent(up); return true;",
+                arguments: ["line": line], contentWorld: .page
+            ) as? Bool
+            guard found == true else { throw Failure("Space did not reach a Preview Task") }
+            try await Task.sleep(for: .milliseconds(200))
         case "previewHTML":
             let window = try editor().window
             guard let preview = Self.findPreview(in: window) as? PreviewWebView else { throw Failure("no Preview in the window (hidden?)") }
@@ -253,6 +276,16 @@ final class DriveExecutor {
             try focusEditor()
             guard let menu = step.menu, let item = step.item else { throw Failure("menu needs `menu` and `item`") }
             record.note = try performMenu(menu, item)
+        case "copyRich":
+            let textView = try editor().textView
+            let (markdown, selection) = textView.copySource()
+            let expected = CopyAsMarkdown.text(for: markdown, selection: selection)
+            textView.skinnyDipCopyRichText(nil)
+            try await Task.sleep(for: .milliseconds(100))
+            record.note = "editor rich copy: correct Markdown and HTML"
+            guard NSPasteboard.general.string(forType: .string) == expected,
+                  NSPasteboard.general.data(forType: .html) != nil
+            else { throw Failure("rich editor command did not write the expected Markdown and HTML") }
         case "key":
             try focusEditor()
             guard let key = step.key else { throw Failure("key needs `key`") }
