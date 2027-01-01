@@ -110,7 +110,11 @@ extension NativeEditorTextView {
                 let end = min(max(NSMaxRange(selection.range), start), length)
                 return (NSRange(location: start, length: end - start), selection.isPrimary)
             }
-            return Self(selections: clamped, affinity: affinity, usesNativeRanges: usesNativeRanges)
+            return Self(
+                selections: clamped,
+                affinity: affinity,
+                usesNativeRanges: usesNativeRanges
+            )
         }
     }
 
@@ -221,14 +225,12 @@ extension NativeEditorTextView {
         coalesce: Bool = false,
         skipPrimaryAffinity: Bool = false,
         usesNativeRanges: Bool? = nil,
-        redo: MultiSelectionSnapshot? = nil
+        redo: MultiSelectionSnapshot? = nil,
+        afterSnapshot: MultiSelectionSnapshot? = nil
     ) {
         let before = multiSelectionSnapshot
-        let nativeRanges = usesNativeRanges ?? before.usesNativeRanges
-        let destination = MultiSelectionSnapshot(
-            selections: after,
-            affinity: before.affinity,
-            usesNativeRanges: nativeRanges
+        let destination = afterSnapshot ?? MultiSelectionSnapshot(
+            selections: after, affinity: before.affinity, usesNativeRanges: usesNativeRanges ?? before.usesNativeRanges
         )
         // Empty deletions in TextEdit are selection markers, not text changes.
         // Do not call shouldChangeText/didChangeText or register an undo step.
@@ -270,6 +272,9 @@ extension NativeEditorTextView {
         // Acceptance, rather than a textual difference, determines the edit.
         // A veto must not even move the caret; a Source-identical replacement
         // is still accepted and has its exact selection history.
+        // Only this direct invocation may leave a moved caret's affinity to
+        // AppKit. An inverse receives its default false and restores the exact
+        // recorded snapshot rather than inheriting the originating flag.
         multiRestoreSelections(changed ? destination : before, skipPrimaryAffinity: skipPrimaryAffinity)
         if !coalesce { breakUndoCoalescing() }
         editorCoordinator?.multiSuppressAppKitUndo = false
@@ -284,15 +289,17 @@ extension NativeEditorTextView {
             inverse.append(MultiSpan(range: NSRange(location: span.range.location + delta, length: length), replacement: old))
             delta += length - span.range.length
         }
+        // An inverse alternates its two recorded endpoints. In particular,
+        // Redo is not a request to Undo back into its own post-edit state.
+        // The snapshot also owns primary affinity and AppKit-range provenance;
+        // neither may be reconstructed from whichever caret invoked history.
+        let undoTarget = redo ?? before
         undoManager?.registerUndo(withTarget: self) {
             $0.multiApply(
                 inverse,
-                after: redo?.selections ?? before.selections,
-                skipPrimaryAffinity: skipPrimaryAffinity,
-                usesNativeRanges: redo?.usesNativeRanges ?? before.usesNativeRanges,
-                // The state this edit was registered to produce, not the
-                // possibly-skipped selection at the moment Undo was invoked.
-                redo: redo ?? destination
+                after: undoTarget.selections,
+                redo: destination,
+                afterSnapshot: undoTarget
             )
         }
     }

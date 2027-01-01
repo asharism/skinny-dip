@@ -50,6 +50,14 @@ struct BacktickEditorTests {
         textView.undoManager?.redo()
         #expect(textView.string == "before `_word_` after")
         #expect(textView.selectedRange() == NSRange(location: 8, length: 6))
+        textView.undoManager?.undo()
+        #expect(textView.string == "before _word_ after")
+        #expect(textView.selectedRange() == original)
+        #expect(textView.selectionAffinity == affinity)
+        textView.undoManager?.redo()
+        #expect(textView.string == "before `_word_` after")
+        #expect(textView.selectedRange() == NSRange(location: 8, length: 6))
+        #expect(textView.selectionAffinity == affinity)
         try await harness.waitForBinding { $0.text == textView.string }
     }
 
@@ -77,6 +85,15 @@ struct BacktickEditorTests {
         #expect(textView.undoManager?.canUndo == true)
         #expect(textView.string == " ``")
         #expect(textView.selectedRange() == NSRange(location: 2, length: 0))
+
+        #expect(textView.selectionAffinity == affinity)
+        #expect(textView.selectedRanges.map(\.rangeValue) == [NSRange(location: 2, length: 0)])
+        textView.undoManager?.undo()
+        #expect(textView.string == " ")
+        #expect(textView.selectedRange() == NSRange(location: 1, length: 0))
+        #expect(textView.selectionAffinity == affinity)
+        #expect(textView.selectedRanges.map(\.rangeValue) == [NSRange(location: 1, length: 0)])
+        #expect(textView.undoManager?.canUndo == false)
 
         harness.event { textView.deleteBackward(nil) }
         #expect(textView.string == " ")
@@ -155,7 +172,22 @@ struct BacktickEditorTests {
         #expect(textView.selectedRanges.map(\.rangeValue) == ranges)
         #expect(textView.multiSelections.map(\.isPrimary) == [true, false])
         textView.undoManager?.redo()
+        #expect(textView.string == original)
         #expect(textView.selectedRanges.map(\.rangeValue) == expectedRanges)
+        #expect(textView.multiSelections.map(\.isPrimary) == [true, false])
+        #expect(textView.multiExtras.isEmpty)
+        textView.undoManager?.undo()
+        #expect(textView.string == original)
+        #expect(textView.selectedRanges.map(\.rangeValue) == ranges)
+        #expect(textView.multiSelections.map(\.isPrimary) == [true, false])
+        #expect(textView.multiSelectionSnapshot.usesNativeRanges)
+        #expect(textView.selectionAffinity == .downstream)
+        textView.undoManager?.redo()
+        #expect(textView.string == "`foo` bar `foo`")
+        #expect(textView.selectedRanges.map(\.rangeValue) == expectedRanges)
+        #expect(textView.multiSelections.map(\.isPrimary) == [true, false])
+        #expect(textView.multiSelectionSnapshot.usesNativeRanges)
+        #expect(textView.selectionAffinity == .downstream)
     }
 
     @Test func acquiredCloserSkipAndRawBeginDeleteUseCurrentSource() async throws {
@@ -247,6 +279,20 @@ struct BacktickEditorTests {
         #expect(textView.string == "`one` two `three`")
         #expect(textView.selectedRange() == wrappedPrimary)
         #expect(textView.multiSelections.map { $0.isPrimary } == [false, true])
+        #expect(!textView.multiSelectionSnapshot.usesNativeRanges)
+        #expect(textView.selectionAffinity == .upstream)
+
+        textView.undoManager?.undo()
+        #expect(textView.string == original)
+        #expect(textView.selectedRange() == originalPrimary)
+        #expect(textView.multiSelections.map { $0.isPrimary } == [false, true])
+        #expect(!textView.multiSelectionSnapshot.usesNativeRanges)
+        #expect(textView.selectionAffinity == .upstream)
+        textView.undoManager?.redo()
+        #expect(textView.string == "`one` two `three`")
+        #expect(textView.selectedRange() == wrappedPrimary)
+        #expect(textView.multiSelections.map { $0.isPrimary } == [false, true])
+        #expect(!textView.multiSelectionSnapshot.usesNativeRanges)
         #expect(textView.selectionAffinity == .upstream)
     }
 

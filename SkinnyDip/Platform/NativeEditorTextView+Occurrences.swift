@@ -31,50 +31,53 @@ extension NativeEditorTextView {
     /// mode); from a selection, match substrings. Each press adds the next
     /// match after the primary, wrapping at the end; the new match is primary.
     @objc func skinnyDipAddNextOccurrence(_ sender: Any?) {
-        let ranges = selectedRanges.map(\.rangeValue)
+        let selections = multiSanitizedSelections
+        guard let currentPrimary = selections.first(where: { $0.isPrimary })?.range ?? selections.last?.range else { return }
+        let continuingSession = occurrenceTerm != nil
+        if occurrenceTerm == nil { occurrenceAdded = [] }
         if occurrenceTerm == nil {
-            // External replacement intentionally clears term/offset history but
-            // preserves the native ranges. A subsequent command starts from
-            // those CURRENT selections, not the cleared occurrence's anchors.
-            // AppKit keeps these nonempty selections in document order; adopt
-            // the last as primary before the next addition extends the session.
-            if ranges.count > 1, let anchor = ranges.last,
-               let start = MarkdownEditing.occurrenceTerm(in: editorStateForOccurrences(anchor)) {
-                occurrenceTerm = start.term
-                occurrenceWholeWord = start.wholeWord
-                occurrenceAdded = ranges
-                return
-            }
-            guard ranges.count == 1,
-                  let start = MarkdownEditing.occurrenceTerm(in: editorStateForOccurrences(ranges[0]))
+            // External replacement clears offsets, not the retained native or
+            // Multi-Selection. Start at its actual primary and extend the full
+            // current selection on this same keypress, including empty extras.
+            guard let start = MarkdownEditing.occurrenceTerm(in: editorStateForOccurrences(currentPrimary))
             else { return }
             occurrenceTerm = start.term
             occurrenceWholeWord = start.wholeWord
-            occurrenceAdded = [NSRange(location: start.range.lowerBound, length: start.range.count)]
-            if start.range.isEmpty { return }
-            if ranges[0].length == 0 {
-                // First press from a caret: select the word, nothing more.
-                occurrenceApplying = true
-                setSelectedRanges([NSValue(range: occurrenceAdded[0])], affinity: .downstream, stillSelecting: false)
-                occurrenceApplying = false
-                scrollRangeToVisible(occurrenceAdded[0])
-                return
+            if selections.count == 1 {
+                occurrenceAdded = [NSRange(location: start.range.lowerBound, length: start.range.count)]
+                if start.range.isEmpty { return }
+                if currentPrimary.length == 0 {
+                    // First press from a lone caret: select the word, nothing more.
+                    occurrenceApplying = true
+                    setSelectedRanges([NSValue(range: occurrenceAdded[0])], affinity: .downstream, stillSelecting: false)
+                    occurrenceApplying = false
+                    scrollRangeToVisible(occurrenceAdded[0])
+                    return
+                }
+            } else {
+                // Empty extras are genuine selections, but not occurrence
+                // matches or occurrence-Undo entries. Other nonempty retained
+                // ranges count only when they match the newly acquired term.
+                let matches = Set(MarkdownEditing.occurrences(
+                    of: start.term, wholeWord: start.wholeWord, in: string
+                ).map { NSRange(location: $0.lowerBound, length: $0.count) })
+                occurrenceAdded = selections.map(\.range).filter { matches.contains($0) }
             }
         }
+        let primary = continuingSession ? occurrenceAdded.last ?? currentPrimary : currentPrimary
         guard let term = occurrenceTerm,
-              let primary = occurrenceAdded.last ?? ranges.last,
               let next = MarkdownEditing.nextOccurrence(
                   of: term,
                   wholeWord: occurrenceWholeWord,
                   after: primary.location..<NSMaxRange(primary),
-                  existing: ranges.map { $0.location..<NSMaxRange($0) },
+                  existing: selections.map { $0.range.location..<NSMaxRange($0.range) },
                   in: string
               )
         else { return }
         let added = NSRange(location: next.lowerBound, length: next.count)
         occurrenceAdded.append(added)
         occurrenceApplying = true
-        setSelectedRanges((ranges + [added]).map { NSValue(range: $0) }, affinity: .downstream, stillSelecting: false)
+        multiSetSelections(selections.map { ($0.range, false) } + [(added, true)])
         occurrenceApplying = false
         scrollRangeToVisible(added)
     }
@@ -82,10 +85,10 @@ extension NativeEditorTextView {
     /// ⇧⌘L: every match at once, with the session's matching rule (or the
     /// start rule when no session is open). The last match is primary.
     @objc func skinnyDipSelectAllOccurrences(_ sender: Any?) {
-        let ranges = selectedRanges.map(\.rangeValue)
+        let selections = multiSanitizedSelections
         if occurrenceTerm == nil {
-            guard ranges.count == 1,
-                  let start = MarkdownEditing.occurrenceTerm(in: editorStateForOccurrences(ranges[0]))
+            guard let primary = selections.first(where: { $0.isPrimary })?.range ?? selections.last?.range,
+                  let start = MarkdownEditing.occurrenceTerm(in: editorStateForOccurrences(primary))
             else { return }
             occurrenceTerm = start.term
             occurrenceWholeWord = start.wholeWord
@@ -154,11 +157,25 @@ extension NativeEditorTextView {
     }
 
     override func setSelectedRanges(_ ranges: [NSValue], affinity: NSSelectionAffinity, stillSelecting: Bool) {
-        let oldRanges = selectedRanges
-        let oldAffinity = selectionAffinity
-        nativeEditorTrace("OCCURRENCES phase:before ranges:\(oldRanges)->\(ranges) affinity:\(oldAffinity)->\(affinity) term:\(occurrenceTerm ?? "nil") added:\(occurrenceAdded) applying:\(occurrenceApplying) group:\(undoManager?.groupingLevel ?? -1)")
-        if !occurrenceApplying,
-           ranges.map(\.rangeValue) != oldRanges.map(\.rangeValue) || affinity != oldAffinity {
+        let unchanged = if ranges.count == 1 {
+            // A primary restatement keeps the custom extras, so include them.
+            occurrenceSelectionsAreUnchanged(
+                multiExtras.map { ($0, false) } + [(ranges[0].rangeValue, true)],
+                affinity: affinity
+            )
+        } else {
+            // A native plural restatement replaces all custom extras. Compare
+            // its full incoming selection (the first range is AppKit's primary),
+            // not just the ranges exposed by the old primary-plus-extras state.
+            // It is identical only if it retains every custom empty selection;
+            // all nonempty matches may validly become AppKit-owned ranges.
+            (multiExtras.isEmpty || multiExtras.allSatisfy { ranges.contains(NSValue(range: $0)) }) &&
+                occurrenceSelectionsAreUnchanged(
+                    ranges.enumerated().map { ($0.element.rangeValue, $0.offset == 0) },
+                    affinity: affinity
+                )
+        }
+        if !occurrenceApplying, !unchanged {
             occurrenceSessionEndedByExternalSelection()
             nativeEditorTrace("OCCURRENCES phase:external-clear term:\(occurrenceTerm ?? "nil") added:\(occurrenceAdded)")
         }
@@ -166,14 +183,35 @@ extension NativeEditorTextView {
         // step aside so selections are not counted twice.
         if ranges.count != 1, !multiApplying { multiExtras = [] }
         if !multiApplying { multiBreakTyping() }
+        // An identical plural restatement is atomic, including any nested
+        // primary setter AppKit performs. It is not an external collapse.
+        let wasOccurrenceApplying = occurrenceApplying
+        if unchanged { occurrenceApplying = true }
         super.setSelectedRanges(ranges, affinity: affinity, stillSelecting: stillSelecting)
+        occurrenceApplying = wasOccurrenceApplying
         splitSelectionDidMove()
     }
 
     override func setSelectedRange(_ charRange: NSRange, affinity: NSSelectionAffinity, stillSelecting: Bool) {
+        let unchanged = occurrenceSelectionsAreUnchanged([(charRange, true)], affinity: affinity)
+        if !occurrenceApplying, !unchanged { occurrenceSessionEndedByExternalSelection() }
         if !multiApplying { multiBreakTyping() }
+        let wasOccurrenceApplying = occurrenceApplying
+        if unchanged { occurrenceApplying = true }
         super.setSelectedRange(charRange, affinity: affinity, stillSelecting: stillSelecting)
+        occurrenceApplying = wasOccurrenceApplying
         splitSelectionDidMove()
+    }
+
+    private func occurrenceSelectionsAreUnchanged(
+        _ selections: [(range: NSRange, isPrimary: Bool)],
+        affinity: NSSelectionAffinity
+    ) -> Bool {
+        let current = multiSanitizedSelections
+        let incoming = multiClampedSelections(selections)
+        return affinity == selectionAffinity && incoming.elementsEqual(current) {
+            $0.range == $1.range && $0.isPrimary == $1.isPrimary
+        }
     }
 
     /// Any selection change the user makes outside the session ends it.
@@ -193,9 +231,9 @@ extension NativeEditorTextView {
         switch action {
         case #selector(skinnyDipAddNextOccurrence(_:)), #selector(skinnyDipSelectAllOccurrences(_:)):
             if occurrenceTerm != nil { return true }
-            let ranges = selectedRanges.map(\.rangeValue)
-            guard ranges.count == 1 else { return false }
-            return MarkdownEditing.occurrenceTerm(in: editorStateForOccurrences(ranges[0])) != nil
+            let selections = multiSanitizedSelections
+            guard let primary = selections.first(where: { $0.isPrimary })?.range ?? selections.last?.range else { return false }
+            return MarkdownEditing.occurrenceTerm(in: editorStateForOccurrences(primary)) != nil
         case #selector(skinnyDipUndoSelection(_:)):
             return splitSelectionCanRestore || !occurrenceAdded.isEmpty
         default:

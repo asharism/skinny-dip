@@ -163,6 +163,127 @@ struct OccurrenceEditorTests {
         #expect(textView.occurrenceAdded.isEmpty)
     }
 
+    @Test func singleSetterRestatementRequiresTheFullSelectionAndAffinity() throws {
+        let harness = NativeEditorHarness(text: "cat cat")
+        defer { harness.teardown() }
+        let textView = try harness.focus()
+        textView.setSelectedRange(NSRange(location: 0, length: 0))
+        harness.press("d", .command, keyCode: 2)
+        textView.multiRestoreSelections(NativeEditorTextView.MultiSelectionSnapshot(
+            selections: [
+                (NSRange(location: 0, length: 3), false),
+                (NSRange(location: 4, length: 0), true),
+            ],
+            affinity: textView.selectionAffinity
+        ))
+        let primary = textView.selectedRange()
+        let affinity = textView.selectionAffinity
+        let flipped: NSSelectionAffinity = affinity == .upstream ? .downstream : .upstream
+        #expect(textView.occurrenceTerm == "cat")
+
+        // The plural setter can also carry only a primary-plus-extras primary.
+        textView.setSelectedRanges([NSValue(range: primary)], affinity: affinity, stillSelecting: false)
+        #expect(textView.occurrenceTerm == "cat")
+        textView.setSelectedRanges([NSValue(range: primary)], affinity: flipped, stillSelecting: false)
+        #expect(textView.occurrenceTerm == nil)
+        #expect(textView.occurrenceAdded.isEmpty)
+
+        textView.multiSetSelections([(NSRange(location: 0, length: 0), true)])
+        harness.press("d", .command, keyCode: 2)
+        textView.multiRestoreSelections(NativeEditorTextView.MultiSelectionSnapshot(
+            selections: [
+                (NSRange(location: 0, length: 3), false),
+                (NSRange(location: 4, length: 0), true),
+            ],
+            affinity: textView.selectionAffinity
+        ))
+        #expect(textView.occurrenceTerm == "cat")
+        textView.setSelectedRange(primary, affinity: textView.selectionAffinity, stillSelecting: false)
+        #expect(textView.occurrenceTerm == "cat")
+        textView.setSelectedRange(primary, affinity: flipped, stillSelecting: false)
+        #expect(textView.occurrenceTerm == nil)
+        #expect(textView.occurrenceAdded.isEmpty)
+        #expect(textView.string == "cat cat")
+        #expect(textView.undoManager?.canUndo == false)
+    }
+
+    @Test func pluralRestatementComparesTheFullPrimaryAndExtrasSelection() throws {
+        let harness = NativeEditorHarness(text: "cat one cat")
+        defer { harness.teardown() }
+        let textView = try harness.focus()
+        textView.setSelectedRange(NSRange(location: 0, length: 0))
+        harness.press("d", .command, keyCode: 2)
+        textView.multiRestoreSelections(NativeEditorTextView.MultiSelectionSnapshot(
+            selections: [
+                (NSRange(location: 0, length: 3), false),
+                (NSRange(location: 8, length: 3), true),
+            ],
+            affinity: textView.selectionAffinity
+        ))
+        let primary = textView.selectedRange()
+        let extra = NSRange(location: 0, length: 3)
+        let affinity = textView.selectionAffinity
+        #expect(primary == NSRange(location: 8, length: 3))
+        #expect(textView.selectedRanges.map(\.rangeValue) == [primary])
+        #expect(textView.multiExtras == [extra])
+
+        // AppKit accepts the primary first, then makes all nonempty ranges
+        // native. That representation change does not change either selection
+        // endpoint or the occurrence's current Source term.
+        textView.setSelectedRanges([primary, extra].map { NSValue(range: $0) }, affinity: affinity, stillSelecting: false)
+        #expect(textView.occurrenceTerm == "cat")
+        #expect(textView.occurrenceAdded.isEmpty == false)
+        #expect(textView.multiSanitizedSelections.map { [$0.range.location, $0.range.length, $0.isPrimary ? 1 : 0] } == [
+            [0, 3, 0], [8, 3, 1],
+        ])
+
+        textView.setSelectedRanges([primary, NSRange(location: 0, length: 2)].map { NSValue(range: $0) }, affinity: affinity, stillSelecting: false)
+        #expect(textView.occurrenceTerm == nil)
+        #expect(textView.occurrenceAdded.isEmpty)
+
+        // A plural native call would drop a retained empty extra. Even if the
+        // input enumerates it, that is a real collapse, not a no-change event.
+        textView.multiRestoreSelections(NativeEditorTextView.MultiSelectionSnapshot(
+            selections: [
+                (NSRange(location: 8, length: 3), false),
+                (NSRange(location: 0, length: 0), true),
+            ],
+            affinity: textView.selectionAffinity
+        ))
+        let emptyPrimary = textView.selectedRange()
+        #expect(emptyPrimary == NSRange(location: 0, length: 0))
+        #expect(textView.occurrenceTerm == "cat")
+        textView.setSelectedRanges(
+            [emptyPrimary, NSRange(location: 8, length: 0)].map { NSValue(range: $0) },
+            affinity: textView.selectionAffinity, stillSelecting: false
+        )
+        #expect(textView.occurrenceTerm == nil)
+        #expect(textView.occurrenceAdded.isEmpty)
+        #expect(textView.string == "cat one cat")
+        #expect(textView.undoManager?.canUndo == false)
+    }
+
+    @Test func singleSetterRangeChangeInvalidatesEvenWithAnUnchangedPrimaryAPIValue() throws {
+        let harness = NativeEditorHarness(text: "cat cat")
+        defer { harness.teardown() }
+        let textView = try harness.focus()
+        textView.setSelectedRange(NSRange(location: 0, length: 0))
+        harness.press("d", .command, keyCode: 2)
+        textView.multiRestoreSelections(NativeEditorTextView.MultiSelectionSnapshot(
+            selections: [
+                (NSRange(location: 0, length: 3), false),
+                (NSRange(location: 4, length: 0), true),
+            ],
+            affinity: textView.selectionAffinity
+        ))
+        #expect(textView.occurrenceTerm == "cat")
+        textView.setSelectedRange(NSRange(location: 0, length: 3), affinity: textView.selectionAffinity, stillSelecting: false)
+        #expect(textView.occurrenceTerm == nil)
+        #expect(textView.occurrenceAdded.isEmpty)
+        #expect(textView.string == "cat cat")
+        #expect(textView.undoManager?.canUndo == false)
+    }
+
     @Test func selectionMenuHasTheOccurrenceCommands() throws {
         let menu = try #require(NSApp.mainMenu?.items.first { $0.title == SelectionCommands.menuTitle }?.submenu)
         let expected: [(String, String, NSEvent.ModifierFlags, Selector)] = [

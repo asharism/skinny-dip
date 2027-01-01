@@ -287,13 +287,41 @@ struct NativeEditorTests {
         #expect(textView.occurrenceAdded.isEmpty)
         harness.press("d", .command, keyCode: 2)
         #expect(textView.occurrenceTerm == "cat")
-        #expect(textView.selectedRanges.map(\.rangeValue) == [NSRange(location: 0, length: 3), NSRange(location: 4, length: 3)])
-        #expect(textView.occurrenceAdded.last == NSRange(location: 4, length: 3))
-        harness.press("d", .command, keyCode: 2)
         #expect(textView.selectedRanges.map(\.rangeValue) == [
             NSRange(location: 0, length: 3), NSRange(location: 4, length: 3), NSRange(location: 8, length: 3)
         ])
-        #expect(textView.occurrenceAdded.last == NSRange(location: 8, length: 3))
+        #expect(textView.occurrenceAdded == [
+            NSRange(location: 0, length: 3), NSRange(location: 4, length: 3), NSRange(location: 8, length: 3)
+        ])
+        #expect(textView.multiExtras.isEmpty)
+        #expect(textView.undoManager?.canUndo == false)
+    }
+
+    @Test func occurrenceRestartRetainsExtrasAndAddsOnTheFirstMenuInvocation() throws {
+        let harness = NativeEditorHarness(text: "cat cat")
+        defer { harness.teardown() }
+        let textView = try harness.focus()
+        textView.setSelectedRange(NSRange(location: 0, length: 0))
+        harness.press("d", .command, keyCode: 2)
+        harness.press("d", .command, keyCode: 2)
+        textView.multiSetSelections([
+            (NSRange(location: 7, length: 0), false),
+            (NSRange(location: 4, length: 3), true),
+        ])
+        harness.model.text = "cat cat cat"
+        harness.update()
+        #expect(textView.occurrenceTerm == nil)
+        #expect(textView.occurrenceAdded.isEmpty)
+
+        let item = NSMenuItem(title: "Add Next", action: #selector(NativeEditorTextView.skinnyDipAddNextOccurrence(_:)), keyEquivalent: "")
+        #expect(textView.validateUserInterfaceItem(item))
+        textView.skinnyDipAddNextOccurrence(item)
+        #expect(textView.occurrenceAdded == [NSRange(location: 4, length: 3), NSRange(location: 8, length: 3)])
+        #expect(textView.selectedRange() == NSRange(location: 8, length: 3))
+        #expect(textView.multiSanitizedSelections.map { [$0.range.location, $0.range.length, $0.isPrimary ? 1 : 0] } == [
+            [0, 3, 0], [4, 3, 0], [7, 0, 0], [8, 3, 1],
+        ])
+        #expect(textView.string == "cat cat cat")
         #expect(textView.undoManager?.canUndo == false)
     }
 

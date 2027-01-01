@@ -125,6 +125,39 @@ struct BacktickTypingTests {
         declines("before `code|`` after")
     }
 
+    @Test func nonBareOrShortFencesDoNotCloseTheLiteralBlock() {
+        // Core and AppKit both use this predicate. A closer must have the
+        // opener's character, at least its length, and only trailing spaces
+        // or tabs. A longer differently-indented closer is still accepted.
+        for marked in [
+            "```\n|code\n``",
+            "````\n|code\n```",
+            "```\n|code\n```swift",
+            "```\n|code\n~~~",
+            "~~~\n|code\n~~",
+            "~~~~\n|code\n~~~",
+            "~~~\n|code\n~~~info",
+            "~~~\n|code\n```",
+        ] {
+            // Exercise the native predicate as well as typeBacktick: this
+            // pattern must remain an ordinary single backtick insertion.
+            let state = EditFixture.state(marked)
+            #expect(MarkdownEditing.isInsideFencedCode(line: state.selection.lowerBound, in: state.text))
+            declines(marked)
+        }
+        for (opener, closer) in [("```", "```"), ("````", "````  \t"), ("~~~", "~~~"), ("~~~~", "  ~~~~\t ")] {
+            let inside = (opener + "\ncode after\n" + closer).utf16.count
+            #expect(MarkdownEditing.isInsideFencedCode(line: inside, in: opener + "\ncode after\n" + closer))
+            #expect(!MarkdownEditing.isInsideFencedCode(line: inside + 1, in: opener + "\ncode after\n" + closer + "\n"))
+            fixture("\(opener)\ncode after\n\(closer)\n| ", "\(opener)\ncode after\n\(closer)\n`|` ")
+        }
+        declines("````\ncode‹literal›\n```")
+        declines("```\ncode‹literal›\n```swift")
+        declines("~~~~\ncode‹literal›\n~~~")
+        declines("~~~\ncode‹literal›\n~~~info")
+        fixture("```\ncode\n```\n‹outside›", "```\ncode\n```\n`‹outside›`")
+    }
+
     @Test(arguments: [
         "```\n| \n```", "~~~\n| \n~~~", "    | code", "    co|de",
     ])
