@@ -305,13 +305,20 @@ struct NativeEditorTests {
         harness.press("d", .command, keyCode: 2)
         harness.press("d", .command, keyCode: 2)
         textView.multiSetSelections([
-            (NSRange(location: 7, length: 0), false),
+            // Disjoint from the 4..<7 primary; a caret at its end would merge.
+            (NSRange(location: 0, length: 0), false),
             (NSRange(location: 4, length: 3), true),
+        ])
+        #expect(textView.multiSanitizedSelections.map { [$0.range.location, $0.range.length, $0.isPrimary ? 1 : 0] } == [
+            [0, 0, 0], [4, 3, 1],
         ])
         harness.model.text = "cat cat cat"
         harness.update()
         #expect(textView.occurrenceTerm == nil)
         #expect(textView.occurrenceAdded.isEmpty)
+        #expect(textView.multiSanitizedSelections.map { [$0.range.location, $0.range.length, $0.isPrimary ? 1 : 0] } == [
+            [0, 0, 0], [4, 3, 1],
+        ])
 
         let item = NSMenuItem(title: "Add Next", action: #selector(NativeEditorTextView.skinnyDipAddNextOccurrence(_:)), keyEquivalent: "")
         #expect(textView.validateUserInterfaceItem(item))
@@ -319,7 +326,7 @@ struct NativeEditorTests {
         #expect(textView.occurrenceAdded == [NSRange(location: 4, length: 3), NSRange(location: 8, length: 3)])
         #expect(textView.selectedRange() == NSRange(location: 8, length: 3))
         #expect(textView.multiSanitizedSelections.map { [$0.range.location, $0.range.length, $0.isPrimary ? 1 : 0] } == [
-            [4, 3, 0], [7, 0, 0], [8, 3, 1],
+            [0, 0, 0], [4, 3, 0], [8, 3, 1],
         ])
         #expect(textView.string == "cat cat cat")
         #expect(textView.undoManager?.canUndo == false)
