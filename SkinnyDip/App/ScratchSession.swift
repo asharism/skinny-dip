@@ -23,8 +23,8 @@ final class ScratchSession: ObservableObject {
     private var pendingRestore = false
     var isTerminating = false
     #if DEBUG
-    /// Scratch ids whose next quit save should fail. Tests use this so they
-    /// don't have to lock the shared scratch folder.
+    /// Scratch ids whose saves should fail for a deterministic quit or close.
+    /// Only DEBUG tests can nominate a failure; no other disk failures are injected.
     var failingScratchSaves: Set<UUID> = []
     #endif
     /// Scratch ids `saveAll` could not write on this quit.
@@ -40,6 +40,9 @@ final class ScratchSession: ObservableObject {
     private var scratchByWindow: [ObjectIdentifier: UUID] = [:]
     private var openDocuments: [ObjectIdentifier: OpenDocument] = [:]
     private var preparedCloses = Set<ObjectIdentifier>()
+    /// Recovery belongs to this failed document; another Scratch's close cannot
+    /// overwrite it. The models hold no Markdown or live document.
+    @Published private(set) var closeRecoveries: [ObjectIdentifier: ScratchCloseRecovery] = [:]
     private var didInstallHook = false
 
     struct Queued {
@@ -76,8 +79,8 @@ final class ScratchSession: ObservableObject {
         store = ScratchStore(root: root)
     }
 
-    /// Saves a scratch before AppKit closes the window. The original close runs
-    /// afterwards, so the tab still goes away.
+    /// Saves a scratch before AppKit closes the window. A failed final store
+    /// vetoes the original close, preserving its exact Source, Editor and dirty state.
     func installCloseHook() {
         guard !didInstallHook else { return }
         didInstallHook = true
@@ -90,8 +93,10 @@ final class ScratchSession: ObservableObject {
             // that here so a close from outside the event loop does not leave those
             // autoreleases in the thread's root pool (#123).
             autoreleasepool {
-                if window.tabbingIdentifier == "SkinnyDipDocument" {
-                    ScratchSession.shared.prepareForClose(window: window)
+                if window.tabbingIdentifier == "SkinnyDipDocument",
+                   !ScratchSession.shared.prepareForClose(window: window) {
+                    NSSound.beep()
+                    return
                 }
                 perform(window, #selector(NSWindow.performClose(_:)), sender)
             }
@@ -225,11 +230,28 @@ final class ScratchSession: ObservableObject {
         unflushed.remove(id)
     }
 
-    func prepareForClose(window: NSWindow) {
+    /// Commits and stores the Editor synchronously before AppKit closes. Only a
+    /// confirmed write clears the change count; a failed write leaves both the
+    /// sole live snapshot and the actual document window reachable.
+    @discardableResult
+    func prepareForClose(window: NSWindow) -> Bool {
         let key = ObjectIdentifier(window)
-        guard window.tabbingIdentifier == "SkinnyDipDocument" || scratchByWindow[key] != nil else { return }
-        guard preparedCloses.insert(key).inserted else { return }
-        if let id = scratchByWindow[key], let live = lives[id] {
+        guard window.tabbingIdentifier == "SkinnyDipDocument" || scratchByWindow[key] != nil else { return true }
+        guard preparedCloses.insert(key).inserted else {
+            return closeRecoveries[key] == nil
+        }
+        if let id = scratchByWindow[key], var live = lives[id] {
+            // A close cannot wait out the Editor's debounce. Preserve the existing
+            // external-reload rule: only an actual pending edit becomes this Source.
+            if let latest = live.controller?.preparedSource(fallback: live.text),
+               latest != live.text {
+                live.text = latest
+                lives[id] = live
+                if var open = openDocuments[key] {
+                    open.text = latest
+                    openDocuments[key] = open
+                }
+            }
             let placement = placement(of: window)
             let meta = ScratchMeta(
                 createdAt: live.createdAt,
@@ -237,12 +259,38 @@ final class ScratchSession: ObservableObject {
                 windowIndex: placement.window,
                 tabIndex: placement.tab
             )
-            try? store.save(id: id, text: live.text, meta: meta)
+            let stored = storeForClose(id: id, text: live.text, meta: meta)
+            guard stored else {
+                preparedCloses.remove(key)
+                if let document = window.windowController?.document as? NSDocument,
+                   !document.isDocumentEdited {
+                    document.updateChangeCount(.changeDone)
+                }
+                let recovery = closeRecoveries[key] ?? ScratchCloseRecovery(window: window)
+                recovery.noteFailedStore()
+                closeRecoveries[key] = recovery
+                return false
+            }
             (window.windowController?.document as? NSDocument)?.updateChangeCount(.changeCleared)
-            return
+            if closeRecoveries[key] != nil { closeRecoveries[key] = nil }
+            return true
         }
         // A saved file stays with AppKit's close. Writing it here and then
         // clearing the change count drops the edit when that write fails.
+        return true
+    }
+
+    /// The only close-time persistence boundary. It remains synchronous and atomic
+    /// in ScratchStore; DEBUG fails only the specifically nominated Scratch save.
+    private func storeForClose(id: UUID, text: String, meta: ScratchMeta) -> Bool {
+        #if DEBUG
+        guard !failingScratchSaves.contains(id) else { return false }
+        #endif
+        return (try? store.save(id: id, text: text, meta: meta)) != nil
+    }
+
+    func closeRecovery(for window: NSWindow) -> ScratchCloseRecovery? {
+        closeRecoveries[ObjectIdentifier(window)]
     }
 
     /// Cancels this window's saved-file autosave while its document is still the
@@ -263,6 +311,7 @@ final class ScratchSession: ObservableObject {
         let key = ObjectIdentifier(window)
         openDocuments[key] = nil
         preparedCloses.remove(key)
+        if closeRecoveries[key] != nil { closeRecoveries[key] = nil }
         // The maps and the scratch file have to be settled while the window
         // still exists. `unflushed` and Recently Closed publish, so they wait
         // until this call returns: a blank Tab replaced from a SwiftUI view
@@ -394,6 +443,12 @@ final class ScratchSession: ObservableObject {
     func clearUntitledEdits(of document: NSDocument) {
         guard !isTerminating else { return }
         guard document.fileURL == nil else { return }
+        // The native binding commit can arrive after the failed performClose.
+        // It cannot turn the preserved document into a false Saved state.
+        guard !document.windowControllers.contains(where: { controller in
+            guard let window = controller.window else { return false }
+            return closeRecoveries[ObjectIdentifier(window)] != nil
+        }) else { return }
         document.updateChangeCount(.changeCleared)
     }
 
@@ -693,6 +748,10 @@ final class ScratchSession: ObservableObject {
         try? store.discard(id: id)
         lives[id] = nil
         unflushed.remove(id)
+        if let affected = scratchByWindow.first(where: { $0.value == id })?.key,
+           let window = NSApp.windows.first(where: { ObjectIdentifier($0) == affected }) {
+            closeRecoveries[ObjectIdentifier(window)] = nil
+        }
         scratchByWindow = scratchByWindow.filter { $0.value != id }
     }
 
@@ -701,10 +760,12 @@ final class ScratchSession: ObservableObject {
         reopen(id: newest.id)
     }
 
-    func reopen(id: UUID) {
+    /// The ordinary menu command uses AppKit's key window. Lifecycle tests can
+    /// name their real surviving native host without requiring foreground activation.
+    func reopen(id: UUID, in host: NSWindow? = nil) {
         guard let restored = try? store.reopen(id: id) else { return }
         queue.append(Queued(id: id, text: restored.text, meta: restored.meta, pinnedTitle: nil))
-        DocumentTabs.newDocument(in: NSApp.keyWindow)
+        DocumentTabs.newDocument(in: host ?? NSApp.keyWindow)
         refreshClosed()
         NotificationCenter.default.post(name: .tabsDidChange, object: nil)
     }
@@ -821,9 +882,13 @@ private final class QuitSaveWait: @unchecked Sendable {
 
 extension NSWindow {
     /// File ▸ Close already closes a tab. ⌘W and the tab ✕ call the same method
-    /// after saving, so AppKit does not ask about a scratch document.
+    /// after saving, so AppKit does not ask about a scratch document. A failed
+    /// final Scratch store vetoes the actual close instead of losing its Editor.
     func closeDocumentWindow() {
-        ScratchSession.shared.prepareForClose(window: self)
+        guard ScratchSession.shared.prepareForClose(window: self) else {
+            NSSound.beep()
+            return
+        }
         performClose(standardWindowButton(.closeButton) ?? self)
     }
 }

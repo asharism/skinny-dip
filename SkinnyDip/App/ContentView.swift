@@ -21,6 +21,7 @@ struct ContentView: View {
     @StateObject private var previewState = DocumentPreviewState()
     @StateObject private var editor = EditorController()
     @StateObject private var copyStatus: EditorOnlyCopyStatusModel
+    @ObservedObject private var session = ScratchSession.shared
     @StateObject private var tabs = WindowTabModel()
     private var window: NSWindow? { windowAnchor.window }
     @State private var zoomed: CardKind?
@@ -89,6 +90,17 @@ struct ContentView: View {
         }, acceptsHTML: true))
     }
 
+    @ViewBuilder
+    private var closeRecoveryContent: some View {
+        if let window, let model = session.closeRecovery(for: window) {
+            ScratchCloseRecoveryView(
+                model: model,
+                theme: theme,
+                markdown: { editor.preparedSource(fallback: document.source) }
+            )
+        }
+    }
+
     private var stacked: Bool { paneOrientation == "stacked" }
 
     private var themeVars: [String: String] {
@@ -119,6 +131,7 @@ struct ContentView: View {
                 .padding(.horizontal, metrics.cardPadding)
                 .padding(.bottom, metrics.cardPadding)
                 .padding(.top, metrics.cardPaddingTop)
+                closeRecoveryContent
             }
             .overlay(alignment: .bottomTrailing) {
                 // With Preview visible, put its disclosure beside the copy confirmation,

@@ -417,6 +417,51 @@ final class DriveExecutor {
             else { throw Failure("could not hit-test Editor") }
             guard hit === clip || hit.isDescendant(of: editorScroll) else { throw Failure("empty notice area intercepted Editor: \(type(of: hit))") }
             record.note = "Editor hit: \(type(of: hit))"
+        case "scratchCloseStoreFailure":
+            let (window, textView) = try editor()
+            textView.editorCoordinator?.flushPendingEdit()
+            var id: UUID?
+            for _ in 0..<100 {
+                let document = window.windowController?.document as? NSDocument
+                id = document.flatMap { ScratchSession.shared.scratchID(for: $0) }
+                if id != nil { break }
+                window.contentView?.layoutSubtreeIfNeeded()
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            guard let id else { throw Failure("document never registered its Scratch identity") }
+            ScratchSession.shared.failingScratchSaves.insert(id)
+            record.note = id.uuidString
+        case "allowScratchCloseStore":
+            let (window, _) = try editor()
+            guard let document = window.windowController?.document as? NSDocument,
+                  let id = ScratchSession.shared.scratchID(for: document)
+            else { throw Failure("front document is not a Scratch") }
+            ScratchSession.shared.failingScratchSaves.remove(id)
+        case "newScratchCloseRecoveryDraft":
+            guard let source = step.text else { throw Failure("newScratchCloseRecoveryDraft needs text") }
+            // Use the ordinary Source-queue command in the actual front document
+            // window; it must not silently adopt and replace an existing draft.
+            try await focusEditor()
+            let (window, _) = try editor()
+            guard ScratchSession.shared.newTabWithText(source, in: window) else {
+                throw Failure("front document refused a new Scratch with supplied Source")
+            }
+            record.note = "requested ordinary Scratch open: \(source)"
+        case "closeScratchWindow":
+            let window = try editor().window
+            window.closeDocumentWindow()
+            try await Task.sleep(for: .milliseconds(300))
+        case "scratchCloseRecoveryButton":
+            let window = try editor().window
+            guard let item = step.item,
+                  let content = window.contentView,
+                  let button = Self.accessibleButton(named: item, in: content),
+                  button.accessibilityPerformPress()
+            else { throw Failure("missing or unpressable recovery button \(step.item ?? "?")") }
+            try await Task.sleep(for: .milliseconds(300))
+            record.note = item
+        case "scratchCloseRecoveryState":
+            record.note = try scratchCloseRecoveryState()
         case "menu":
             try await focusEditor()
             guard let menu = step.menu, let item = step.item else { throw Failure("menu needs `menu` and `item`") }
@@ -530,6 +575,48 @@ final class DriveExecutor {
         }
     }
 
+    private func scratchCloseRecoveryState() throws -> String {
+        let window = try editor().window
+        guard let content = window.contentView else { throw Failure("no document content") }
+        content.layoutSubtreeIfNeeded()
+        let document = window.windowController?.document as? NSDocument
+        let id = document.flatMap { ScratchSession.shared.scratchID(for: $0) }
+        let pasteboard = NSPasteboard.general
+        let text = pasteboard.string(forType: .string)
+        var state: [String: Any] = [
+            "visible": !Self.accessibleElements(identifier: "SkinnyScratchCloseRecovery", in: content).isEmpty,
+            "hasRecovery": ScratchSession.shared.closeRecovery(for: window) != nil,
+            "contentIsDocumentView": window.windowController?.window === window,
+            "windowIsVisible": window.isVisible,
+            "scratchWindows": (window.tabGroup?.windows ?? [window]).map { candidate in
+                let document = candidate.windowController?.document as? NSDocument
+                return [
+                    "hasRecovery": ScratchSession.shared.closeRecovery(for: candidate) != nil,
+                    "scratchID": document.flatMap { ScratchSession.shared.scratchID(for: $0) }?.uuidString ?? "<nil>",
+                    "isEditorWindow": candidate === window,
+                ]
+            },
+            // Reopen normally targets NSApp.keyWindow. In this non-key Drive harness
+            // that can be a separate native group rather than the surviving Tab.
+            "windowGroups": DebugSnapshot.describeWindows(),
+            "copyButton": Self.accessibleButton(named: "Copy a Copy", in: content) != nil,
+            "retryButton": Self.accessibleButton(named: "Retry Close", in: content) != nil,
+            "editorSource": Self.findEditor(in: window)?.string ?? "<no Editor>",
+            "inNativeTabGroup": window.tabGroup?.windows.contains { $0 === window } == true,
+            "dirty": document?.isDocumentEdited ?? false,
+            "recentlyClosed": id.map { scratchID in ScratchSession.shared.recentlyClosed.contains { $0.id == scratchID } } ?? false,
+            "plainText": text ?? "<no plain text>",
+            "plainTextIsUTF8": text.flatMap { $0.data(using: .utf8) } == pasteboard.data(forType: .string),
+            "hasHTML": pasteboard.data(forType: .html) != nil,
+            "storeLocation": ScratchSession.shared.store.root.path,
+        ]
+        if let id {
+            state["scratchID"] = id.uuidString
+            state["storedSource"] = (try? ScratchSession.shared.store.open())?.first { $0.id == id }?.text ?? "<no Scratch store entry>"
+        }
+        return String(data: try JSONSerialization.data(withJSONObject: state, options: [.sortedKeys]), encoding: .utf8)!
+    }
+
     private func menuState(_ menuTitle: String, _ itemTitle: String) throws -> String {
         guard let main = NSApp.mainMenu else { throw Failure("no main menu") }
         guard let top = main.items.first(where: { $0.title == menuTitle }), let submenu = top.submenu else {
@@ -600,7 +687,7 @@ final class DriveExecutor {
         return "elements=\(count), buttons=\(labels.joined(separator: " | "))"
     }
 
-    private static func accessibleButton(named name: String, in view: NSView) -> NSAccessibilityProtocol? {
+    static func accessibleButton(named name: String, in view: NSView) -> NSAccessibilityProtocol? {
         accessibleButton(named: name, in: view as NSAccessibilityProtocol)
     }
 

@@ -52,8 +52,114 @@ final class DocumentWindowLifetimeTests: XCTestCase {
         XCTAssertNotNil(closedScratch)
     }
 
+    /// The review's lifetime check uses the same real native window, scoped
+    /// autorelease pools and settling bound as the ordinary close above.
     @MainActor
-    private func closeNewDocument(_ held: HeldViews) -> UUID? {
+    func testClosingAFailedRecoveryReleasesTheWindowAndEditorAfterLastTabRetry() {
+        let defaults = UserDefaults.standard
+        let key = PreviewVisibility.inNewDocuments
+        let previous = defaults.object(forKey: key)
+        defaults.set(true, forKey: key)
+        defer {
+            if let previous {
+                defaults.set(previous, forKey: key)
+            } else {
+                defaults.removeObject(forKey: key)
+            }
+        }
+        let held = HeldViews()
+        var closedScratch: UUID?
+        defer {
+            if let closedScratch {
+                ScratchSession.shared.failingScratchSaves.remove(closedScratch)
+                ScratchSession.shared.discardScratch(id: closedScratch)
+                ScratchSession.shared.refreshClosed()
+            }
+        }
+        closedScratch = autoreleasepool { recoverLastNativeDocument(held) }
+        let settled = expectation(description: "recovered window and Editor settled")
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3) { settled.fulfill() }
+        wait(for: [settled], timeout: 4)
+        let gone = autoreleasepool { (held.window == nil, held.editor == nil) }
+        guard closedScratch != nil else {
+            XCTFail("the real failed close and retry did not complete")
+            return
+        }
+        XCTAssertTrue(gone.0, "the recovered NSWindow is still alive")
+        XCTAssertTrue(gone.1, "the recovered NativeEditorTextView is still alive")
+        XCTAssertNotNil(closedScratch)
+    }
+
+    @MainActor
+    private func recoverLastNativeDocument(_ held: HeldViews) -> UUID? {
+        // Reuse the passing lifetime case's native creation and settling boundary.
+        prepareNewDocument(held)
+        guard let window = held.window,
+              let editor = held.editor,
+              let document = window.windowController?.document as? NSDocument else {
+            XCTFail("missing the real native document window")
+            return nil
+        }
+        // Move the actual target Tab through AppKit, not a second document manager.
+        window.moveTabToNewWindow(nil)
+        guard document.windowControllers.count == 1,
+              let group = window.tabGroup,
+              group.windows.count == 1,
+              let scratchID = ScratchSession.shared.scratchID(for: document) else {
+            XCTFail("the real document must be the last, sole Tab of its native group")
+            document.close()
+            return nil
+        }
+        defer {
+            if !document.windowControllers.isEmpty {
+                ScratchSession.shared.failingScratchSaves.remove(scratchID)
+                document.close()
+            }
+        }
+        group.selectedWindow = window
+        XCTAssertTrue(group.selectedWindow === window)
+
+        // AppKit's edit leaves an older stored checkpoint. The failed store must
+        // retain that edit and expose the actual native recovery control.
+        ScratchSession.shared.failingScratchSaves.insert(scratchID)
+        editor.insertText("\n# Unstored 🟢\n", replacementRange: NSRange(location: (editor.string as NSString).length, length: 0))
+        window.performClose(nil)
+        XCTAssertEqual(editor.string, "Hello edited tab\n# Unstored 🟢\n")
+        XCTAssertTrue(document.isDocumentEdited)
+        XCTAssertNotNil(ScratchSession.shared.closeRecovery(for: window))
+        XCTAssertEqual(ScratchSession.shared.scratchID(for: document), scratchID)
+
+        var settled = false
+        var turns = 0
+        while !settled, turns < 100 {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+            autoreleasepool {
+                guard let content = window.contentView else { return }
+                content.layoutSubtreeIfNeeded()
+                let banner = DriveExecutor.accessibleElements(identifier: "SkinnyScratchCloseRecovery", in: content)
+                let retry = DriveExecutor.accessibleButton(named: "Retry Close", in: content)
+                settled = banner.contains { ($0 as? NSView)?.isHidden == false }
+                    && (retry as? NSButton)?.isHidden == false
+            }
+            turns += 1
+        }
+        XCTAssertTrue(settled, "a visible accessible Retry Close follows the failed store")
+        guard let content = window.contentView,
+              let retry = DriveExecutor.accessibleButton(named: "Retry Close", in: content) else {
+            XCTFail("missing the real recovery control")
+            return nil
+        }
+        ScratchSession.shared.failingScratchSaves.remove(scratchID)
+        XCTAssertTrue(retry.accessibilityPerformPress())
+        XCTAssertTrue(document.windowControllers.isEmpty)
+        XCTAssertNil(ScratchSession.shared.closeRecovery(for: window))
+        XCTAssertNil(ScratchSession.shared.scratchID(for: document))
+        XCTAssertFalse(ScratchSession.shared.recentlyClosed.contains { $0.id == scratchID })
+        return scratchID
+    }
+
+    @MainActor
+    private func prepareNewDocument(_ held: HeldViews) {
         var existing = Set<ObjectIdentifier>()
         let listed = expectation(description: "listed")
         DispatchQueue.main.async {
@@ -125,7 +231,11 @@ final class DocumentWindowLifetimeTests: XCTestCase {
         XCTAssertTrue(sawDirty, "the edit never marked the scratch dirty")
         XCTAssertTrue(titleUpdated, "the title refresh never ran")
         XCTAssertTrue(flushed, "the scratch save never flushed")
+    }
 
+    @MainActor
+    private func closeNewDocument(_ held: HeldViews) -> UUID? {
+        prepareNewDocument(held)
         var scratchID: UUID?
         let closed = expectation(description: "closed")
         DispatchQueue.main.async {
