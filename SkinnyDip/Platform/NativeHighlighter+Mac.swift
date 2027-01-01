@@ -4,10 +4,10 @@ import MarkdownCore
 
 /// Colors the native editor's Markdown Source from `highlightSpans` (ADR-0010).
 /// Parses off the main thread after a pause in typing, keeps only the latest
-/// generation, and sets only the foreground color and the font's bold and
-/// italic traits, directly on the text storage, so it never adds undo steps or
-/// marks the document edited. The approach follows Silica's
-/// `SyntaxHighlighter` (MIT).
+/// generation, applies theme foreground and bold/italic font traits, and
+/// removes rich-source background and underline attributes directly on the
+/// text storage, so it never adds undo steps or marks the document edited.
+/// The approach follows Silica's `SyntaxHighlighter` (MIT).
 ///
 /// It sets an attribute only where it differs from what the storage already
 /// has. TextKit 2 throws away layout for every range whose attributes change,
@@ -89,23 +89,38 @@ final class NativeHighlighter {
             schedule(after: Self.editDelay)
             return
         }
-        var editing = false
-        func set(_ key: NSAttributedString.Key, _ value: Any, _ range: NSRange) {
-            if !editing { storage.beginEditing(); editing = true }
-            storage.addAttribute(key, value: value, range: range)
+        let whole = NSRange(location: 0, length: length)
+        var edits: [(key: NSAttributedString.Key, value: Any?, range: NSRange)] = []
+
+        // These are not editor highlighting attributes: rich-source attributes
+        // must not survive a complete restyle. Enumerate every live range,
+        // including the one at zero, and mutate only after enumeration ends.
+        for key in [NSAttributedString.Key.backgroundColor, .underlineColor, .underlineStyle] {
+            storage.enumerateAttribute(key, in: whole) { value, range, _ in
+                if value != nil { edits.append((key, nil, range)) }
+            }
         }
         let fonts = [false, true].flatMap { bold in [false, true].map { theme.font(bold: bold, italic: $0) } }
         for run in runs {
             let color = run.color.map { theme.color(for: $0) } ?? theme.foreground
             let font = fonts[(run.bold ? 2 : 0) + (run.italic ? 1 : 0)]
             storage.enumerateAttribute(.foregroundColor, in: run.range) { value, range, _ in
-                if (value as? NSColor) != color { set(.foregroundColor, color, range) }
+                if (value as? NSColor) != color { edits.append((.foregroundColor, color, range)) }
             }
             storage.enumerateAttribute(.font, in: run.range) { value, range, _ in
-                if (value as? NSFont) != font { set(.font, font, range) }
+                if (value as? NSFont) != font { edits.append((.font, font, range)) }
             }
         }
-        if editing { storage.endEditing() }
+        guard !edits.isEmpty else { return }
+        storage.beginEditing()
+        for edit in edits {
+            if let value = edit.value {
+                storage.addAttribute(edit.key, value: value, range: edit.range)
+            } else {
+                storage.removeAttribute(edit.key, range: edit.range)
+            }
+        }
+        storage.endEditing()
     }
 }
 #endif

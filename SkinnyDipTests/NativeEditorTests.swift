@@ -510,6 +510,152 @@ struct NativeEditorTests {
         #expect((edited.first?.location ?? 0) >= storage.length - 5)
     }
 
+    private func installForeignHighlighting(in storage: NSTextStorage) {
+        let whole = NSRange(location: 0, length: storage.length)
+        storage.beginEditing()
+        storage.addAttributes([
+            .font: NSFont.boldSystemFont(ofSize: 31),
+            .foregroundColor: NSColor.systemRed,
+            .backgroundColor: NSColor.systemYellow,
+            .underlineColor: NSColor.systemPink,
+            .underlineStyle: NSUnderlineStyle.single.rawValue,
+        ], range: whole)
+        // Keep distinct live runs, including one at location zero, so cleanup
+        // cannot pass by handling only the first or last attribute run.
+        let first = NSRange(location: 0, length: min(2, whole.length))
+        storage.addAttributes([
+            .foregroundColor: NSColor.systemMint,
+            .backgroundColor: NSColor.systemPurple,
+            .underlineColor: NSColor.systemOrange,
+            .underlineStyle: NSUnderlineStyle.double.rawValue,
+        ], range: first)
+        storage.endEditing()
+    }
+
+    private func expectCompleteThemeHighlighting(
+        in storage: NSTextStorage,
+        source: String,
+        theme: NativeEditorTheme
+    ) {
+        #expect(storage.string == source)
+        #expect(storage.length == (source as NSString).length)
+        let runs = highlightRuns(for: highlightSpans(in: source), length: storage.length)
+        var enumeratedRanges: [NSRange] = []
+        var covered = 0
+        storage.enumerateAttributes(in: NSRange(location: 0, length: storage.length)) { attributes, range, _ in
+            enumeratedRanges.append(range)
+            #expect(range.location == covered, "Attribute ranges cover the complete storage without gaps")
+            #expect(attributes[.backgroundColor] == nil)
+            #expect(attributes[.underlineColor] == nil)
+            #expect(attributes[.underlineStyle] == nil)
+            for index in range.location ..< NSMaxRange(range) {
+                guard let run = runs.first(where: { NSLocationInRange(index, $0.range) }) else {
+                    Issue.record("No parsed highlight run at UTF-16 offset \(index)")
+                    continue
+                }
+                let font = theme.font(bold: run.bold, italic: run.italic)
+                let color = run.color.map { theme.color(for: $0) } ?? theme.foreground
+                #expect(attributes[.font] as? NSFont == font, "Theme font at UTF-16 offset \(index)")
+                #expect(attributes[.foregroundColor] as? NSColor == color, "Theme foreground at UTF-16 offset \(index)")
+            }
+            covered = NSMaxRange(range)
+        }
+        #expect(covered == storage.length)
+        if storage.length > 0 {
+            #expect(enumeratedRanges.first?.location == 0)
+            #expect(!enumeratedRanges.isEmpty)
+        }
+    }
+
+    @Test func highlightingIsolatesForeignAttributesAcrossWholeStorage() throws {
+        let text = "import * as iOS"
+        let harness = NativeEditorHarness(text: text)
+        defer { harness.teardown() }
+        let storage = try #require(harness.textView.textStorage)
+        installForeignHighlighting(in: storage)
+
+        harness.coordinator.highlightNow()
+
+        expectCompleteThemeHighlighting(
+            in: storage, source: text, theme: NativeEditorTheme(vars: harness.themeVars)
+        )
+        #expect(harness.textView.undoManager?.canUndo == false)
+        #expect(harness.model.textWrites == 0)
+    }
+
+    @Test func highlightingIsolatesAttributesWithoutChangingNestedTraits() throws {
+        let text = "# Head\n\n**bold** and *it* and ***bi*** x\n"
+        let harness = NativeEditorHarness(text: text)
+        defer { harness.teardown() }
+        let storage = try #require(harness.textView.textStorage)
+        installForeignHighlighting(in: storage)
+
+        harness.coordinator.highlightNow()
+
+        let theme = NativeEditorTheme(vars: harness.themeVars)
+        expectCompleteThemeHighlighting(in: storage, source: text, theme: theme)
+        func font(at index: Int) -> NSFont? {
+            storage.attribute(.font, at: index, effectiveRange: nil) as? NSFont
+        }
+        #expect(font(at: 10) == theme.font(bold: true, italic: false))
+        #expect(font(at: 22) == theme.font(bold: false, italic: true))
+        #expect(font(at: 33) == theme.font(bold: true, italic: true))
+        #expect(font(at: 39) == theme.font(bold: false, italic: false))
+    }
+
+    @Test func highlightingThemeChangeIsolatesWholeStorage() throws {
+        let text = "***bi*** and import * as iOS"
+        let harness = NativeEditorHarness(text: text)
+        defer { harness.teardown() }
+        let storage = try #require(harness.textView.textStorage)
+        installForeignHighlighting(in: storage)
+        harness.themeVars["--fg"] = "#102030"
+        harness.themeVars["--emphasis"] = "#405060"
+        harness.themeVars["--marker"] = "#607080"
+        harness.themeVars["--editor-font-size"] = "26.0px"
+        harness.themeVars["--zoom"] = "2.0"
+
+        harness.update()
+
+        let theme = NativeEditorTheme(vars: harness.themeVars)
+        #expect(theme.fontSize == 26)
+        expectCompleteThemeHighlighting(in: storage, source: text, theme: theme)
+        #expect(storage.string == text)
+        #expect(harness.model.textWrites == 0)
+    }
+
+    @Test func highlightingMarkdownToPlainRestoresWholeStorage() throws {
+        let text = "import * as iOS"
+        let harness = NativeEditorHarness(text: "***bi***")
+        defer { harness.teardown() }
+        let storage = try #require(harness.textView.textStorage)
+        storage.replaceCharacters(in: NSRange(location: 0, length: storage.length), with: text)
+        installForeignHighlighting(in: storage)
+
+        harness.coordinator.highlightNow()
+
+        expectCompleteThemeHighlighting(
+            in: storage, source: text, theme: NativeEditorTheme(vars: harness.themeVars)
+        )
+        #expect(storage.attribute(.font, at: 0, effectiveRange: nil) as? NSFont
+            == NativeEditorTheme(vars: harness.themeVars).font)
+    }
+
+    @Test func highlightingEmptyStorageIsANoOp() throws {
+        let harness = NativeEditorHarness(text: "")
+        defer { harness.teardown() }
+        let storage = try #require(harness.textView.textStorage)
+
+        harness.coordinator.highlightNow()
+
+        expectCompleteThemeHighlighting(
+            in: storage, source: "", theme: NativeEditorTheme(vars: harness.themeVars)
+        )
+        #expect(storage.length == 0)
+        #expect(harness.textView.undoManager?.canUndo == false)
+        #expect(harness.model.textWrites == 0)
+    }
+
     /// Bold and italic are display-only: they follow the parse, so a run that
     /// stops being `**strong**` goes back to Regular, and the text never changes.
     @Test func highlightingSetsBoldAndItalic() throws {
