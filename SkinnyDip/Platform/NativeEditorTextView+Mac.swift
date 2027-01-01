@@ -41,6 +41,9 @@ final class NativeEditorTextView: NSTextView, EditorResponder {
     /// True while the session sets selections itself: no session reset.
     var occurrenceApplying = false
 
+    /// One bounded selection-only Split step (⌘U Undo Selection).
+    var splitSelectionHistory: SplitSelectionHistory?
+
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
         guard let window else { return }
@@ -230,6 +233,7 @@ final class NativeEditorTextView: NSTextView, EditorResponder {
         case EditorResponders.redoSelector:
             return undoManager?.canRedo ?? false
         default:
+            if let action = item.action, let valid = validatesSplitSelectionItem(action) { return valid }
             if let action = item.action, let valid = validatesOccurrenceItem(action) { return valid }
             return super.validateUserInterfaceItem(item)
         }

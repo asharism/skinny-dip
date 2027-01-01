@@ -17,6 +17,8 @@ struct SelectionCommands: Commands {
                 .keyboardShortcut("d")
             Button("Select All Occurrences") { send(#selector(NativeEditorTextView.skinnyDipSelectAllOccurrences(_:))) }
                 .keyboardShortcut("l", modifiers: [.command, .shift])
+            Button(NativeEditorTextView.splitSelectionMenuTitle) { send(#selector(NativeEditorTextView.skinnyDipSplitSelectionIntoLines(_:))) }
+                .help("Split each selected logical Markdown Source line into its own selection. Soft-wrapped rows are not split.")
             Button("Undo Selection") { send(#selector(NativeEditorTextView.skinnyDipUndoSelection(_:))) }
                 .keyboardShortcut("u")
 

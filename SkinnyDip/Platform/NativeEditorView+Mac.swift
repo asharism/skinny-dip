@@ -407,6 +407,7 @@ struct NativeEditorView: NSViewRepresentable {
             guard let textView, !isApplyingRemoteEdit else { return }
             // A text edit invalidates the occurrence session's term and ranges.
             textView.occurrenceSessionEndedByExternalSelection()
+            textView.splitSelectionDidMove()
             linesDidChange()
             refreshCurrentLine()
             if !textView.multiExtras.isEmpty {
@@ -439,6 +440,7 @@ struct NativeEditorView: NSViewRepresentable {
 
         func textViewDidChangeSelection(_ notification: Notification) {
             guard let textView, !textView.multiApplying else { return }
+            textView.splitSelectionDidMove()
             // Moving the caret can scroll on purpose; don't undo it when a
             // pending reflow finishes.
             cancelReflowRestore()

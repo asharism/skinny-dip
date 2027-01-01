@@ -88,10 +88,10 @@ extension NativeEditorTextView {
         scrollRangeToVisible(NSRange(location: last.lowerBound, length: last.count))
     }
 
-    /// ⌘U: remove the last selection ⌘D added; the previous one becomes
-    /// primary. With only the first selection left, collapse to its caret.
-    /// A selection-only step: never touches text undo.
+    /// ⌘U restores one unchanged Split result, else keeps its existing
+    /// occurrence history. Neither route registers text undo.
     @objc func skinnyDipUndoSelection(_ sender: Any?) {
+        if skinnyDipUndoSplitSelectionIfPossible() { return }
         guard !occurrenceAdded.isEmpty else { return }
         let removed = occurrenceAdded.removeLast()
         occurrenceApplying = true
@@ -131,6 +131,7 @@ extension NativeEditorTextView {
     }
 
     override func setSelectedRanges(_ ranges: [NSValue], affinity: NSSelectionAffinity, stillSelecting: Bool) {
+        splitSelectionDidMove()
         occurrenceSessionEndedByExternalSelection()
         // AppKit owning several ranges (column, find Select All): our extras
         // step aside so selections are not counted twice.
@@ -140,6 +141,7 @@ extension NativeEditorTextView {
     }
 
     override func setSelectedRange(_ charRange: NSRange, affinity: NSSelectionAffinity, stillSelecting: Bool) {
+        splitSelectionDidMove()
         if !multiApplying { multiBreakTyping() }
         super.setSelectedRange(charRange, affinity: affinity, stillSelecting: stillSelecting)
     }
@@ -165,7 +167,7 @@ extension NativeEditorTextView {
             guard ranges.count == 1 else { return false }
             return MarkdownEditing.occurrenceTerm(in: editorStateForOccurrences(ranges[0])) != nil
         case #selector(skinnyDipUndoSelection(_:)):
-            return !occurrenceAdded.isEmpty
+            return splitSelectionCanRestore || !occurrenceAdded.isEmpty
         default:
             return nil
         }
