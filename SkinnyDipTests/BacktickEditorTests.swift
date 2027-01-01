@@ -96,7 +96,11 @@ struct BacktickEditorTests {
         ] {
             let harness = makeHarness(text: original)
             let textView = try harness.focus()
-            textView.setSelectedRange(NSRange(location: range.lowerBound, length: range.count))
+            textView.setSelectedRange(
+                NSRange(location: range.lowerBound, length: range.count),
+                affinity: .upstream,
+                stillSelecting: false
+            )
 
             try type("`", harness)
             let expected = (original as NSString).replacingCharacters(
@@ -109,6 +113,11 @@ struct BacktickEditorTests {
             #expect(textView.undoManager?.canUndo == false)
             #expect(textView.string == original, "Input: \(original.debugDescription)")
             #expect(textView.selectedRange() == NSRange(location: range.lowerBound, length: range.count), "Input: \(original.debugDescription)")
+            #expect(textView.selectionAffinity == .upstream)
+            textView.undoManager?.redo()
+            #expect(textView.string == expected, "Input: \(original.debugDescription)")
+            #expect(textView.selectedRange() == NSRange(location: range.lowerBound + 1, length: 0), "Input: \(original.debugDescription)")
+            #expect(textView.selectionAffinity == .upstream, "Input: \(original.debugDescription)")
             harness.teardown()
         }
 
@@ -284,7 +293,7 @@ struct BacktickEditorTests {
         let harness = makeHarness(text: original)
         defer { harness.teardown() }
         let textView = try harness.focus()
-        textView.setSelectedRange(selection)
+        textView.setSelectedRange(selection, affinity: .upstream, stillSelecting: false)
 
         try type("`", harness)
         #expect(textView.string == (original as NSString).replacingCharacters(in: selection, with: "`"))
@@ -294,6 +303,11 @@ struct BacktickEditorTests {
         #expect(textView.undoManager?.canUndo == false)
         #expect(textView.string == original)
         #expect(textView.selectedRange() == selection)
+        #expect(textView.selectionAffinity == .upstream)
+        textView.undoManager?.redo()
+        #expect(textView.string == (original as NSString).replacingCharacters(in: selection, with: "`"))
+        #expect(textView.selectedRange() == NSRange(location: 9, length: 0))
+        #expect(textView.selectionAffinity == .upstream)
     }
 
     @Test func emptyStarAndUnderscoreRemainLiteral() throws {
@@ -312,8 +326,9 @@ struct BacktickEditorTests {
         let harness = makeHarness(text: "hello")
         defer { harness.teardown() }
         let textView = try harness.focus()
-        textView.setSelectedRange(NSRange(location: 1, length: 3))
+        textView.setSelectedRange(NSRange(location: 1, length: 3), affinity: .upstream, stillSelecting: false)
         let affinity = textView.selectionAffinity
+        #expect(affinity == .upstream)
         harness.event {
             textView.insertText("`", replacementRange: NSRange(location: 1, length: 3))
         }

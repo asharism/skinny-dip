@@ -286,8 +286,15 @@ struct NativeEditorTests {
         #expect(textView.occurrenceTerm == nil)
         #expect(textView.occurrenceAdded.isEmpty)
         harness.press("d", .command, keyCode: 2)
+        #expect(textView.occurrenceTerm == "cat")
         #expect(textView.selectedRanges.map(\.rangeValue) == [NSRange(location: 0, length: 3), NSRange(location: 4, length: 3)])
         #expect(textView.occurrenceAdded.last == NSRange(location: 4, length: 3))
+        harness.press("d", .command, keyCode: 2)
+        #expect(textView.selectedRanges.map(\.rangeValue) == [
+            NSRange(location: 0, length: 3), NSRange(location: 4, length: 3), NSRange(location: 8, length: 3)
+        ])
+        #expect(textView.occurrenceAdded.last == NSRange(location: 8, length: 3))
+        #expect(textView.undoManager?.canUndo == false)
     }
 
     @Test func externalReplacementPreservesARequestedNonFirstPrimary() {

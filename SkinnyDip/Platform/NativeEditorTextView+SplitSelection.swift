@@ -128,7 +128,6 @@ extension NativeEditorTextView {
     override func didChangeText() {
         splitSelectionHistory = nil
         super.didChangeText()
-        didChangeTextDuringPendingNativeLiteral()
     }
 
     private func sameSplitSelections(

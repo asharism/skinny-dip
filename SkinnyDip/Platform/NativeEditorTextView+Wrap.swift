@@ -48,64 +48,29 @@ extension NativeEditorTextView {
         // An insert the Multi-Selection declined (autocorrect, marked text):
         // collapse so no stale extra caret survives a single-selection insert.
         if multiSelections.count > 1, !hasMarkedText(), !isWritingToolsActive { multiCollapse() }
-        // Native literal insertion remains AppKit's, including its delegate,
-        // replacement-range, and text-history ownership. Add only selection
-        // restoration for Backtick's exact original/post-insertion snapshots.
+        // Native literal Backticks use the same delegated text-edit boundary
+        // as the other commands: exactly one should-change/did-change decision.
+        // Unlike additional selection-only Undo callbacks, the exact snapshots
+        // here cannot be overwritten by AppKit's later text-Undo caret.
         if typed == "`", multiSelections.count == 1, !hasMarkedText(), !isWritingToolsActive {
-            insertNativeLiteralBacktick(string, replacementRange: replacementRange)
+            insertLiteralBacktick(replacementRange: replacementRange)
             return
         }
         super.insertText(string, replacementRange: replacementRange)
     }
 
-    private func insertNativeLiteralBacktick(_ string: Any, replacementRange: NSRange) {
+    private func insertLiteralBacktick(replacementRange: NSRange) {
         let before = multiSelectionSnapshot
-        let oldSource = self.string
         let range = replacementRange.location == NSNotFound ? selectedRange() : replacementRange
-        let replacement = (string as? String) ?? (string as? NSAttributedString)?.string ?? "`"
-        let after = MultiSelectionSnapshot(
-            selections: [(NSRange(location: range.location + replacement.utf16.count, length: 0), true)],
-            affinity: before.affinity
+        // Compute the caret from the replacement's UTF-16 size, never the
+        // replaced range's end. Accepted identical replacements count as edits;
+        // Source equality is deliberately not an acceptance signal.
+        let after = (NSRange(location: range.location + 1, length: 0), true)
+        multiApply(
+            [MultiSpan(range: range, replacement: "`")],
+            after: [after],
+            usesNativeRanges: before.usesNativeRanges
         )
-        // The one and only AppKit insertion: its own delegate decides acceptance,
-        // including identical replacements. Observe that accepted edit below.
-        nativeLiteralChangeAccepted = false
-        nativeLiteralInsertionPending = true
-        defer { nativeLiteralInsertionPending = false }
-        super.insertText(string, replacementRange: replacementRange)
-        guard nativeLiteralChangeAccepted else {
-            multiRestoreSelections(before)
-            return
-        }
-        multiRestoreSelections(after)
-        registerNativeLiteralSelectionUndo(before: before, oldSource: oldSource, after: after, newSource: self.string)
-    }
-
-    /// Called by the existing didChangeText override. That method is the native
-    /// accepted-edit notification; a vetoed input never emits it. It is scoped
-    /// to this pending input, so replacements elsewhere keep their own behavior.
-    func didChangeTextDuringPendingNativeLiteral() {
-        if nativeLiteralInsertionPending { nativeLiteralChangeAccepted = true }
-    }
-
-    /// Join AppKit's already-open literal-input group; never open another one
-    /// or replace text a second time. The inverse restores the range only when
-    /// its expected Source is current so an intervening edit cannot be undone
-    /// into a stale selection. Recursion joins the other direction's group.
-    private func registerNativeLiteralSelectionUndo(
-        before: MultiSelectionSnapshot,
-        oldSource: String,
-        after: MultiSelectionSnapshot,
-        newSource: String
-    ) {
-        guard allowsUndo, let undoManager else { return }
-        undoManager.registerUndo(withTarget: self) { textView in
-            guard textView.string == newSource, textView.multiSelections.count == 1 else { return }
-            textView.multiRestoreSelections(before)
-            textView.registerNativeLiteralSelectionUndo(
-                before: after, oldSource: newSource, after: before, newSource: oldSource
-            )
-        }
     }
 
     @objc func skinnyDipToggleBold(_ sender: Any?) {

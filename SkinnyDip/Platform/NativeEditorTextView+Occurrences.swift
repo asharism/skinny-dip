@@ -33,6 +33,18 @@ extension NativeEditorTextView {
     @objc func skinnyDipAddNextOccurrence(_ sender: Any?) {
         let ranges = selectedRanges.map(\.rangeValue)
         if occurrenceTerm == nil {
+            // External replacement intentionally clears term/offset history but
+            // preserves the native ranges. A subsequent command starts from
+            // those CURRENT selections, not the cleared occurrence's anchors.
+            // AppKit keeps these nonempty selections in document order; adopt
+            // the last as primary before the next addition extends the session.
+            if ranges.count > 1, let anchor = ranges.last,
+               let start = MarkdownEditing.occurrenceTerm(in: editorStateForOccurrences(anchor)) {
+                occurrenceTerm = start.term
+                occurrenceWholeWord = start.wholeWord
+                occurrenceAdded = ranges
+                return
+            }
             guard ranges.count == 1,
                   let start = MarkdownEditing.occurrenceTerm(in: editorStateForOccurrences(ranges[0]))
             else { return }
@@ -145,7 +157,8 @@ extension NativeEditorTextView {
         let oldRanges = selectedRanges
         let oldAffinity = selectionAffinity
         nativeEditorTrace("OCCURRENCES phase:before ranges:\(oldRanges)->\(ranges) affinity:\(oldAffinity)->\(affinity) term:\(occurrenceTerm ?? "nil") added:\(occurrenceAdded) applying:\(occurrenceApplying) group:\(undoManager?.groupingLevel ?? -1)")
-        if ranges.map(\.rangeValue) != oldRanges.map(\.rangeValue) || affinity != oldAffinity {
+        if !occurrenceApplying,
+           ranges.map(\.rangeValue) != oldRanges.map(\.rangeValue) || affinity != oldAffinity {
             occurrenceSessionEndedByExternalSelection()
             nativeEditorTrace("OCCURRENCES phase:external-clear term:\(occurrenceTerm ?? "nil") added:\(occurrenceAdded)")
         }
