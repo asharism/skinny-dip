@@ -8,6 +8,12 @@ The anchors are Preview-only, like `data-lang` (ADR-0004). `BareHTML`, and so Co
 
 We rejected two-way sync for the MVP. With two scroll sources, each one moves the other, which needs guards against feedback loops and jitters on images and tables. The workflow is "write on the left, glance right". If two-way is missed, it can be added on top of the same anchors.
 
+## Resizing keeps the reader's place
+
+The Editor preserves the first visible source line, including its fractional line offset, while the window reflows. TextKit otherwise retains a pixel offset that can refer to different text after wrapping changes, which used to make Scroll Sync move the Preview away from the text being read. When the width changes, scroll to the anchor once TextKit layout settles and report the corrected viewport; complete layout before translating the source line to a new offset. Intermediate widths keep the original anchor. An explicit scroll, selection change, or external document replacement cancels a pending restoration.
+
+The native-editor suite drives this with a hosted, resizable window. `resizeWindow`, `scrollEditor`, `assertViewport`, and the recorded viewport fields in DebugDrive allow the real SwiftUI window to verify the same behavior. The Preview continues to calculate its offset from source anchors; it does not restore its own scroll position after a resize while sync is on.
+
 ## Consequences
 
 - `PreviewHTML` and `BareHTML` differ in one more attribute. The existing test that checks "Preview equals Bare apart from `data-lang`" grows to cover `data-source-line`.

@@ -18,6 +18,14 @@ struct DebugDriveTests {
         #expect(bare.steps.first?.ms == 5)
     }
 
+    @Test func parsesResizeViewportSteps() throws {
+        let script = try DriveScript.parse(Data(#"[{"step":"resizeWindow","width":640,"height":480},{"step":"scrollEditor","line":120},{"step":"assertViewport","expectedTopLine":120}]"#.utf8))
+        #expect(script.steps[0].width == 640)
+        #expect(script.steps[0].height == 480)
+        #expect(script.steps[1].line == 120)
+        #expect(script.steps[2].expectedTopLine == 120)
+    }
+
     @Test func rejectsMalformedJSON() {
         #expect(throws: (any Error).self) { try DriveScript.parse(Data("nope".utf8)) }
     }

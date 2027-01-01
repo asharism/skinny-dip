@@ -51,6 +51,9 @@ struct NativeEditorView: NSViewRepresentable {
         private var isBindingSyncPending = false
         private var debounceTask: Task<Void, Never>?
         private var viewportScheduled = false
+        private var lastTextWidth: CGFloat?
+        private var reflowAnchor: EditorViewport?
+        private var reflowRestoreTask: Task<Void, Never>?
         private var lines: LineNumbering?
         private(set) var gutter: NativeEditorGutter
         /// Where the current-line band was last drawn, so a caret move redraws only the two bands.
@@ -108,6 +111,7 @@ struct NativeEditorView: NSViewRepresentable {
             textView.editorCoordinator = self
             self.textView = textView
             self.scrollView = scrollView
+            lastTextWidth = textView.bounds.width
             gutter.digits = LineNumbering.digits(forLineCount: lineNumbering(of: parent.text).count)
             applyTheme(to: textView)
             // The opening text is not an edit: no undo step.
@@ -167,6 +171,7 @@ struct NativeEditorView: NSViewRepresentable {
         }
 
         func tearDown() {
+            cancelReflowRestore()
             debounceTask?.cancel()
             highlighter?.cancel()
             highlighter = nil
@@ -202,6 +207,9 @@ struct NativeEditorView: NSViewRepresentable {
 
         /// An outside change (Scratch restore, a reload): one undoable edit.
         private func replaceAll(with text: String, in textView: NativeEditorTextView) {
+            // A reload must go to its own position, not an anchor belonging to
+            // the document and viewport it replaces.
+            cancelReflowRestore()
             isApplyingRemoteEdit = true
             defer { isApplyingRemoteEdit = false }
             let previousCaret = textView.selectedRange().location
@@ -320,6 +328,9 @@ struct NativeEditorView: NSViewRepresentable {
 
         func textViewDidChangeSelection(_ notification: Notification) {
             guard let textView, !textView.multiApplying else { return }
+            // Moving the caret can scroll on purpose; don't undo it when a
+            // pending reflow finishes.
+            cancelReflowRestore()
             refreshCurrentLine()
             textView.multiRefreshCarets()
             let count = textView.multiSelections.count
@@ -382,9 +393,44 @@ struct NativeEditorView: NSViewRepresentable {
         }
 
         @objc private func frameChanged(_ notification: Notification) {
+            if let textView {
+                let width = textView.bounds.width
+                if lastTextWidth == nil {
+                    lastTextWidth = width
+                } else if abs(width - (lastTextWidth ?? width)) > 0.5 {
+                    // TextKit keeps the old pixel offset when wrapping changes. Keep
+                    // the source line instead: it is the reader's actual position,
+                    // and the Preview's Scroll Sync depends on it (ADR-0006).
+                    if reflowAnchor == nil { reflowAnchor = parent.controller.viewport }
+                    lastTextWidth = width
+                    reflowRestoreTask?.cancel()
+                    reflowRestoreTask = Task { @MainActor [weak self] in
+                        // One resize can emit several intermediate widths. Hold the
+                        // original source-line anchor until TextKit settles.
+                        try? await Task.sleep(for: .milliseconds(32))
+                        guard !Task.isCancelled else { return }
+                        self?.restoreViewportAfterWidthChange()
+                    }
+                }
+            }
             invalidateGutter()
             refreshCurrentLine()
             textView?.multiRefreshCarets()
+        }
+
+        private func restoreViewportAfterWidthChange() {
+            guard let anchor = reflowAnchor else { return }
+            reflowAnchor = nil
+            reflowRestoreTask = nil
+            lastTextWidth = textView?.bounds.width
+            scroll(to: anchor)
+            reportViewport()
+        }
+
+        private func cancelReflowRestore() {
+            reflowRestoreTask?.cancel()
+            reflowRestoreTask = nil
+            reflowAnchor = nil
         }
 
         @objc private func windowKeyChanged(_ notification: Notification) {
@@ -439,18 +485,31 @@ struct NativeEditorView: NSViewRepresentable {
 
         /// Scrolls so `line` (1-based) is at the top. Tests and the debug soak use it.
         func scrollToLine(_ line: Int) {
+            // A deliberate jump supersedes any pending layout restoration.
+            cancelReflowRestore()
+            scroll(to: EditorViewport(topLine: line, fraction: 0))
+        }
+
+        private func scroll(to viewport: EditorViewport) {
             guard let textView,
                   let layoutManager = textView.textLayoutManager,
                   let contentManager = layoutManager.textContentManager
             else { return }
-            let offset = lineNumbering(of: textView.string).start(ofLine: line)
-            guard let location = contentManager.location(layoutManager.documentRange.location, offsetBy: offset),
-                  let range = NSTextRange(location: layoutManager.documentRange.location, end: location)
+            let offset = lineNumbering(of: textView.string).start(ofLine: viewport.topLine)
+            guard let location = contentManager.location(layoutManager.documentRange.location, offsetBy: offset)
             else { return }
-            layoutManager.ensureLayout(for: range)
+            // A viewport-sized range stops short of an offscreen line after
+            // reflow, leaving a stale, zero-height fragment at the last layout
+            // boundary. Materialize the document before mapping its line to y.
+            layoutManager.ensureLayout(for: layoutManager.documentRange)
             textView.sizeToFit()
             guard let fragment = layoutManager.textLayoutFragment(for: location) else { return }
-            textView.scroll(NSPoint(x: 0, y: fragment.layoutFragmentFrame.minY + textView.textContainerOrigin.y))
+            let frame = fragment.layoutFragmentFrame
+            let target = NSPoint(
+                x: 0,
+                y: frame.minY + frame.height * viewport.fraction + textView.textContainerOrigin.y
+            )
+            textView.scroll(target)
         }
     }
 }
