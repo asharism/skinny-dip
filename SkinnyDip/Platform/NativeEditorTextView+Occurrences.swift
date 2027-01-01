@@ -143,8 +143,9 @@ extension NativeEditorTextView {
 
     override func setSelectedRanges(_ ranges: [NSValue], affinity: NSSelectionAffinity, stillSelecting: Bool) {
         let oldRanges = selectedRanges
-        nativeEditorTrace("OCCURRENCES phase:before ranges:\(oldRanges)->\(ranges) term:\(occurrenceTerm ?? "nil") added:\(occurrenceAdded) applying:\(occurrenceApplying) group:\(undoManager?.groupingLevel ?? -1)")
-        if ranges.map(\.rangeValue) != oldRanges.map(\.rangeValue) {
+        let oldAffinity = selectionAffinity
+        nativeEditorTrace("OCCURRENCES phase:before ranges:\(oldRanges)->\(ranges) affinity:\(oldAffinity)->\(affinity) term:\(occurrenceTerm ?? "nil") added:\(occurrenceAdded) applying:\(occurrenceApplying) group:\(undoManager?.groupingLevel ?? -1)")
+        if ranges.map(\.rangeValue) != oldRanges.map(\.rangeValue) || affinity != oldAffinity {
             occurrenceSessionEndedByExternalSelection()
             nativeEditorTrace("OCCURRENCES phase:external-clear term:\(occurrenceTerm ?? "nil") added:\(occurrenceAdded)")
         }

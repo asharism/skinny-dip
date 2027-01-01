@@ -138,6 +138,31 @@ struct OccurrenceEditorTests {
         #expect(textView.occurrenceAdded.isEmpty)
     }
 
+    @Test func identicalNativeSelectionRestatementPreservesOnlyIdenticalAffinity() throws {
+        let harness = NativeEditorHarness(text: "cat cat")
+        defer { harness.teardown() }
+        let textView = try harness.focus()
+        textView.setSelectedRange(NSRange(location: 0, length: 0))
+        harness.press("d", .command, keyCode: 2)
+        harness.press("d", .command, keyCode: 2)
+        let nativeRanges = textView.selectedRanges
+        let originalAffinity = textView.selectionAffinity
+        #expect(nativeRanges.map(\.rangeValue) == [NSRange(location: 0, length: 3), NSRange(location: 4, length: 3)])
+        #expect(textView.occurrenceAdded == nativeRanges.map(\.rangeValue))
+
+        textView.setSelectedRanges(nativeRanges, affinity: originalAffinity, stillSelecting: false)
+        #expect(textView.occurrenceTerm == "cat")
+        #expect(textView.occurrenceAdded == nativeRanges.map(\.rangeValue))
+
+        let changedAffinity: NSSelectionAffinity = originalAffinity == .upstream ? .downstream : .upstream
+        textView.setSelectedRanges(nativeRanges, affinity: changedAffinity, stillSelecting: false)
+        #expect(textView.selectedRanges.map(\.rangeValue) == nativeRanges.map(\.rangeValue))
+        #expect(textView.selectionAffinity == changedAffinity)
+        #expect(textView.string == "cat cat")
+        #expect(textView.occurrenceTerm == nil)
+        #expect(textView.occurrenceAdded.isEmpty)
+    }
+
     @Test func selectionMenuHasTheOccurrenceCommands() throws {
         let menu = try #require(NSApp.mainMenu?.items.first { $0.title == SelectionCommands.menuTitle }?.submenu)
         let expected: [(String, String, NSEvent.ModifierFlags, Selector)] = [
