@@ -86,11 +86,11 @@ struct BacktickEditorTests {
 
             try type("`", harness)
             let expected = (original as NSString).replacingCharacters(in: NSRange(location: caret, length: 0), with: "`")
-            #expect(textView.string == expected, original.debugDescription)
-            #expect(textView.selectedRange() == NSRange(location: caret + 1, length: 0), original.debugDescription)
+            #expect(textView.string == expected, "Input: \(original.debugDescription)")
+            #expect(textView.selectedRange() == NSRange(location: caret + 1, length: 0), "Input: \(original.debugDescription)")
             textView.undoManager?.undo()
-            #expect(textView.string == original, original.debugDescription)
-            #expect(textView.selectedRange() == NSRange(location: caret, length: 0), original.debugDescription)
+            #expect(textView.string == original, "Input: \(original.debugDescription)")
+            #expect(textView.selectedRange() == NSRange(location: caret, length: 0), "Input: \(original.debugDescription)")
             harness.teardown()
         }
 
