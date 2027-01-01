@@ -17,7 +17,7 @@ extension NativeEditorTests {
             affinity: .downstream
         )
         initial.apply(to: textView)
-        harness.event { textView.moveLinesDown(nil) }
+        harness.event { harness.press(.downArrow, .option) }
         #expect(textView.string == "c\r\naa\r\nb\r\nd")
         let after = MultiSelectionScript(
             primary: NSRange(location: 3, length: 2),
@@ -82,7 +82,7 @@ extension NativeEditorTests {
         textView.multiExtras = [NSRange(location: 6, length: 0)]
         #expect(textView.multiActive)
         #expect(textView.undoManager?.canUndo == false)
-        harness.event { textView.moveLinesDown(nil) }
+        harness.event { harness.press(.downArrow, .option) }
         #expect(textView.string == before)
         #expect(textView.multiSelections.map(\.range) == [
             NSRange(location: 5, length: 0), NSRange(location: 6, length: 0),
