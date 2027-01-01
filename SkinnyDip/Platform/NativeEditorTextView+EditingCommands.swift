@@ -79,6 +79,12 @@ extension NativeEditorTextView {
             didChangeText()
         }
         allowsUndo = allowedUndo
+        // A delegate veto is a no-op: do not move the selection to an insertion
+        // that never happened, and do not register undo for it.
+        guard changed else {
+            breakUndoCoalescing()
+            return
+        }
         setSelectedRange(selection)
         breakUndoCoalescing()
         guard changed, allowedUndo else { return }
