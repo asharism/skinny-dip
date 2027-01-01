@@ -1,6 +1,6 @@
 # Editor fidelity benchmark: Sublime Text 4
 
-> Research, not a parity claim or implementation. Skinny base: `d565e277` (`origin/main`). Source inspection only: neither application was run and no destination-app paste test was performed. Source references and cited test fixtures are not claims that tests were executed.
+> Research, not a parity claim or implementation. Skinny base: `d829b036` (`origin/main`). Source inspection only: neither application was run and no destination-app paste test was performed. Source references and cited test fixtures are not claims that tests were executed.
 
 ## Recommendation
 Commission **(1) Markdown-context typing**, then **(2) selection-history and find fidelity**, with **(3) a thin-text responsiveness harness** as the enabling gate. Preserve Skinny's literal Markdown, native-macOS editing, and Markdown → rich-copy product advantage. A list of shortcut names is not evidence of fidelity. **Split into Lines is absent in Skinny** and is included in increment 2 as a proposed operation with an explicit binding decision.
