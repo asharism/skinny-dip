@@ -13,6 +13,34 @@ struct OccurrenceTests {
         #expect(term.range == 4..<7)
     }
 
+    @Test func quickAddNextUsesDefaultSublimeWordSeparators() throws {
+        for fixture in ["foo|_bar", "|foo_bar"] {
+            let term = try #require(MarkdownEditing.occurrenceTerm(in: EditFixture.state(fixture)))
+            #expect(term.term == "foo_bar")
+            #expect(term.wholeWord)
+            #expect(term.range == 0..<7)
+        }
+        let plain = try #require(MarkdownEditing.occurrenceTerm(in: EditFixture.state("foo|bar")))
+        #expect(plain.term == "foobar")
+        #expect(plain.range == 0..<6)
+        #expect(MarkdownEditing.occurrences(of: "cat", wholeWord: true, in: "_cat_").isEmpty)
+        #expect(MarkdownEditing.occurrences(of: "cat", wholeWord: false, in: "_cat_") == [1..<4])
+    }
+
+    @Test func configuredPunctuationAndWhitespaceSeparateOccurrenceWords() throws {
+        let separators = "./\\()\"'-:,.;<>~!@#$%^&*|+=[]{}`~? \t\n\r\n"
+        for separator in separators {
+            let length = separator.utf16.count
+            let state = EditorState(text: "\(separator)foo", selections: [length..<length], primaryIndex: 0)
+            let term = try #require(MarkdownEditing.occurrenceTerm(in: state), "separator: \(separator.debugDescription)")
+            #expect(term.term == "foo", "separator: \(separator.debugDescription)")
+            #expect(term.range == length..<(length + 3), "separator: \(separator.debugDescription)")
+
+            let matches = MarkdownEditing.occurrences(of: "cat", wholeWord: true, in: "cat\(separator)cat")
+            #expect(matches == [0..<3, (3 + length)..<(6 + length)], "separator: \(separator.debugDescription)")
+        }
+    }
+
     @Test func termFromSelectionIsSubstring() {
         let state = EditFixture.state("one «tw»o three")
         let term = try! #require(MarkdownEditing.occurrenceTerm(in: state))
@@ -74,6 +102,20 @@ struct OccurrenceTests {
     @Test func substringModeFindsOverlappingMatches() {
         let matches = MarkdownEditing.occurrences(of: "aa", wholeWord: false, in: "aaa")
         #expect(matches == [0..<2, 1..<3])
+    }
+
+    @Test func nfdAndEmojiTermPreservesExactSourceAndUTF16Offsets() throws {
+        let source = "cafe\u{301}_👋🏽"
+        let state = EditorState(text: source, selections: [3..<3], primaryIndex: 0)
+        let term = try #require(MarkdownEditing.occurrenceTerm(in: state))
+        #expect(Array(term.term.utf16) == Array(source.utf16))
+        #expect(term.range == 0..<10)
+        #expect(term.wholeWord)
+    }
+
+    @Test func wholeWordBoundariesIncludeEmojiAndNFDGraphemes() {
+        let matches = MarkdownEditing.occurrences(of: "cat", wholeWord: true, in: "cat👋 cat\u{301} cat")
+        #expect(matches == [11..<14])
     }
 
     @Test func wholeWordBoundaryUsesWholeGraphemes() {
