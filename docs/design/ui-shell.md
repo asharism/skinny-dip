@@ -65,6 +65,7 @@ The same title goes into `NSWindow.title`, so the Window menu and Mission Contro
 | Action | Key or gesture |
 | --- | --- |
 | New Tab (an untitled document in this window) | ⌘T and ⌘N |
+| New Tab from Clipboard | File ▸ New Tab from Clipboard, menu only; converts the clipboard once through Paste as Markdown and opens the selected, ordinary Scratch Document next to the current Tab (§8). No Tab is created for empty or unusable conversion |
 | Close Tab | ⌘W, or the ✕. **Never prompts** (§8): saved files are autosaved first; a non-empty untitled Tab goes to Recently Closed |
 | Reopen Closed Tab | ⇧⌘T (the latest); File ▸ Recently Closed lists the rest |
 | Duplicate | ⇧⌘S (File ▸ Duplicate), the Editor header button, or the Tab's right-click menu |
@@ -242,7 +243,7 @@ The default is **Match System** using Paper and Ink.
 | `scratchOrder` | [String] (scratch ids in Tab order) | [] |
 | `demotesHeadings`, `bordersTables`, `newlinesAsBreaks` | Bool | `RenderOptions.default` (exist) |
 
-## 8. Documents: autosave, scratch, Recently Closed, undo, Duplicate
+## 8. Documents: autosave, scratch, Recently Closed, undo, Duplicate, clipboard Tabs
 
 See ADR-0007. **Skinny never asks "Do you want to save?".**
 
@@ -264,6 +265,7 @@ See ADR-0007. **Skinny never asks "Do you want to save?".**
   - Entries older than 30 days are deleted on launch.
 - **Undo:** the native editor's `NSUndoManager` keeps undo in memory only, for scratch documents and saved files alike. `NSUndoManager` can't be serialized, so a reopened scratch document comes back with its text but an empty undo stack (ADR-0010).
 - **Duplicate:** creates a new scratch document with the same text, titled "<title> copy" until edited (a saved `notes.md` gives "notes copy"; a scratch document gives "<suggested title> copy"), inserted as the Tab right after the current one, with the cursor at the start. Its undo history starts empty.
+- **New Tab from Clipboard:** File ▸ New Tab from Clipboard reads the pasteboard once and applies the existing Paste as Markdown conversion (ADR-0016). Useful non-whitespace text opens a new Scratch Document next to the current Tab, selected with its ordinary suggested title and an independent undo history; the current document and clipboard are untouched. With no document host, the usual front/new-window behavior applies. The menu item is disabled when no recognized flavor is available, but conversion still guards the action: empty, whitespace-only or unusable input creates no Tab. There is no shortcut, save prompt or second conversion policy.
 
 ## 9. Out of scope here
 

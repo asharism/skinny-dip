@@ -129,3 +129,7 @@ A Paste Target fixed when cheap, where a known defect can ship: Word, Gmail web,
 **Paste as Markdown**:
 Pasting rich text from another app into the editor as its Markdown equivalent.
 _Avoid_: import, HTML paste
+
+**New Tab from Clipboard**:
+The File menu's command for opening the clipboard's converted text as a new ordinary Scratch Document next to the current Tab; it has no shortcut and never changes the source pasteboard or the existing document.
+_Avoid_: clipboard import, paste here

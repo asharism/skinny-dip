@@ -7,18 +7,29 @@ import MarkdownCore
 final class DocumentCommandWindowState: ObservableObject {
     static let shared = DocumentCommandWindowState()
     @Published private(set) var revision = 0
+    @Published private(set) var canPasteFromPasteboard = NSPasteboard.general.canPasteFromPasteboard
     private var observers: [NSObjectProtocol] = []
 
     private init() {
-        for name in [NSWindow.didBecomeKeyNotification, NSWindow.didResignKeyNotification, NSApplication.didBecomeActiveNotification] {
+        // Copying switches flavors synchronously; becoming active catches an
+        // external app's copy. This is availability, not proof of conversion.
+        for name in [NSWindow.didBecomeKeyNotification, NSWindow.didResignKeyNotification, NSApplication.didBecomeActiveNotification, .skinnyDipDidCopy] {
             observers.append(NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
-                MainActor.assumeIsolated { self?.revision += 1 }
+                MainActor.assumeIsolated { self?.refreshClipboardAvailability() }
             })
         }
+    }
+
+    func refreshClipboardAvailability() {
+        revision += 1
+        let available = NSPasteboard.general.canPasteFromPasteboard
+        if canPasteFromPasteboard != available { canPasteFromPasteboard = available }
     }
 }
 
 struct TabCommands: Commands {
+    @ObservedObject private var commandState = DocumentCommandWindowState.shared
+
     var body: some Commands {
         CommandGroup(replacing: .newItem) {
             Button("New") {
@@ -29,6 +40,12 @@ struct TabCommands: Commands {
                 DocumentTabs.newDocument(in: DocumentTabs.frontDocumentWindow())
             }
             .keyboardShortcut("t", modifiers: .command)
+        }
+        CommandGroup(after: .newItem) {
+            Button(NewTabFromClipboardCommand.title) {
+                NewTabFromClipboardCommand.perform()
+            }
+            .disabled(!commandState.canPasteFromPasteboard)
         }
         CommandMenu("Tabs") {
             ForEach(1...9, id: \.self) { number in
