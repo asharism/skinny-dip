@@ -140,6 +140,11 @@ struct NativeEditorView: NSViewRepresentable {
             self.parent = parent
             let next = NativeEditorTheme(vars: parent.themeVars)
             if next != theme, let textView {
+                if next.fontSize != theme.fontSize || next.lineHeight != theme.lineHeight {
+                    // TextKit preserves a pixel offset while restyling reflows
+                    // long paragraphs, which changes the line the user was reading.
+                    scheduleReflowRestore(of: parent.controller.viewport)
+                }
                 theme = next
                 gutter.theme = next
                 applyTheme(to: textView)
@@ -401,21 +406,25 @@ struct NativeEditorView: NSViewRepresentable {
                     // TextKit keeps the old pixel offset when wrapping changes. Keep
                     // the source line instead: it is the reader's actual position,
                     // and the Preview's Scroll Sync depends on it (ADR-0006).
-                    if reflowAnchor == nil { reflowAnchor = parent.controller.viewport }
+                    scheduleReflowRestore(of: parent.controller.viewport)
                     lastTextWidth = width
-                    reflowRestoreTask?.cancel()
-                    reflowRestoreTask = Task { @MainActor [weak self] in
-                        // One resize can emit several intermediate widths. Hold the
-                        // original source-line anchor until TextKit settles.
-                        try? await Task.sleep(for: .milliseconds(32))
-                        guard !Task.isCancelled else { return }
-                        self?.restoreViewportAfterWidthChange()
-                    }
                 }
             }
             invalidateGutter()
             refreshCurrentLine()
             textView?.multiRefreshCarets()
+        }
+
+        private func scheduleReflowRestore(of anchor: EditorViewport) {
+            if reflowAnchor == nil { reflowAnchor = anchor }
+            reflowRestoreTask?.cancel()
+            reflowRestoreTask = Task { @MainActor [weak self] in
+                // One resize can emit several intermediate widths. Hold the
+                // original source-line anchor until TextKit settles.
+                try? await Task.sleep(for: .milliseconds(32))
+                guard !Task.isCancelled else { return }
+                self?.restoreViewportAfterWidthChange()
+            }
         }
 
         private func restoreViewportAfterWidthChange() {

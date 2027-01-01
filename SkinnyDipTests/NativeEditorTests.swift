@@ -432,6 +432,26 @@ struct NativeEditorTests {
         #expect(harness.controller.viewport.topLine == 120)
     }
 
+    @Test func zoomingTextKeepsEditorViewport() async throws {
+        let text = (1...200).map {
+            "Paragraph \($0): The reading place must remain stable when the text size changes and long text wraps differently."
+        }.joined(separator: "\n\n")
+        let harness = NativeEditorHarness(text: text)
+        defer { harness.teardown() }
+
+        harness.coordinator.scrollToLine(200)
+        try await harness.waitForController { $0.viewport.topLine == 200 }
+        let before = harness.controller.viewport
+
+        harness.themeVars["--editor-font-size"] = "26.0px"
+        harness.themeVars["--zoom"] = "2.0"
+        harness.update()
+        harness.display()
+        try await Task.sleep(for: .milliseconds(100))
+        #expect(harness.coordinator.currentViewport() == before)
+        #expect(harness.controller.viewport == before)
+    }
+
     @Test func tabCloseReleasesTextView() async throws {
         weak var textView: NativeEditorTextView?
         weak var coordinator: NativeEditorView.Coordinator?
