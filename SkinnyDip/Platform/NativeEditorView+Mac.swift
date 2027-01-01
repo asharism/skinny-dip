@@ -51,6 +51,10 @@ struct NativeEditorView: NSViewRepresentable {
         private var isBindingSyncPending = false
         private var debounceTask: Task<Void, Never>?
         private var viewportScheduled = false
+        private var lastTextWidth: CGFloat?
+        private var reflowAnchor: EditorViewport?
+        private var reflowRestoreTask: Task<Void, Never>?
+        private var isApplyingReflowRestore = false
         private var lines: LineNumbering?
         private(set) var gutter: NativeEditorGutter
         /// Where the current-line band was last drawn, so a caret move redraws only the two bands.
@@ -108,6 +112,7 @@ struct NativeEditorView: NSViewRepresentable {
             textView.editorCoordinator = self
             self.textView = textView
             self.scrollView = scrollView
+            lastTextWidth = textView.bounds.width
             gutter.digits = LineNumbering.digits(forLineCount: lineNumbering(of: parent.text).count)
             applyTheme(to: textView)
             // The opening text is not an edit: no undo step.
@@ -136,6 +141,11 @@ struct NativeEditorView: NSViewRepresentable {
             self.parent = parent
             let next = NativeEditorTheme(vars: parent.themeVars)
             if next != theme, let textView {
+                if next.fontSize != theme.fontSize || next.lineHeight != theme.lineHeight {
+                    // TextKit preserves a pixel offset while restyling reflows
+                    // long paragraphs, which changes the line the user was reading.
+                    scheduleReflowRestore(of: parent.controller.viewport)
+                }
                 theme = next
                 gutter.theme = next
                 applyTheme(to: textView)
@@ -167,6 +177,7 @@ struct NativeEditorView: NSViewRepresentable {
         }
 
         func tearDown() {
+            cancelReflowRestore()
             debounceTask?.cancel()
             highlighter?.cancel()
             highlighter = nil
@@ -202,23 +213,119 @@ struct NativeEditorView: NSViewRepresentable {
 
         /// An outside change (Scratch restore, a reload): one undoable edit.
         private func replaceAll(with text: String, in textView: NativeEditorTextView) {
+            // A reload must never restore an anchor from its old viewport.
+            cancelReflowRestore()
+            // Identical reloads are not edits: preserve undo, selection affinity,
+            // and the reader's viewport, including an off-screen primary.
+            guard textView.string != text else {
+                lastEditorText = text
+                return
+            }
             isApplyingRemoteEdit = true
             defer { isApplyingRemoteEdit = false }
-            let previousCaret = textView.selectedRange().location
-            textView.multiCollapse()
+            let before = textView.multiSelectionSnapshot
+            let oldText = textView.string
+            let attributes = theme.baseAttributes
+            let after = before.mapped(toUTF16Length: (text as NSString).length)
+            let origin = textView.enclosingScrollView?.contentView.bounds.origin
+            guard performReplacement(with: text, attributes: attributes, snapshot: after, in: textView) else { return }
+            restoreViewport(origin, in: textView)
+            // Neither snapshot is guessed from the other side's text: undo and
+            // redo restore their exact complete selection structures.
+            registerExternalReplacementUndo(
+                oldText: oldText, oldSelection: before, oldOrigin: origin,
+                newText: text, newSelection: after, in: textView
+            )
+        }
+
+        private func registerExternalReplacementUndo(
+            oldText: String,
+            oldSelection: NativeEditorTextView.MultiSelectionSnapshot,
+            oldOrigin: NSPoint?,
+            newText: String,
+            newSelection: NativeEditorTextView.MultiSelectionSnapshot,
+            in textView: NativeEditorTextView
+        ) {
+            let currentOrigin = textView.enclosingScrollView?.contentView.bounds.origin
+            let undoManager = textView.undoManager
+            let ownsGroup = undoManager?.groupingLevel == 0
+            if ownsGroup { undoManager?.beginUndoGrouping() }
+            defer { if ownsGroup { undoManager?.endUndoGrouping() } }
+            textView.undoManager?.registerUndo(withTarget: textView) { [weak self] textView in
+                guard let self else { return }
+                let fromNewText = textView.string == newText
+                guard self.performReplacement(
+                    with: fromNewText ? oldText : newText,
+                    attributes: self.theme.baseAttributes,
+                    snapshot: fromNewText ? oldSelection : newSelection,
+                    in: textView
+                ) else { return }
+                self.restoreViewport(fromNewText ? oldOrigin : currentOrigin, in: textView)
+                // Reversing an inverse edit registers the other direction again.
+                self.registerExternalReplacementUndo(
+                    oldText: oldText, oldSelection: oldSelection, oldOrigin: oldOrigin,
+                    newText: newText, newSelection: newSelection, in: textView
+                )
+            }
+        }
+
+        private func performReplacement(
+            with text: String,
+            attributes: [NSAttributedString.Key: Any],
+            snapshot: NativeEditorTextView.MultiSelectionSnapshot,
+            in textView: NativeEditorTextView
+        ) -> Bool {
+            isApplyingRemoteEdit = true
+            defer { isApplyingRemoteEdit = false }
+            textView.multiBreakTyping()
             let whole = NSRange(location: 0, length: (textView.string as NSString).length)
             textView.breakUndoCoalescing()
-            if textView.shouldChangeText(in: whole, replacementString: text) {
-                textView.textStorage?.replaceCharacters(in: whole, with: NSAttributedString(string: text, attributes: theme.baseAttributes))
-                textView.didChangeText()
+            let allowsUndo = textView.allowsUndo
+            textView.allowsUndo = false
+            multiSuppressAppKitUndo = true
+            defer {
+                multiSuppressAppKitUndo = false
+                textView.allowsUndo = allowsUndo
+                textView.breakUndoCoalescing()
             }
-            textView.breakUndoCoalescing()
-            lastEditorText = text
+            guard textView.shouldChangeText(in: whole, replacementString: text) else { return false }
+#if DEBUG
+            guard acceptsExternalReplacement else { return false }
+#endif
+            textView.textStorage?.replaceCharacters(in: whole, with: NSAttributedString(string: text, attributes: attributes))
+            textView.didChangeText()
+            // Centralize both the initial acceptance and explicit undo/redo:
+            // the model must never remain at the opposite undo state while the
+            // delegate suppresses the local-edit feedback path.
+            completeAcceptedReplacement(of: textView, snapshot: snapshot)
+            return true
+        }
+
+        private func completeAcceptedReplacement(
+            of textView: NativeEditorTextView,
+            snapshot: NativeEditorTextView.MultiSelectionSnapshot
+        ) {
+            parent.text = textView.string
+            lastEditorText = textView.string
+            // Reflow belongs to the document version before either the initial
+            // external edit or its undo/redo. Never apply that stale viewport.
+            cancelReflowRestore()
+            textView.multiRestoreAfterExternalReplacement(snapshot)
+            // Saved term/offsets from a prior occurrence cannot survive a
+            // replacement or an undo that changes the restored selection text.
+            textView.occurrenceSessionEndedByExternalSelection()
             linesDidChange()
-            let length = (text as NSString).length
-            let caret = min(max(0, previousCaret), length)
-            textView.setSelectedRange(NSRange(location: caret, length: 0))
             highlighter?.highlightNow()
+        }
+
+        /// Keep the reader at the same document position, clamped by AppKit when
+        /// the replacement shortens the content. Do not reveal an off-screen caret.
+        private func restoreViewport(_ origin: NSPoint?, in textView: NativeEditorTextView) {
+            guard let origin, let scrollView = textView.enclosingScrollView, let container = textView.textContainer else { return }
+            textView.layoutManager?.ensureLayout(for: container)
+            let proposed = NSRect(origin: origin, size: scrollView.contentView.bounds.size)
+            scrollView.contentView.setBoundsOrigin(scrollView.contentView.constrainBoundsRect(proposed).origin)
+            scrollView.reflectScrolledClipView(scrollView.contentView)
         }
 
         private func applyTheme(to textView: NSTextView) {
@@ -280,8 +387,18 @@ struct NativeEditorView: NSViewRepresentable {
             parent.text = text
         }
 
+#if DEBUG
+        func markBindingStaleForTesting() {
+            lastEditorText = "\u{0}"
+        }
+
+        /// A file write is not permission to bypass AppKit's change veto.
+        /// Tests install a refusal here without replacing the real delegate.
+        var acceptsExternalReplacement = true
+#endif
+
         func textDidChange(_ notification: Notification) {
-            guard let textView else { return }
+            guard let textView, !isApplyingRemoteEdit else { return }
             // A text edit invalidates the occurrence session's term and ranges.
             textView.occurrenceSessionEndedByExternalSelection()
             linesDidChange()
@@ -296,10 +413,6 @@ struct NativeEditorView: NSViewRepresentable {
             #if DEBUG
             parent.controller.debugTextObserver?(newText)
             #endif
-            guard !isApplyingRemoteEdit else {
-                parent.text = newText
-                return
-            }
             debounceTask?.cancel()
             isBindingSyncPending = true
             debounceTask = Task { @MainActor [weak self] in
@@ -320,6 +433,9 @@ struct NativeEditorView: NSViewRepresentable {
 
         func textViewDidChangeSelection(_ notification: Notification) {
             guard let textView, !textView.multiApplying else { return }
+            // Moving the caret can scroll on purpose; don't undo it when a
+            // pending reflow finishes.
+            cancelReflowRestore()
             refreshCurrentLine()
             textView.multiRefreshCarets()
             let count = textView.multiSelections.count
@@ -382,9 +498,50 @@ struct NativeEditorView: NSViewRepresentable {
         }
 
         @objc private func frameChanged(_ notification: Notification) {
+            if let textView {
+                let width = textView.bounds.width
+                if lastTextWidth == nil {
+                    lastTextWidth = width
+                } else if abs(width - (lastTextWidth ?? width)) > 0.5 {
+                    // TextKit keeps the old pixel offset when wrapping changes. Keep
+                    // the source line instead: it is the reader's actual position,
+                    // and the Preview's Scroll Sync depends on it (ADR-0006).
+                    scheduleReflowRestore(of: parent.controller.viewport)
+                    lastTextWidth = width
+                }
+            }
             invalidateGutter()
             refreshCurrentLine()
             textView?.multiRefreshCarets()
+        }
+
+        private func scheduleReflowRestore(of anchor: EditorViewport) {
+            if reflowAnchor == nil { reflowAnchor = anchor }
+            reflowRestoreTask?.cancel()
+            reflowRestoreTask = Task { @MainActor [weak self] in
+                // One resize can emit several intermediate widths. Hold the
+                // original source-line anchor until TextKit settles.
+                try? await Task.sleep(for: .milliseconds(32))
+                guard !Task.isCancelled else { return }
+                self?.restoreViewportAfterWidthChange()
+            }
+        }
+
+        private func restoreViewportAfterWidthChange() {
+            guard let anchor = reflowAnchor else { return }
+            reflowAnchor = nil
+            reflowRestoreTask = nil
+            lastTextWidth = textView?.bounds.width
+            isApplyingReflowRestore = true
+            defer { isApplyingReflowRestore = false }
+            scroll(to: anchor)
+            reportViewport()
+        }
+
+        private func cancelReflowRestore() {
+            reflowRestoreTask?.cancel()
+            reflowRestoreTask = nil
+            reflowAnchor = nil
         }
 
         @objc private func windowKeyChanged(_ notification: Notification) {
@@ -406,6 +563,10 @@ struct NativeEditorView: NSViewRepresentable {
 
         @objc private func boundsChanged(_ notification: Notification) {
             invalidateGutter()
+            // A wheel/trackpad, scroller, keyboard or accessibility scroll must
+            // beat a pending resize anchor. Only the anchor's own programmatic
+            // scroll is exempt, so TextKit's restoration still completes.
+            if reflowAnchor != nil && !isApplyingReflowRestore { cancelReflowRestore() }
             // At most one report per pass of the run loop: scroll events arrive
             // once per frame, so this matches `reportViewport` in editor.js
             // (requestAnimationFrame) without a display link to manage.
@@ -439,18 +600,31 @@ struct NativeEditorView: NSViewRepresentable {
 
         /// Scrolls so `line` (1-based) is at the top. Tests and the debug soak use it.
         func scrollToLine(_ line: Int) {
+            // A deliberate jump supersedes any pending layout restoration.
+            cancelReflowRestore()
+            scroll(to: EditorViewport(topLine: line, fraction: 0))
+        }
+
+        private func scroll(to viewport: EditorViewport) {
             guard let textView,
                   let layoutManager = textView.textLayoutManager,
                   let contentManager = layoutManager.textContentManager
             else { return }
-            let offset = lineNumbering(of: textView.string).start(ofLine: line)
-            guard let location = contentManager.location(layoutManager.documentRange.location, offsetBy: offset),
-                  let range = NSTextRange(location: layoutManager.documentRange.location, end: location)
+            let offset = lineNumbering(of: textView.string).start(ofLine: viewport.topLine)
+            guard let location = contentManager.location(layoutManager.documentRange.location, offsetBy: offset)
             else { return }
-            layoutManager.ensureLayout(for: range)
+            // A viewport-sized range stops short of an offscreen line after
+            // reflow, leaving a stale, zero-height fragment at the last layout
+            // boundary. Materialize the document before mapping its line to y.
+            layoutManager.ensureLayout(for: layoutManager.documentRange)
             textView.sizeToFit()
             guard let fragment = layoutManager.textLayoutFragment(for: location) else { return }
-            textView.scroll(NSPoint(x: 0, y: fragment.layoutFragmentFrame.minY + textView.textContainerOrigin.y))
+            let frame = fragment.layoutFragmentFrame
+            let target = NSPoint(
+                x: 0,
+                y: frame.minY + frame.height * viewport.fraction + textView.textContainerOrigin.y
+            )
+            textView.scroll(target)
         }
     }
 }
