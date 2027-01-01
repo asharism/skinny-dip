@@ -2,89 +2,102 @@
 import AppKit
 import MarkdownCore
 
-/// Split Selection into Lines through the Selection menu (no new key binding).
-/// This is a logical-Source operation, not a soft-wrapped layout-row split.
-extension NativeEditorTextView {
-    /// The exact one-step Split history. AppKit's single-range affinity is the
-    /// direction state it exposes; there is no general per-caret anchor stack.
-    struct SplitSelectionHistory {
-        let source: String
-        let before: MultiSelectionSnapshot
-        let after: MultiSelectionSnapshot
-        // Primitive copies deliberately keep Split history independent of the
-        // occurrence implementation. They restore the session it interrupted,
-        // rather than turning the pre-Split ranges into a fake occurrence step.
-        let occurrenceTerm: String?
-        let occurrenceWholeWord: Bool
-        let occurrenceAdded: [NSRange]
-    }
+/// One Split step, borrowed only while its exact output remains current.
+/// Imported native-editor types do not make this type part of MarkdownCore.
+struct SplitSelectionHistory {
+    let source: String
+    let before: NativeEditorTextView.MultiSelectionSnapshot
+    let after: NativeEditorTextView.MultiSelectionSnapshot
+    // Split ends an occurrence session just like any other multi-selection
+    // operation. Restore its primitives with its whole exact selection state,
+    // then let the next ⌘U continue the existing occurrence history.
+    let occurrenceTerm: String?
+    let occurrenceWholeWord: Bool
+    let occurrenceAdded: [NSRange]
+}
 
+extension NativeEditorTextView {
     static let splitSelectionMenuTitle = "Split Selection into Lines"
 
+    /// Split logical source lines only. TextKit's soft-wrapped layout rows are
+    /// deliberately not consulted. No text edit or UndoManager registration.
     @objc func skinnyDipSplitSelectionIntoLines(_ sender: Any?) {
-        guard !hasMarkedText(), !isWritingToolsActive, let edit = splitSelectionEdit() else { return }
+        guard !hasMarkedText(), !isWritingToolsActive,
+              let edit = splitSelectionEdit() else { return }
         let before = multiSelectionSnapshot
-        let occurrenceTerm = self.occurrenceTerm
-        let occurrenceWholeWord = self.occurrenceWholeWord
-        let occurrenceAdded = self.occurrenceAdded
-        multiBreakTyping()
-
-        // Split always ends an occurrence session only when it really moves a
-        // selection. A single-line range/no-op must not invent a session step.
+        let term = occurrenceTerm
+        let wholeWord = occurrenceWholeWord
+        let added = occurrenceAdded
+        // Match the session-ending behavior of other multi-selection commands.
+        // The values above are used only if this exact Split is undone.
         occurrenceSessionEndedByExternalSelection()
-        restoredAfterSplit(edit, affinity: before.affinity)
 
+        // The snapshot gateway retains a historical, non-last primary and
+        // its NSSelectionAffinity. It also carries every nonempty extra range
+        // and every empty caret without relying on AppKit to represent them.
+        applySplitSelection(MultiSelectionSnapshot(
+            selections: edit.selections.enumerated().map { index, range in
+                (NSRange(location: range.lowerBound, length: range.count), index == edit.primaryIndex)
+            },
+            // Preserve the new primary's native direction, not an arbitrary
+            // downstream affinity from the now different first range.
+            affinity: selectionAffinity
+        ))
         splitSelectionHistory = SplitSelectionHistory(
             source: string,
             before: before,
             after: multiSelectionSnapshot,
-            occurrenceTerm: occurrenceTerm,
-            occurrenceWholeWord: occurrenceWholeWord,
-            occurrenceAdded: occurrenceAdded
+            occurrenceTerm: term,
+            occurrenceWholeWord: wholeWord,
+            occurrenceAdded: added
+        )
+        editorCoordinator?.textViewDidChangeSelection(
+            Notification(name: NSTextView.didChangeSelectionNotification, object: self)
         )
         scrollRangeToVisible(selectedRange())
     }
 
-    /// Native consumers use the same pure transform and empty-span `TextEdit`
-    /// as MarkdownCore tests, but restore through the Multi-Selection snapshot
-    /// rather than `apply(_:)`, which changes text or collapses to one range.
     private func splitSelectionEdit() -> TextEdit? {
+        // The existing native adapter preserves a historical non-last primary
+        // and merges duplicates/carets before handing bounds to MarkdownCore.
         let selections = multiSanitizedSelections
         let primary = selections.firstIndex(where: { $0.isPrimary }) ?? selections.count - 1
-        let state = EditorState(
+        return MarkdownEditing.splitSelectionIntoLines(EditorState(
             text: string,
             selections: selections.map { $0.range.location..<NSMaxRange($0.range) },
             primaryIndex: primary
-        )
-        return MarkdownEditing.splitSelectionIntoLines(state)
+        ))
     }
 
-    private func restoredAfterSplit(_ edit: TextEdit, affinity: NSSelectionAffinity) {
-        let after = edit.selections.enumerated().map {
-            (NSRange(location: $0.element.lowerBound, length: $0.element.count), $0.offset == edit.primaryIndex)
-        }
-        multiRestoreAfterExternalReplacement(MultiSelectionSnapshot(selections: after, affinity: affinity))
-    }
-
-    /// ⌘U routes here before occurrence history. A successful Split refuses
-    /// only until its output/Source changes; there is deliberately no redo or
-    /// undo across an unrelated later edit. The one-shot record is consumed.
+    /// ⌘U routes here before occurrence history. One restore is consumed;
+    /// unrelated Source/selection changes discard the record without ever
+    /// inventing an undo step across them. There is deliberately no redo.
     func skinnyDipUndoSplitSelectionIfPossible() -> Bool {
-        guard splitSelectionCanRestore else {
+        guard splitSelectionCanRestore, let history = splitSelectionHistory else {
             splitSelectionHistory = nil
             return false
         }
-        guard let history = splitSelectionHistory else { return false }
         splitSelectionHistory = nil
-        occurrenceApplying = true
         occurrenceTerm = history.occurrenceTerm
         occurrenceWholeWord = history.occurrenceWholeWord
         occurrenceAdded = history.occurrenceAdded
         multiBreakTyping()
-        multiRestoreAfterExternalReplacement(history.before)
-        occurrenceApplying = false
+        applySplitSelection(history.before)
+        editorCoordinator?.textViewDidChangeSelection(
+            Notification(name: NSTextView.didChangeSelectionNotification, object: self)
+        )
         scrollRangeToVisible(selectedRange())
         return true
+    }
+
+    private func applySplitSelection(_ snapshot: MultiSelectionSnapshot) {
+        let wasMultiApplying = multiApplying
+        let wasOccurrenceApplying = occurrenceApplying
+        multiApplying = true
+        occurrenceApplying = true
+        multiRestoreAfterExternalReplacement(snapshot)
+        occurrenceApplying = wasOccurrenceApplying
+        multiApplying = wasMultiApplying
     }
 
     var splitSelectionCanRestore: Bool {
@@ -97,17 +110,18 @@ extension NativeEditorTextView {
         case #selector(skinnyDipSplitSelectionIntoLines(_:)):
             return !hasMarkedText() && !isWritingToolsActive && splitSelectionEdit() != nil
         case #selector(skinnyDipUndoSelection(_:)):
-            return splitSelectionCanRestore
+            // No Split step means the occurrence validator still owns ⌘U.
+            return splitSelectionCanRestore ? true : nil
         default:
             return nil
         }
     }
 
-    /// Called by native selection-change hooks, not invented event handling.
-    /// A programmatic restatement of exactly the Split output is harmless;
-    /// moving/extending to another selection discards the record.
+    /// A genuine native selection change invalidates Split history, while
+    /// atomic Split/restoration setters stay behind the Multi-Selection guard.
+    /// `occurrenceApplying` is not an exclusion: those are real selection moves.
     func splitSelectionDidMove() {
-        guard !multiApplying, !occurrenceApplying, !splitSelectionCanRestore else { return }
+        guard !multiApplying, !splitSelectionCanRestore else { return }
         splitSelectionHistory = nil
     }
 
@@ -116,9 +130,11 @@ extension NativeEditorTextView {
         super.didChangeText()
     }
 
-    private func sameSplitSelections(_ lhs: MultiSelectionSnapshot, _ rhs: MultiSelectionSnapshot) -> Bool {
-        lhs.affinity == rhs.affinity && lhs.selections.count == rhs.selections.count &&
-            zip(lhs.selections, rhs.selections).allSatisfy {
+    private func sameSplitSelections(
+        _ lhs: MultiSelectionSnapshot, _ rhs: MultiSelectionSnapshot
+    ) -> Bool {
+        lhs.affinity == rhs.affinity && lhs.selections.count == rhs.selections.count
+            && zip(lhs.selections, rhs.selections).allSatisfy {
                 $0.range == $1.range && $0.isPrimary == $1.isPrimary
             }
     }

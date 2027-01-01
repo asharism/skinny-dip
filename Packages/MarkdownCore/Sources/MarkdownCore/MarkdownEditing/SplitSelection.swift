@@ -9,14 +9,14 @@ extension MarkdownEditing {
     /// grapheme-aligned caret bounds.
     public static func splitSelectionIntoLines(_ state: EditorState) -> TextEdit? {
         var fragments: [Range<Int>] = []
-        var primaryFragment: Range<Int>?
+        var primaryFragment: Int?
         let length = state.text.utf16.count
 
         for (index, selection) in state.selections.enumerated() {
             guard !selection.isEmpty else {
                 let offset = snappedCaret(selection.lowerBound, in: state.text)
                 fragments.append(offset..<offset)
-                if index == state.primaryIndex { primaryFragment = offset..<offset }
+                if index == state.primaryIndex { primaryFragment = fragments.count - 1 }
                 continue
             }
             let lower = min(max(selection.lowerBound, 0), length)
@@ -36,11 +36,10 @@ extension MarkdownEditing {
                 fragments.append(last)
             }
             if index == state.primaryIndex {
-                primaryFragment = last
+                primaryFragment = fragments.count - 1
             }
         }
-        let merged = merged(fragments, primaryIndex: primaryFragment.map { fragments.lastIndex(of: $0)! }
-            ?? fragments.count - 1)
+        let merged = merged(fragments, primaryIndex: primaryFragment ?? fragments.count - 1)
         let next = EditorState(text: state.text, selections: merged.selections, primaryIndex: merged.primaryIndex)
         guard next.selections != state.selections || next.primaryIndex != state.primaryIndex else { return nil }
         let spans = next.selections.map { selection in

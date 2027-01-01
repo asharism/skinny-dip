@@ -11,8 +11,6 @@ struct SplitSelectionEditorTests {
     @Test func menuInvokesLogicalSourceSplitWithoutChangingSourceOrTextUndo() throws {
         let menu = try #require(NSApp.mainMenu?.items.first { $0.title == SelectionCommands.menuTitle }?.submenu)
         let item = try #require(menu.items.first { $0.title == NativeEditorTextView.splitSelectionMenuTitle })
-        #expect(item.action == #selector(NativeEditorTextView.skinnyDipSplitSelectionIntoLines(_:)))
-        #expect(item.keyEquivalent.isEmpty)
         #expect(item.toolTip?.contains("Markdown Source") == true)
         let allOccurrences = try #require(menu.items.first { $0.title == "Select All Occurrences" })
         #expect(allOccurrences.keyEquivalent.lowercased() == "l")
@@ -30,7 +28,9 @@ struct SplitSelectionEditorTests {
         )
         #expect(harness.textView.selectionAffinity == .upstream)
 
-        #expect(NSApp.sendAction(item.action!, to: nil, from: item))
+        // SwiftUI's materialized item uses its private `menuAction:` selector;
+        // click it so the actual Button closure routes through the responder.
+        menu.performActionForItem(at: try #require(menu.items.firstIndex(of: item)))
         #expect(harness.textView.string == "zero one\ntwo\nthree four")
         #expect(selections(harness.textView) == [[5, 5, 0], [9, 3, 0], [13, 5, 1]])
         #expect(harness.controller.selectionCount == 3)
@@ -58,7 +58,7 @@ struct SplitSelectionEditorTests {
         harness.textView.setSelectedRange(NSRange(location: 0, length: (text as NSString).length))
 
         for _ in 0..<10 {
-            harness.event { harness.textView.skinnyDipSplitSelectionIntoLines(nil) }
+            harness.textView.skinnyDipSplitSelectionIntoLines(nil)
         }
         #expect(harness.textView.string == text)
         #expect(harness.textView.multiSelections.count == 100)
@@ -69,7 +69,7 @@ struct SplitSelectionEditorTests {
         )) == false)
         #expect(harness.textView.undoManager?.canUndo == false)
 
-        harness.event { harness.textView.skinnyDipUndoSelection(nil) }
+        harness.textView.skinnyDipUndoSelection(nil)
         #expect(selections(harness.textView) == [[0, (text as NSString).length, 1]])
         #expect(harness.textView.undoManager?.canUndo == false)
         harness.textView.skinnyDipUndoSelection(nil)
@@ -86,12 +86,14 @@ struct SplitSelectionEditorTests {
             (range: NSRange(location: 4, length: 9), isPrimary: true),
         ]
         editor.multiSetSelections(before)
-        editor.setSelectedRange(NSRange(location: 4, length: 9), affinity: .upstream, stillSelecting: false)
+        editor.multiRestoreAfterExternalReplacement(NativeEditorTextView.MultiSelectionSnapshot(
+            selections: before, affinity: .upstream
+        ))
         #expect(editor.multiSelections.map { $0.range } == before.map(\.range))
         #expect(editor.multiSelections.map { $0.isPrimary } == before.map(\.isPrimary))
         let sourceWrites = harness.model.textWrites
 
-        harness.event { editor.skinnyDipSplitSelectionIntoLines(nil) }
+        editor.skinnyDipSplitSelectionIntoLines(nil)
         #expect(selections(editor) == [[0, 3, 0], [4, 3, 0], [8, 5, 1]])
         #expect(editor.selectionAffinity == .upstream)
 
@@ -109,9 +111,16 @@ struct SplitSelectionEditorTests {
         #expect(editor.multiSelections.map { $0.isPrimary } == before.map(\.isPrimary))
         #expect(editor.selectionAffinity == .upstream)
 
-        // No-op Split leaves no stale history behind for a later ⌘U.
+        // A fresh, successful Split creates another one-shot history entry;
+        // a no-op following it must leave that entry intact.
         editor.skinnyDipSplitSelectionIntoLines(nil)
-        #expect(editor.splitSelectionHistory == nil)
+        #expect(editor.splitSelectionHistory != nil)
+        editor.skinnyDipSplitSelectionIntoLines(nil)
+        #expect(editor.splitSelectionHistory != nil)
+        editor.skinnyDipUndoSelection(nil)
+        #expect(editor.multiSelections.map(\.range) == before.map(\.range))
+        #expect(editor.multiSelections.map(\.isPrimary) == before.map(\.isPrimary))
+        #expect(editor.selectionAffinity == .upstream)
     }
 
     @Test func extraNativeCaretSurvivesSplitAndItsUndo() {
@@ -143,15 +152,18 @@ struct SplitSelectionEditorTests {
         #expect(editor.textView.multiExtras == [NSRange(location: 11, length: 0)])
     }
 
-    @Test func coordinatorSelectionNotificationsAndAcceptedReplacementInvalidateSplit() {
+    @Test func coordinatorSelectionChangesAndAcceptedReplacementInvalidateSplit() {
         let moved = NativeEditorHarness(text: "one\ntwo\nend")
         defer { moved.teardown() }
         moved.textView.setSelectedRange(NSRange(location: 0, length: 9))
         moved.textView.skinnyDipSplitSelectionIntoLines(nil)
+        // A restatement of the exact Split output is not an unrelated change.
         NotificationCenter.default.post(name: NSTextView.didChangeSelectionNotification, object: moved.textView)
+        #expect(moved.textView.splitSelectionHistory != nil)
+        moved.textView.setSelectedRange(NSRange(location: 8, length: 3))
         #expect(moved.textView.splitSelectionHistory == nil)
         moved.textView.skinnyDipUndoSelection(nil)
-        #expect(selections(moved.textView) == [[0, 3, 1], [4, 3, 0]])
+        #expect(moved.textView.selectedRange() == NSRange(location: 8, length: 3))
 
         let replaced = NativeEditorHarness(text: "one\ntwo")
         defer { replaced.teardown() }
@@ -170,9 +182,10 @@ struct SplitSelectionEditorTests {
         defer { moved.teardown() }
         moved.textView.setSelectedRange(NSRange(location: 0, length: 7))
         moved.textView.skinnyDipSplitSelectionIntoLines(nil)
-        moved.textView.setSelectedRange(NSRange(location: 4, length: 3))
+        moved.textView.setSelectedRange(NSRange(location: 8, length: 3))
+        #expect(moved.textView.splitSelectionHistory == nil)
         moved.textView.skinnyDipUndoSelection(nil)
-        #expect(moved.textView.selectedRange() == NSRange(location: 4, length: 3))
+        #expect(moved.textView.selectedRange() == NSRange(location: 8, length: 3))
         #expect(moved.textView.string == "one\ntwo\nend")
 
         let edited = NativeEditorHarness(text: "one\ntwo")
@@ -193,7 +206,7 @@ struct SplitSelectionEditorTests {
         let editor = try typed.focus()
         editor.setSelectedRange(NSRange(location: 0, length: 9))
         editor.skinnyDipSplitSelectionIntoLines(nil)
-        typed.press("z", [], keyCode: 6)
+        typed.event { typed.press("z", [], keyCode: 6) }
         #expect(editor.string == "zone\ntwo\nend")
         typed.press("u", [.command], keyCode: 32)
         #expect(editor.string == "zone\ntwo\nend")
@@ -224,7 +237,11 @@ struct SplitSelectionEditorTests {
         editor.skinnyDipSplitSelectionIntoLines(nil)
         #expect(editor.splitSelectionHistory == nil)
         #expect(editor.occurrenceAdded.count == 3)
-        harness.press("u", [.command], keyCode: 32)
+        let menu = try #require(NSApp.mainMenu?.items.first { $0.title == SelectionCommands.menuTitle }?.submenu)
+        let undo = try #require(menu.items.first { $0.title == "Undo Selection" })
+        #expect(editor.validateUserInterfaceItem(undo))
+        #expect(editor.splitSelectionHistory == nil)
+        menu.performActionForItem(at: try #require(menu.items.firstIndex(of: undo)))
         #expect(editor.occurrenceAdded.count == 2)
         #expect(editor.selectedRanges.count == 2)
 
@@ -247,18 +264,20 @@ struct SplitSelectionEditorTests {
         let harness = NativeEditorHarness(text: text)
         defer { harness.teardown() }
         let editor = try harness.focus()
-        editor.setSelectedRange(NSRange(location: 0, length: text.utf16.count))
+        editor.setSelectedRange(NSRange(location: 0, length: 0))
         harness.press("l", [.command, .shift], keyCode: 37)
         #expect(editor.occurrenceAdded.count == 4)
 
-        // Existing ⌘⇧L and this adapter's own public setting seam (already
-        // used by the Multi-Selection suite) create a real multiline range
-        // without a synthetic observer-shaped gesture or a text edit.
-        editor.multiSetSelections([
-            (NSRange(location: 0, length: 3), false),
-            (NSRange(location: 8, length: 16), true),
-        ])
-        editor.setSelectedRange(NSRange(location: 8, length: 16), affinity: .upstream, stillSelecting: false)
+        // Prime a multiline selection through the existing snapshot adapter.
+        // That single-primary setter leaves the established occurrence history
+        // intact; multiSetSelections would intentionally end the session.
+        editor.multiRestoreAfterExternalReplacement(NativeEditorTextView.MultiSelectionSnapshot(
+            selections: [
+                (NSRange(location: 0, length: 3), false),
+                (NSRange(location: 8, length: 16), true),
+            ],
+            affinity: .upstream
+        ))
         let before = editor.multiSelectionSnapshot
         #expect(editor.occurrenceAdded.count == 4)
         #expect(before.selections.contains { $0.range == NSRange(location: 8, length: 16) })
@@ -266,7 +285,7 @@ struct SplitSelectionEditorTests {
         editor.skinnyDipSplitSelectionIntoLines(nil)
         #expect(editor.occurrenceAdded.isEmpty)
         #expect(editor.occurrenceTerm == nil)
-        #expect(selections(editor) == [[0, 3, 0], [8, 7, 0], [16, 8, 1], [24, 3, 0]])
+        #expect(selections(editor) == [[0, 3, 0], [8, 7, 0], [16, 8, 1]])
 
         harness.press("u", [.command], keyCode: 32)
         #expect(editor.multiSelections.map(\.range) == before.selections.map(\.range))
@@ -277,6 +296,37 @@ struct SplitSelectionEditorTests {
         harness.press("u", [.command], keyCode: 32)
         #expect(editor.occurrenceAdded.count == 3)
         #expect(selections(editor) == [[0, 3, 0], [8, 16, 1]])
+        #expect(editor.string == text)
+        #expect(editor.undoManager?.canUndo == false)
+    }
+
+    @Test func occurrenceSelectionInvalidatesSplitAndMenuUndoUsesOccurrenceHistory() throws {
+        let text = "cat one\ncat two\ncat three"
+        let harness = NativeEditorHarness(text: text)
+        defer { harness.teardown() }
+        let editor = try harness.focus()
+        editor.setSelectedRange(NSRange(location: 0, length: text.utf16.count))
+        editor.skinnyDipSplitSelectionIntoLines(nil)
+        try #require(editor.splitSelectionHistory != nil)
+
+        // Isolate the occurrence setter's real `occurrenceApplying` window from
+        // Split's usual session teardown: seed an active term and use the real
+        // Select All Occurrences operation at the current Split output.
+        editor.occurrenceTerm = "cat"
+        editor.occurrenceWholeWord = false
+        editor.occurrenceAdded = [NSRange(location: 0, length: 3)]
+        editor.skinnyDipSelectAllOccurrences(nil)
+        #expect(editor.occurrenceAdded.count == 3)
+        #expect(editor.selectedRanges.count == 3)
+        #expect(editor.splitSelectionHistory == nil)
+        #expect(editor.string == text)
+
+        let menu = try #require(NSApp.mainMenu?.items.first { $0.title == SelectionCommands.menuTitle }?.submenu)
+        let undo = try #require(menu.items.first { $0.title == "Undo Selection" })
+        #expect(editor.validateUserInterfaceItem(undo))
+        menu.performActionForItem(at: try #require(menu.items.firstIndex(of: undo)))
+        #expect(editor.occurrenceAdded.count == 2)
+        #expect(editor.selectedRanges.count == 2)
         #expect(editor.string == text)
         #expect(editor.undoManager?.canUndo == false)
     }

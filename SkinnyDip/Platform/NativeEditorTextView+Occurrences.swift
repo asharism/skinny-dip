@@ -98,9 +98,20 @@ extension NativeEditorTextView {
         if occurrenceAdded.isEmpty {
             occurrenceTerm = nil
             setSelectedRange(NSRange(location: removed.location, length: 0))
-        } else {
+        } else if multiExtras.isEmpty {
             let remaining = selectedRanges.map(\.rangeValue).filter { $0 != removed }
             setSelectedRanges(remaining.map { NSValue(range: $0) }, affinity: .downstream, stillSelecting: false)
+            if let primary = occurrenceAdded.last { scrollRangeToVisible(primary) }
+        } else {
+            // An exact Split restore can hold a historical primary plus other
+            // nonempty ranges in Multi-Selection state. AppKit's selectedRanges
+            // contains only the primary there; do not discard the other ranges
+            // merely because the removed occurrence is not that primary.
+            let before = multiSelectionSnapshot
+            let remaining = before.selections.filter { $0.range != removed }
+            multiRestoreAfterExternalReplacement(MultiSelectionSnapshot(
+                selections: remaining, affinity: before.affinity
+            ))
             if let primary = occurrenceAdded.last { scrollRangeToVisible(primary) }
         }
         occurrenceApplying = false
@@ -131,19 +142,19 @@ extension NativeEditorTextView {
     }
 
     override func setSelectedRanges(_ ranges: [NSValue], affinity: NSSelectionAffinity, stillSelecting: Bool) {
-        splitSelectionDidMove()
         occurrenceSessionEndedByExternalSelection()
         // AppKit owning several ranges (column, find Select All): our extras
         // step aside so selections are not counted twice.
         if ranges.count != 1, !multiApplying { multiExtras = [] }
         if !multiApplying { multiBreakTyping() }
         super.setSelectedRanges(ranges, affinity: affinity, stillSelecting: stillSelecting)
+        splitSelectionDidMove()
     }
 
     override func setSelectedRange(_ charRange: NSRange, affinity: NSSelectionAffinity, stillSelecting: Bool) {
-        splitSelectionDidMove()
         if !multiApplying { multiBreakTyping() }
         super.setSelectedRange(charRange, affinity: affinity, stillSelecting: stillSelecting)
+        splitSelectionDidMove()
     }
 
     /// Any selection change the user makes outside the session ends it.
