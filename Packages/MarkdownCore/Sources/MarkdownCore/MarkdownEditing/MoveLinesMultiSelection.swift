@@ -7,19 +7,7 @@ extension MarkdownEditing {
     /// the original primary as one combined, length-preserving edit.
     public static func combineMoveLines(up: Bool, in state: EditorState) -> TextEdit? {
         guard state.selections.count > 1 else { return moveLines(state, up: up) }
-        let touched = state.selections.flatMap { lineRanges(touching: $0, in: state.text) }
-        let unique = Dictionary(grouping: touched, by: { $0.start }).values.compactMap { $0.first }
-            .sorted { $0.start < $1.start }
-        guard !unique.isEmpty else { return nil }
-        var runs: [[LineRange]] = []
-        for line in unique {
-            if var last = runs.last, let previous = last.last, previous.full.upperBound == line.start {
-                last.append(line)
-                runs[runs.count - 1] = last
-            } else {
-                runs.append([line])
-            }
-        }
+        let runs = touchedLineRuns(in: state)
 
         var owners: [Int: Int] = [:]
         for (index, run) in runs.enumerated() {
@@ -36,12 +24,29 @@ extension MarkdownEditing {
         var spans: [TextEdit.Span] = []
         var selections = state.selections
         for (index, run) in runs.enumerated() {
+            var lines = run
+            // EOF's empty pseudo-line has no content to move. It still owns
+            // its caret in this run's mapping, while the real line's trailing
+            // terminator stays a trailing terminator. `lineMove` retains the
+            // decline when this pseudo-line is the entire run.
+            let includesFinalPseudoLine: Bool
+            if run.count > 1, let last = run.last, last.content.isEmpty, last.terminator == .none {
+                lines.removeLast()
+                includesFinalPseudoLine = true
+            } else {
+                includesFinalPseudoLine = false
+            }
             let original = indices[index]
-            guard !original.isEmpty, let move = lineMove(run, up: up, text: state.text) else { return nil }
+            guard !original.isEmpty, let move = lineMove(lines, up: up, text: state.text) else { return nil }
             spans.append(TextEdit.Span(range: move.range, replacement: move.replacement))
             for selection in original {
                 let range = state.selections[selection]
-                selections[selection] = move.map(range.lowerBound)..<move.map(range.upperBound)
+                func map(_ offset: Int) -> Int {
+                    includesFinalPseudoLine && offset == state.text.utf16.count
+                        ? move.range.lowerBound + move.replacement.utf16.count
+                        : move.map(offset)
+                }
+                selections[selection] = map(range.lowerBound)..<map(range.upperBound)
             }
         }
         for (a, b) in zip(spans, spans.dropFirst()) where a.range.upperBound > b.range.lowerBound {

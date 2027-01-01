@@ -44,21 +44,8 @@ extension MarkdownEditing {
     /// lines when the command moves a contiguous block.
     public static func combineLines(_ command: (EditorState) -> TextEdit?, in state: EditorState) -> TextEdit? {
         guard state.selections.count > 1 else { return command(state) }
-        let touched = state.selections.flatMap { lineRanges(touching: $0, in: state.text) }
-        let unique = Dictionary(grouping: touched, by: { $0.start }).values.compactMap { $0.first }
-            .sorted { $0.start < $1.start }
-        guard !unique.isEmpty else { return nil }
-        // Contiguous runs of touched lines: a line command acts on each run
-        // once, and never on an untouched line between two runs.
-        var runs: [[LineRange]] = []
-        for line in unique {
-            if var last = runs.last, let prev = last.last, prev.full.upperBound == line.start {
-                last.append(line)
-                runs[runs.count - 1] = last
-            } else {
-                runs.append([line])
-            }
-        }
+        let runs = touchedLineRuns(in: state)
+        guard !runs.isEmpty else { return nil }
         let primaryLine = lineRange(containing: state.selections[state.primaryIndex].lowerBound, in: state.text).start
         var spans: [TextEdit.Span] = []
         var selections: [Range<Int>] = []
@@ -83,5 +70,24 @@ extension MarkdownEditing {
         }
         let merge = merged(selections, primaryIndex: primaryIndex)
         return TextEdit(spans: spans, selections: merge.selections, primaryIndex: merge.primaryIndex)
+    }
+
+    /// Contiguous runs of the union of touched lines. The shared construction
+    /// lets line commands apply once per run without changing Combine's generic
+    /// selection or primary-index behavior.
+    static func touchedLineRuns(in state: EditorState) -> [[LineRange]] {
+        let touched = state.selections.flatMap { lineRanges(touching: $0, in: state.text) }
+        let unique = Dictionary(grouping: touched, by: { $0.start }).values.compactMap { $0.first }
+            .sorted { $0.start < $1.start }
+        var runs: [[LineRange]] = []
+        for line in unique {
+            if var last = runs.last, let previous = last.last, previous.full.upperBound == line.start {
+                last.append(line)
+                runs[runs.count - 1] = last
+            } else {
+                runs.append([line])
+            }
+        }
+        return runs
     }
 }

@@ -73,6 +73,39 @@ struct MultiSelectionMoveLinesTests {
         try expectMove(up: false, from: "|\n", to: nil)
     }
 
+    @Test(arguments: ["\n", "\r\n"])
+    func precedingLineAndEOFCaretsPreserveTheFinalTerminator(_ terminator: String) throws {
+        let beforeText = ["head", "last", ""].joined(separator: terminator)
+        let afterText = ["last", "head", ""].joined(separator: terminator)
+        let precedingCaret = "head".utf16.count + terminator.utf16.count + 1
+        let eofCaret = beforeText.utf16.count
+        let before = EditorState(
+            text: beforeText,
+            selections: [precedingCaret..<precedingCaret, eofCaret..<eofCaret],
+            primaryIndex: 0
+        )
+        let expected = EditorState(
+            text: afterText,
+            selections: [1..<1, afterText.utf16.count..<afterText.utf16.count],
+            primaryIndex: 0
+        )
+
+        let edit = try #require(MarkdownEditing.combineMoveLines(up: true, in: before))
+        #expect(edit.spans == [TextEdit.Span(range: 0..<beforeText.utf16.count, replacement: afterText)])
+        let after = edit.applied(to: before)
+        #expect(after == expected)
+        #expect(edit.inverse(from: before).applied(to: after) == before)
+        // Move Down is a complete no-op at this boundary, not a partial move of
+        // the real line or a change to the empty pseudo-line's final break.
+        #expect(MarkdownEditing.combineMoveLines(up: false, in: before) == nil)
+        #expect(after.text.hasSuffix("head" + terminator)) // Never a lost terminator.
+    }
+
+    @Test func anIndependentlyTouchedEOFPseudoLineStillDeclines() throws {
+        try expectMove(up: true, from: "move|\nhead\nkeep\nlast\n‖", to: nil)
+        try expectMove(up: false, from: "move|\nhead\nkeep\nlast\n‖", to: nil)
+    }
+
     @Test func movingKeepsDistinctColumnsAndNormalizedRangeBounds() throws {
         let before = EditorState(text: "top\nab\nend", selections: [5..<5, 6..<6], primaryIndex: 0)
         let edit = try #require(MarkdownEditing.combineMoveLines(up: true, in: before))
