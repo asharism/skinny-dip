@@ -41,13 +41,36 @@ extension NativeEditorTextView {
     }
 
     @objc func moveLinesUp(_ sender: Any?) {
-        if performMulti({ MarkdownEditing.moveLines($0, up: true) }, lines: true) { return }
-        perform { MarkdownEditing.moveLines($0, up: true) }
+        performMoveLines(up: true)
     }
 
     @objc func moveLinesDown(_ sender: Any?) {
-        if performMulti({ MarkdownEditing.moveLines($0, up: false) }, lines: true) { return }
-        perform { MarkdownEditing.moveLines($0, up: false) }
+        performMoveLines(up: false)
+    }
+
+    /// A Multi-Selection uses its own combined mapping, never the generic
+    /// line-command union (which would discard the individual selections).
+    /// A boundary decline is a handled no-op, not an AppKit fallback.
+    private func performMoveLines(up: Bool) {
+        guard multiActive else {
+            perform { MarkdownEditing.moveLines($0, up: up) }
+            return
+        }
+        let selections = multiSelections
+        let state = EditorState(
+            text: string,
+            selections: selections.map { $0.range.location..<NSMaxRange($0.range) },
+            primaryIndex: selections.firstIndex(where: \.isPrimary) ?? selections.count - 1
+        )
+        guard let edit = MarkdownEditing.combineMoveLines(up: up, in: state) else { return }
+        multiApply(
+            edit.spans.map {
+                MultiSpan(range: NSRange(location: $0.range.lowerBound, length: $0.range.count), replacement: $0.replacement)
+            },
+            after: edit.selections.enumerated().map {
+                (NSRange(location: $0.element.lowerBound, length: $0.element.count), $0.offset == edit.primaryIndex)
+            }
+        )
     }
 
     @objc func duplicateLinesUp(_ sender: Any?) {

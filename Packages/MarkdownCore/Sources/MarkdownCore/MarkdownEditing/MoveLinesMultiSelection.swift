@@ -44,8 +44,7 @@ extension MarkdownEditing {
                 selections[selection] = move.map(range.lowerBound)..<move.map(range.upperBound)
             }
         }
-        let sorted = spans.sorted { $0.range.lowerBound < $1.range.lowerBound }
-        for (a, b) in zip(sorted, sorted.dropFirst()) where a.range.upperBound > b.range.lowerBound {
+        for (a, b) in zip(spans, spans.dropFirst()) where a.range.upperBound > b.range.lowerBound {
             return nil
         }
         let merge = merged(selections, primaryIndex: state.primaryIndex)
