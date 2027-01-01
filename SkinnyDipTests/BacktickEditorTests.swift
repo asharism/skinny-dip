@@ -515,7 +515,8 @@ struct BacktickEditorTests {
         #expect(textView.multiExtras == [wrappedExtra])
         #expect(textView.selectionAffinity == before.affinity)
         #expect(!textView.multiSelectionSnapshot.usesNativeRanges)
-        #expect(harness.undoRegistrationCount == registrations + 1)
+        let afterType = try #require(harness.undoRegistrationCount)
+        #expect(afterType == registrations + 1)
 
         textView.undoManager?.undo()
         #expect(textView.string == original)
@@ -526,6 +527,7 @@ struct BacktickEditorTests {
         #expect(textView.multiExtras == [extra])
         #expect(textView.selectionAffinity == before.affinity)
         #expect(!textView.multiSelectionSnapshot.usesNativeRanges)
+        #expect(harness.undoRegistrationCount == afterType + 1)
 
         textView.undoManager?.redo()
         #expect(textView.string == expected)
@@ -536,7 +538,7 @@ struct BacktickEditorTests {
         #expect(textView.multiExtras == [wrappedExtra])
         #expect(textView.selectionAffinity == before.affinity)
         #expect(!textView.multiSelectionSnapshot.usesNativeRanges)
-        #expect(harness.undoRegistrationCount == registrations + 1)
+        #expect(harness.undoRegistrationCount == afterType + 2)
     }
 
     @Test func oneHundredMixedNativeLinesRoundTripEveryRangeInOneUndo() throws {
