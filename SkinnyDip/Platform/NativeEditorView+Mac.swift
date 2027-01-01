@@ -414,6 +414,22 @@ struct NativeEditorView: NSViewRepresentable {
         /// A file write is not permission to bypass AppKit's change veto.
         /// Tests install a refusal here without replacing the real delegate.
         var acceptsExternalReplacement = true
+        private(set) var nativeLiteralDelegateCallCount = 0
+        var acceptsNativeBacktickForTesting = true
+
+        /// The editor already owns this delegate; test-only refusal and counting
+        /// makes the native input's one should-change decision directly observable.
+        func textView(
+            _ textView: NSTextView,
+            shouldChangeTextIn affectedCharRange: NSRange,
+            replacementString: String?
+        ) -> Bool {
+            if replacementString == "`" {
+                nativeLiteralDelegateCallCount += 1
+                return acceptsNativeBacktickForTesting
+            }
+            return true
+        }
 #endif
 
         func textDidChange(_ notification: Notification) {

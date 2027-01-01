@@ -44,6 +44,12 @@ final class NativeEditorTextView: NSTextView, EditorResponder {
     /// One bounded selection-only Split step (⌘U Undo Selection).
     var splitSelectionHistory: SplitSelectionHistory?
 
+    /// Scoping state for the ONE native literal insertion in Wrap.swift.
+    /// Its accepted-edit signal is delivered by the existing didChangeText
+    /// override, not a second insertion or another should-change decision.
+    var nativeLiteralInsertionPending = false
+    var nativeLiteralChangeAccepted = false
+
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
         guard let window else { return }

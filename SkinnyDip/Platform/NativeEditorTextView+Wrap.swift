@@ -67,11 +67,25 @@ extension NativeEditorTextView {
             selections: [(NSRange(location: range.location + replacement.utf16.count, length: 0), true)],
             affinity: before.affinity
         )
-        // The one and only native text mutation on the literal route.
+        // The one and only AppKit insertion: its own delegate decides acceptance,
+        // including identical replacements. Observe that accepted edit below.
+        nativeLiteralChangeAccepted = false
+        nativeLiteralInsertionPending = true
+        defer { nativeLiteralInsertionPending = false }
         super.insertText(string, replacementRange: replacementRange)
-        let newSource = self.string
+        guard nativeLiteralChangeAccepted else {
+            multiRestoreSelections(before)
+            return
+        }
         multiRestoreSelections(after)
-        registerNativeLiteralSelectionUndo(before: before, oldSource: oldSource, after: after, newSource: newSource)
+        registerNativeLiteralSelectionUndo(before: before, oldSource: oldSource, after: after, newSource: self.string)
+    }
+
+    /// Called by the existing didChangeText override. That method is the native
+    /// accepted-edit notification; a vetoed input never emits it. It is scoped
+    /// to this pending input, so replacements elsewhere keep their own behavior.
+    func didChangeTextDuringPendingNativeLiteral() {
+        if nativeLiteralInsertionPending { nativeLiteralChangeAccepted = true }
     }
 
     /// Join AppKit's already-open literal-input group; never open another one

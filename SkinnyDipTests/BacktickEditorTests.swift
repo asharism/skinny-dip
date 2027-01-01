@@ -334,6 +334,52 @@ struct BacktickEditorTests {
         #expect(textView.selectionAffinity == affinity)
     }
 
+    @Test func refusedNativeLiteralKeepsExactSnapshotAndHistory() async throws {
+        let harness = makeHarness(text: "`x`")
+        defer { harness.teardown() }
+        let textView = try harness.focus()
+        harness.coordinator.acceptsNativeBacktickForTesting = false
+        for affinity in [NSSelectionAffinity.downstream, .upstream] {
+            textView.setSelectedRange(NSRange(location: 1, length: 1), affinity: affinity, stillSelecting: false)
+            let before = try #require(harness.undoRegistrationCount)
+            try type("`", harness)
+            #expect(textView.string == "`x`")
+            #expect(textView.selectedRange() == NSRange(location: 1, length: 1))
+            #expect(textView.selectionAffinity == affinity)
+            #expect(harness.undoRegistrationCount == before)
+            #expect(textView.undoManager?.canUndo == false)
+        }
+        #expect(harness.coordinator.nativeLiteralDelegateCallCount == 2)
+    }
+
+    @Test func acceptedSameSourceLiteralKeepsNativeSelectionUndo() async throws {
+        let harness = makeHarness(text: "`x`")
+        defer { harness.teardown() }
+        let textView = try harness.focus()
+        textView.setSelectedRange(NSRange(location: 0, length: 1), affinity: .upstream, stillSelecting: false)
+        let before = try #require(harness.undoRegistrationCount)
+
+        try type("`", harness)
+
+        #expect(textView.string == "`x`")
+        #expect(textView.selectedRange() == NSRange(location: 1, length: 0))
+        #expect(textView.selectionAffinity == .upstream)
+        #expect(harness.coordinator.nativeLiteralDelegateCallCount == 1)
+        let accepted = try #require(harness.undoRegistrationCount)
+        #expect(accepted > before)
+        #expect(textView.undoManager?.canUndo == true)
+
+        textView.undoManager?.undo()
+        #expect(textView.string == "`x`")
+        #expect(textView.selectedRange() == NSRange(location: 0, length: 1))
+        #expect(textView.selectionAffinity == .upstream)
+
+        textView.undoManager?.redo()
+        #expect(textView.string == "`x`")
+        #expect(textView.selectedRange() == NSRange(location: 1, length: 0))
+        #expect(textView.selectionAffinity == .upstream)
+    }
+
     @Test func multiMarkedTextGuardPreservesLiteralPolicy() async throws {
         let harness = makeHarness(text: "one\ntwo")
         defer { harness.teardown() }

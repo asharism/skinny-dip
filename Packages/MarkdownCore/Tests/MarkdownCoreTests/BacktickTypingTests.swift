@@ -144,7 +144,7 @@ struct BacktickTypingTests {
     }
 
     @Test(arguments: [
-        "```\n|x|\n```", "~~~\n|x|\n~~~", "```\n|x|", "    |x|", "`|x|`",
+        "```\n‹x›\n```", "~~~\n‹x›\n~~~", "```\n‹x›", "    ‹x›", "`‹x›`",
         "```\ncode\n‹\n›", "~~~\ncode\n‹\n›",
     ])
     func nonemptySelectionInsideCodeDoesNotWrap(_ marked: String) {
@@ -415,10 +415,8 @@ struct BacktickTypingTests {
 
     private func declines(_ marked: String) {
         #expect(
-            MarkdownEditing.typeBacktick(
-                in: EditorState(text: marked, selection: EditFixture.state(marked).selection)
-            ) == nil,
-            "Expected this single-caret/backtick transaction to decline for \(marked.debugDescription)"
+            MarkdownEditing.typeBacktick(in: EditFixture.state(marked)) == nil,
+            "Expected backtick to decline for \(marked.debugDescription)"
         )
     }
 }
