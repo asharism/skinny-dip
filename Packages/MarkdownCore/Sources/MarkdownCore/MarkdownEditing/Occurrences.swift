@@ -74,23 +74,9 @@ extension MarkdownEditing {
     private static let occurrenceWordSeparators: Set<Character> = Set("./\\()\"'-:,.;<>~!@#$%^&*|+=[]{}`~?")
 
     /// Occurrence words use Sublime's literal separators, independently of the
-    /// linguistic `wordRange` used by Markdown emphasis commands.
+    /// letter/digit classifier used by Markdown emphasis commands.
     private static func occurrenceWordRange(around caret: Int, in text: String) -> Range<Int>? {
-        let line = lineRange(containing: caret, in: text)
-        var characters: [(offset: Int, isWord: Bool)] = []
-        var offset = line.start
-        for character in line.text(in: text) {
-            characters.append((offset, isOccurrenceWordCharacter(character)))
-            offset += character.utf16.count
-        }
-        characters.append((offset, false))
-        guard let index = characters.firstIndex(where: { $0.offset >= caret }) else { return nil }
-        var lower = index
-        while lower > 0, characters[lower - 1].isWord { lower -= 1 }
-        var upper = index
-        while upper < characters.count - 1, characters[upper].isWord { upper += 1 }
-        guard lower < upper else { return nil }
-        return characters[lower].offset..<characters[upper].offset
+        wordRange(around: caret, in: text, isWord: isOccurrenceWordCharacter)
     }
 
     /// Compare whole grapheme clusters so a combining mark or a surrogate half
