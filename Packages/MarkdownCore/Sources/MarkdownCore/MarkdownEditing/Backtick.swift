@@ -79,7 +79,10 @@ extension MarkdownEditing {
         if !selection.isEmpty {
             // Wrap the literal UTF-16 slice, rather than running it through the
             // bold/italic toggle command or otherwise normalizing its Markdown.
-            guard !rawCode.intersects(selection) else { return nil }
+            // AST code ranges trim trailing newlines, but an unclosed fence
+            // owns the rest of the document, including that newline.
+            guard !rawCode.intersects(selection),
+                  !MarkdownEditing.isInsideFencedCode(line: selection.lowerBound, in: state.text) else { return nil }
             let start = selection.lowerBound + 1
             return TextEdit(
                 spans: [

@@ -79,18 +79,24 @@ struct BacktickEditorTests {
     }
 
     @Test func codeBlockBoundariesStayLiteralThroughNativeInputAndUndo() throws {
-        for (original, caret) in [("```\n \n```", 4), ("    code", 4), ("~~~\ncode\n", 9)] {
+        for (original, range) in [
+            ("```\n \n```", 4..<4), ("    code", 4..<4), ("~~~\ncode\n", 9..<9),
+            // The trailing newline is part of an unclosed fence's raw scope.
+            ("```\ncode\n\n", 9..<10),
+        ] {
             let harness = NativeEditorHarness(text: original)
             let textView = try harness.focus()
-            textView.setSelectedRange(NSRange(location: caret, length: 0))
+            textView.setSelectedRange(NSRange(location: range.lowerBound, length: range.count))
 
             try type("`", harness)
-            let expected = (original as NSString).replacingCharacters(in: NSRange(location: caret, length: 0), with: "`")
+            let expected = (original as NSString).replacingCharacters(
+                in: NSRange(location: range.lowerBound, length: range.count), with: "`"
+            )
             #expect(textView.string == expected, "Input: \(original.debugDescription)")
-            #expect(textView.selectedRange() == NSRange(location: caret + 1, length: 0), "Input: \(original.debugDescription)")
+            #expect(textView.selectedRange() == NSRange(location: range.lowerBound + 1, length: 0), "Input: \(original.debugDescription)")
             textView.undoManager?.undo()
             #expect(textView.string == original, "Input: \(original.debugDescription)")
-            #expect(textView.selectedRange() == NSRange(location: caret, length: 0), "Input: \(original.debugDescription)")
+            #expect(textView.selectedRange() == NSRange(location: range.lowerBound, length: range.count), "Input: \(original.debugDescription)")
             harness.teardown()
         }
 

@@ -145,6 +145,7 @@ struct BacktickTypingTests {
 
     @Test(arguments: [
         "```\n|x|\n```", "~~~\n|x|\n~~~", "```\n|x|", "    |x|", "`|x|`",
+        "```\ncode\n‹\n›", "~~~\ncode\n‹\n›",
     ])
     func nonemptySelectionInsideCodeDoesNotWrap(_ marked: String) {
         declines(marked)
