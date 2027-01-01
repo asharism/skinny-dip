@@ -20,10 +20,15 @@ extension NativeEditorTextView {
     }
 
     override func insertText(_ string: Any, replacementRange: NSRange) {
+        let typed = (string as? String) ?? (string as? NSAttributedString)?.string
+        if isTypingFromKeyboard, typed == "`",
+           replacementRange.location == NSNotFound || replacementRange == selectedRange(),
+           performBacktick({ MarkdownEditing.typeBacktick(in: $0) }) {
+            return
+        }
         if isTypingFromKeyboard,
            replacementRange.location == NSNotFound || replacementRange == selectedRange(),
-           let typed = (string as? String) ?? (string as? NSAttributedString)?.string,
-           typed.count == 1, let character = typed.first,
+           let typed, typed.count == 1, let character = typed.first,
            MarkdownEditing.wrapPairs[character] != nil {
             // #120: wrap each selection, all or nothing; a decline types the
             // character at every selection instead.

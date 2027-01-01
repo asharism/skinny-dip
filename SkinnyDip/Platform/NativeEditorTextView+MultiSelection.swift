@@ -327,10 +327,12 @@ extension NativeEditorTextView {
     override func deleteBackward(_ sender: Any?) {
         guard multiActive else {
             multiBreakTyping()
+            if performBacktick({ MarkdownEditing.deleteBackwardBacktick(in: $0) }) { return }
             super.deleteBackward(sender)
             return
         }
         multiBreakTyping()
+        if performBacktick({ MarkdownEditing.deleteBackwardBacktick(in: $0) }) { return }
         let ns = string as NSString
         var spans: [MultiSpan] = []
         var after: [(range: NSRange, isPrimary: Bool)] = []

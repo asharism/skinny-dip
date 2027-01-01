@@ -1,0 +1,244 @@
+#if os(macOS)
+import AppKit
+import Testing
+import MarkdownCore
+@testable import SkinnyDip
+
+/// Markdown-specific backtick typing through the native editor's actual input
+/// selectors. These are synthetic AppKit events, not physical keyboard/IME evidence.
+@MainActor
+struct BacktickEditorTests {
+    private func key(_ character: String, keyCode: UInt16 = 50, in window: NSWindow) throws -> NSEvent {
+        try #require(NSEvent.keyEvent(
+            with: .keyDown, location: .zero, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
+            windowNumber: window.windowNumber, context: nil, characters: character,
+            charactersIgnoringModifiers: character, isARepeat: false, keyCode: keyCode
+        ))
+    }
+
+    private func type(_ character: String, keyCode: UInt16 = 50, _ harness: NativeEditorHarness) throws {
+        let textView = try #require(harness.textView)
+        let window = try #require(textView.window)
+        harness.event { window.sendEvent(try! key(character, keyCode: keyCode, in: window)) }
+    }
+
+    private func carets(_ textView: NativeEditorTextView) -> [Int] {
+        textView.multiSelections.map { $0.range.location }.sorted()
+    }
+
+    @Test func selectionWrapPreservesSourceSelectionAffinityAndUndo() async throws {
+        let harness = NativeEditorHarness(text: "before _word_ after")
+        defer { harness.teardown() }
+        let textView = try harness.focus()
+        let original = NSRange(location: 7, length: 6)
+        textView.setSelectedRange(original, affinity: .upstream, stillSelecting: false)
+        let affinity = textView.selectionAffinity
+
+        try type("`", harness)
+        #expect(textView.string == "before `_word_` after")
+        #expect(textView.selectedRange() == NSRange(location: 8, length: 6))
+        #expect(textView.selectionAffinity == affinity)
+
+        textView.undoManager?.undo()
+        #expect(textView.string == "before _word_ after")
+        #expect(textView.selectedRange() == original)
+        #expect(textView.selectionAffinity == affinity)
+        textView.undoManager?.redo()
+        #expect(textView.string == "before `_word_` after")
+        #expect(textView.selectedRange() == NSRange(location: 8, length: 6))
+        try await harness.waitForBinding { $0.text == textView.string }
+    }
+
+    @Test func pairedInsertThenDeleteEachUseOneUndo() throws {
+        let harness = NativeEditorHarness(text: " ")
+        defer { harness.teardown() }
+        let textView = try harness.focus()
+        textView.setSelectedRange(NSRange(location: 1, length: 0))
+        let affinity = textView.selectionAffinity
+
+        try type("`", harness)
+        #expect(textView.string == " ``")
+        #expect(textView.selectedRange() == NSRange(location: 2, length: 0))
+        try type("`", harness) // Outside-raw closer: selection only, no new undo step.
+        #expect(textView.string == " ``")
+        #expect(textView.selectedRange() == NSRange(location: 3, length: 0))
+        textView.undoManager?.undo()
+        #expect(textView.string == " ")
+        #expect(textView.selectedRange() == NSRange(location: 1, length: 0))
+        #expect(textView.selectionAffinity == affinity)
+        textView.undoManager?.redo()
+        #expect(textView.string == " ``")
+        #expect(textView.selectedRange() == NSRange(location: 2, length: 0))
+
+        harness.event { textView.deleteBackward(nil) }
+        #expect(textView.string == " ")
+        #expect(textView.selectedRange() == NSRange(location: 1, length: 0))
+        textView.undoManager?.undo()
+        #expect(textView.string == " ``")
+        #expect(textView.selectedRange() == NSRange(location: 2, length: 0))
+    }
+
+    @Test func acquiredCloserSkipsWithoutANewCharacterOrUndoEntry() throws {
+        let harness = NativeEditorHarness(text: "before `code` after")
+        defer { harness.teardown() }
+        let textView = try harness.focus()
+        textView.setSelectedRange(NSRange(location: 12, length: 0))
+
+        try type("`", harness)
+        #expect(textView.string == "before `code` after")
+        #expect(textView.selectedRange() == NSRange(location: 13, length: 0))
+        #expect(textView.undoManager?.canUndo == false)
+
+        // Move back to the opener and reconstruct the raw source decision;
+        // no typing or paired-caret history survives this independent action.
+        textView.setSelectedRange(NSRange(location: 8, length: 0))
+        harness.event { textView.deleteBackward(nil) }
+        #expect(textView.string == "before  after")
+        #expect(textView.selectedRange() == NSRange(location: 8, length: 0))
+        textView.undoManager?.undo()
+        #expect(textView.string == "before `code` after")
+        #expect(textView.selectedRange() == NSRange(location: 8, length: 0))
+    }
+
+    @Test func twoAcquiredClosersSkipTogetherWithoutAnUndoEntry() throws {
+        let original = " `` ``\n `` ``"
+        let harness = NativeEditorHarness(text: original)
+        defer { harness.teardown() }
+        let textView = try harness.focus()
+        textView.setSelectedRange(NSRange(location: 2, length: 0))
+        textView.multiExtras = [NSRange(location: 8, length: 0)]
+        let affinity = textView.selectionAffinity
+        let before = textView.undoManager?.canUndo
+
+        try type("`", harness)
+        #expect(textView.string == original)
+        #expect(carets(textView) == [3, 9])
+        #expect(textView.multiSelections.count == 2)
+        #expect(textView.selectionAffinity == affinity)
+        #expect(textView.undoManager?.canUndo == before)
+    }
+
+    @Test func emptyStarAndUnderscoreRemainLiteral() throws {
+        let harness = NativeEditorHarness(text: "")
+        defer { harness.teardown() }
+        let textView = try harness.focus()
+        try type("*", keyCode: 28, harness)
+        #expect(textView.string == "*")
+        #expect(textView.selectedRange() == NSRange(location: 1, length: 0))
+        try type("_", keyCode: 36, harness)
+        #expect(textView.string == "*_")
+        #expect(textView.selectedRange() == NSRange(location: 2, length: 0))
+    }
+
+    @Test func literalBacktickOutsideKeyboardContextStillUsesNativeInsertion() throws {
+        let harness = NativeEditorHarness(text: "hello")
+        defer { harness.teardown() }
+        let textView = try harness.focus()
+        textView.setSelectedRange(NSRange(location: 1, length: 3))
+        textView.insertText("`", replacementRange: NSRange(location: 1, length: 3))
+        #expect(textView.string == "h`o")
+        #expect(textView.selectedRange() == NSRange(location: 2, length: 0))
+    }
+
+    @Test func multiMarkedTextGuardPreservesLiteralPolicy() throws {
+        let harness = NativeEditorHarness(text: "one\ntwo")
+        defer { harness.teardown() }
+        let textView = try harness.focus()
+        textView.setSelectedRange(NSRange(location: 3, length: 0))
+        textView.multiExtras = [NSRange(location: 7, length: 0)]
+        harness.event {
+            textView.setMarkedText("あ", selectedRange: NSRange(location: 1, length: 0), replacementRange: textView.selectedRange())
+        }
+        let before = textView.string
+        try #require(textView.hasMarkedText())
+        #expect(!textView.performBacktick { _ in
+            Issue.record("Must dispatch a marked text composition to AppKit")
+            return nil
+        })
+        #expect(textView.string == before)
+        #expect(textView.hasMarkedText())
+        #expect(textView.undoManager?.canUndo == false)
+    }
+
+    @Test func oneHundredMixedNativeLinesRoundTripEveryRangeInOneUndo() throws {
+        let originals = (0..<100).map { "item \($0)" }
+        let original = originals.joined(separator: "\n")
+        let harness = NativeEditorHarness(text: original)
+        defer { harness.teardown() }
+        let textView = try harness.focus()
+        var offset = 0
+        var originalCarets: [Int] = []
+        for line in originals {
+            originalCarets.append(offset + line.utf16.count)
+            offset += line.utf16.count + 1
+        }
+        let state = EditorState(text: original, selections: originalCarets.map { $0..<$0 }, primaryIndex: 0)
+        let expected = try #require(MarkdownEditing.typeBacktick(in: state)).applied(to: state)
+        #expect(expected.text == (originals.dropLast().map { $0 + "`" } + [originals[99] + "``"]).joined(separator: "\n"))
+        let expectedCarets = expected.selections.map(\.lowerBound).sorted()
+        textView.setSelectedRange(NSRange(location: originalCarets[0], length: 0), affinity: .downstream, stillSelecting: false)
+        textView.multiExtras = originalCarets.dropFirst().map { NSRange(location: $0, length: 0) }
+        let affinity = textView.selectionAffinity
+
+        try type("`", harness)
+        #expect(textView.string == expected.text)
+        #expect(carets(textView) == expectedCarets)
+        #expect(textView.multiSelections.count == 100)
+        #expect(textView.selectionAffinity == affinity)
+
+        textView.undoManager?.undo()
+        #expect(textView.string == original)
+        #expect(carets(textView) == originalCarets)
+        #expect(textView.multiSelections.count == 100)
+        #expect(textView.selectionAffinity == affinity)
+        textView.undoManager?.redo()
+        #expect(textView.string == expected.text)
+        #expect(carets(textView) == expectedCarets)
+        #expect(textView.multiSelections.count == 100)
+    }
+
+    @Test func oneHundredCurrentRawBeginningsDeleteInOneUndo() throws {
+        let original = (0..<100).map { "pair \($0) ``," }.joined(separator: "\n\n")
+        let expected = (0..<100).map { "pair \($0) ," }.joined(separator: "\n\n")
+        let harness = NativeEditorHarness(text: original)
+        defer { harness.teardown() }
+        let textView = try harness.focus()
+        let ns = original as NSString
+        var originalCarets: [Int] = []
+        for line in original.components(separatedBy: "\n") where line.hasSuffix("``,") {
+            originalCarets.append(ns.range(of: line).location + (line as NSString).length - 2)
+        }
+        textView.setSelectedRange(NSRange(location: originalCarets[0], length: 0))
+        textView.multiExtras = originalCarets.dropFirst().map { NSRange(location: $0, length: 0) }
+        let expectedCarets = originalCarets.enumerated().map { $0.element - 1 - $0.offset * 2 }
+
+        harness.event { textView.deleteBackward(nil) }
+        #expect(textView.string == expected)
+        #expect(carets(textView) == expectedCarets)
+        #expect(textView.multiSelections.count == 100)
+        textView.undoManager?.undo()
+        #expect(textView.string == original)
+        #expect(carets(textView) == originalCarets)
+        #expect(textView.multiSelections.count == 100)
+    }
+
+    @Test func mixedRawLiteralAndPairIsOneNativeUndo() throws {
+        let original = "raw `code` and plain "
+        let harness = NativeEditorHarness(text: original)
+        defer { harness.teardown() }
+        let textView = try harness.focus()
+        textView.setSelectedRange(NSRange(location: 5, length: 4))
+        textView.multiExtras = [NSRange(location: (original as NSString).length, length: 0)]
+
+        try type("`", harness)
+        #expect(textView.string == "raw ``` and plain ``")
+        #expect(carets(textView) == [6, 20])
+        textView.undoManager?.undo()
+        #expect(textView.string == original)
+        #expect(textView.multiSelections.map(\.range) == [
+            NSRange(location: 5, length: 4),
+            NSRange(location: (original as NSString).length, length: 0),
+        ])
+    }
+}
+#endif

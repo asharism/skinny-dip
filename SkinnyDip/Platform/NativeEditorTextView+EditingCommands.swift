@@ -54,6 +54,33 @@ extension NativeEditorTextView {
         return true
     }
 
+    /// Runs a contextual command across the entire native input snapshot.
+    /// Unlike performMulti, the command itself combines per-range decisions;
+    /// its caller can parse once before any mutation and retain literal input
+    /// for a caret that does not receive a special edit.
+    func performBacktick(_ command: (EditorState) -> TextEdit?) -> Bool {
+        if multiSelections.count > 1 {
+            let selections = multiSelections
+            guard !hasMarkedText(), !isWritingToolsActive else { return false }
+            let primary = selections.firstIndex { $0.isPrimary } ?? (selections.count - 1)
+            let state = EditorState(
+                text: string,
+                selections: selections.map { $0.range.location..<NSMaxRange($0.range) },
+                primaryIndex: primary
+            )
+            guard let edit = command(state) else { return false }
+            let spans = edit.spans.map {
+                MultiSpan(range: NSRange(location: $0.range.lowerBound, length: $0.range.count), replacement: $0.replacement)
+            }
+            let after = edit.selections.enumerated().map {
+                (NSRange(location: $0.element.lowerBound, length: $0.element.count), $0.offset == edit.primaryIndex)
+            }
+            multiApply(spans, after: after)
+            return true
+        }
+        return perform(command)
+    }
+
     /// Applies `edit` as one undo step whose undo restores the old text and the
     /// selection the command saw, and whose redo restores the edit and its
     /// selection. AppKit's own text undo doesn't reliably restore the selection
