@@ -4,8 +4,10 @@ import MarkdownCore
 import Testing
 @testable import SkinnyDip
 
+extension ScratchSessionIsolation {
 /// File ▸ New Tab from Clipboard: the same conversion as Paste as Markdown,
 /// never an edit to the current document or a second clipboard-write policy.
+/// These share ScratchSession's queue, so they join its serialized suite.
 @MainActor
 @Suite(.serialized)
 struct NewTabFromClipboardTests {
@@ -103,22 +105,23 @@ struct NewTabFromClipboardTests {
     }
 
     @Test func installedFileActionUsesThePrivateClipboardForItsAdjacentDocument() async throws {
-        let original = try await makeHostedDocument(text: "Original *document*\n", selected: NSRange(location: 0, length: 8))
-        let group = try #require(original.window.tabGroup)
-        group.selectedWindow = original.window
-        let file = try #require(NSApp.mainMenu?.items.first { $0.title == "File" }?.submenu)
-        let item = try #require(file.items.first { $0.title == NewTabFromClipboardCommand.title })
-        let savedTarget = item.target
-        let savedAction = item.action
-        let savedEnabled = item.isEnabled
-        let pasteboard = privatePasteboard()
-        let adapter = NewTabFromClipboardMenuAdapter(pasteboard: pasteboard, window: original.window)
-        defer {
-            item.target = savedTarget
-            item.action = savedAction
-            item.isEnabled = savedEnabled
-            pasteboard.clearContents()
-            pasteboard.releaseGlobally()
+        try await withHostedDocumentFixture { fixture in
+            let original = try await fixture.makeHost(text: "Original *document*\n", selected: NSRange(location: 0, length: 8))
+            let group = try #require(original.window.tabGroup)
+            group.selectedWindow = original.window
+            let file = try #require(NSApp.mainMenu?.items.first { $0.title == "File" }?.submenu)
+            let item = try #require(file.items.first { $0.title == NewTabFromClipboardCommand.title })
+            let savedTarget = item.target
+            let savedAction = item.action
+            let savedEnabled = item.isEnabled
+            let pasteboard = privatePasteboard()
+            let adapter = NewTabFromClipboardMenuAdapter(pasteboard: pasteboard, window: original.window)
+            defer {
+                item.target = savedTarget
+                item.action = savedAction
+                item.isEnabled = savedEnabled
+                pasteboard.clearContents()
+                pasteboard.releaseGlobally()
         }
         try set(pasteboard, flavors: [.skinnyDipMarkdown: Data("# Imported\n\n- first\n- second\n".utf8)])
         let before = snapshot(pasteboard)
@@ -130,16 +133,17 @@ struct NewTabFromClipboardTests {
         #expect(item.isEnabled)
         #expect(item.target === adapter)
         let action = try #require(item.action)
-        #expect(NSApp.sendAction(action, to: item.target, from: item))
-        for _ in 0..<40 where hostedEditor(in: group.windows.first { $0 !== original.window }) == nil {
-            try await Task.sleep(for: .milliseconds(20))
-        }
-        let newWindow = try #require(group.windows.first { $0 !== original.window })
+        let source = "# Imported\n\n- first\n- second\n"
+        #expect(fixture.pendingGuides == 0)
+        #expect(fixture.openSource(source, in: original.window) { NSApp.sendAction(action, to: item.target, from: item) })
+        let inserted = try await fixture.waitForSource(source)
+        let newWindow = inserted.window
         #expect(hostedEditor(in: newWindow)?.string == "# Imported\n\n- first\n- second\n")
         #expect(group.selectedWindow === newWindow)
         #expect(original.editor.string == "Original *document*\n")
         #expect(original.editor.selectedRange() == NSRange(location: 0, length: 8))
         #expect(snapshot(pasteboard) == before)
+        }
     }
 
     @Test func fileMenuHasOnlyTheIntendedMenuCommand() throws {
@@ -209,118 +213,87 @@ struct NewTabFromClipboardTests {
     }
 
     @Test func clipboardCommandCreatesAnAdjacentIndependentSelectedScratchWithoutTouchingTheSource() async throws {
-        let original = try await makeHostedDocument(text: "Original document\n", selected: NSRange(location: 4, length: 8))
-        let second = try await makeHostedDocument(text: "Second tab\n", in: original.window)
-        let originalDocumentID = try #require(ScratchSession.shared.scratchID(for: original.document))
-        let originalUndoManager = original.editor.undoManager
-        let group = try #require(original.window.tabGroup)
-        group.selectedWindow = original.window
-        let originalWindowCount = group.windows.count
-        let pasteboard = privatePasteboard()
-        defer { pasteboard.clearContents(); pasteboard.releaseGlobally() }
-        try set(pasteboard, flavors: [.skinnyDipMarkdown: Data("# Imported\r\n\r\nFrom clipboard\r\n".utf8)])
-        let pasteboardBefore = snapshot(pasteboard)
-        DocumentCommandWindowState.shared.refreshClipboardAvailability()
-        #expect(NewTabFromClipboardCommand.perform(pasteboard: pasteboard, in: original.window))
-        #expect(snapshot(pasteboard) == pasteboardBefore)
-        for _ in 0..<40 where hostedEditor(in: group.windows.first(where: { $0 !== original.window && $0 !== second.window })) == nil {
-            try await Task.sleep(for: .milliseconds(20))
+        try await withHostedDocumentFixture { fixture in
+            let original = try await fixture.makeHost(text: "Original document\n", selected: NSRange(location: 4, length: 8))
+            let second = try await fixture.makeHost(text: "Second tab\n", in: original.window, selected: NSRange(location: 0, length: 0))
+            let originalDocumentID = try #require(ScratchSession.shared.scratchID(for: original.document))
+            let originalUndoManager = original.editor.undoManager
+            let group = try #require(original.window.tabGroup)
+            group.selectedWindow = original.window
+            let originalWindowCount = group.windows.count
+            let pasteboard = privatePasteboard()
+            defer { pasteboard.clearContents(); pasteboard.releaseGlobally() }
+            try set(pasteboard, flavors: [.skinnyDipMarkdown: Data("# Imported\r\n\r\nFrom clipboard\r\n".utf8)])
+            let pasteboardBefore = snapshot(pasteboard)
+            DocumentCommandWindowState.shared.refreshClipboardAvailability()
+            #expect(fixture.openSource("# Imported\n\nFrom clipboard\n", in: original.window) {
+                NewTabFromClipboardCommand.perform(pasteboard: pasteboard, in: original.window)
+            })
+            #expect(snapshot(pasteboard) == pasteboardBefore)
+            let imported = try await fixture.waitForSource("# Imported\n\nFrom clipboard\n")
+            let newWindow = imported.window
+            let newEditor = imported.editor
+            let newDocument = imported.document
+            let newScratchID = try #require(ScratchSession.shared.scratchID(for: newDocument))
+
+            #expect(group.windows.count == originalWindowCount + 1)
+            let originalIndex = try #require(group.windows.firstIndex(of: original.window))
+            let newIndex = try #require(group.windows.firstIndex(of: newWindow))
+            #expect(newIndex == originalIndex + 1)
+            #expect(group.selectedWindow === newWindow)
+            #expect(original.editor.string == "Original document\n")
+            #expect(original.editor.selectedRange() == NSRange(location: 4, length: 8))
+            #expect(ScratchSession.shared.scratchID(for: original.document) == originalDocumentID)
+            #expect(original.document.fileURL == nil)
+            #expect(newDocument.fileURL == nil)
+            #expect(newScratchID != originalDocumentID)
+            #expect(newEditor !== original.editor)
+            #expect(newEditor.undoManager !== originalUndoManager)
+            #expect(newEditor.undoManager?.canUndo == false)
+            #expect(newEditor.string == "# Imported\n\nFrom clipboard\n")
+            #expect(newWindow.title == "Imported")
+            #expect(hostedPreview(in: newWindow)?.markdown == newEditor.string)
+            #expect(snapshot(pasteboard) == pasteboardBefore)
+
+            // An advertised flavor does not permit an empty conversion to open a tab.
+            let unusable = privatePasteboard()
+            defer { unusable.clearContents(); unusable.releaseGlobally() }
+            try set(unusable, flavors: [.html: Data("<div> \r\n </div>".utf8)])
+            let unusableBefore = snapshot(unusable)
+            let windowsBeforeRejection = group.windows
+            #expect(NewTabFromClipboardCommand.canPaste(pasteboard: unusable))
+            #expect(!NewTabFromClipboardCommand.perform(pasteboard: unusable, in: original.window))
+            #expect(group.windows == windowsBeforeRejection)
+            #expect(original.editor.selectedRange() == NSRange(location: 4, length: 8))
+            #expect(original.editor.string == "Original document\n")
+            #expect(snapshot(unusable) == unusableBefore)
+
+            group.selectedWindow = original.window
+            ScratchSession.shared.duplicate(window: original.window)
+            try await Task.sleep(for: .milliseconds(100))
+            #expect(group.windows.count == originalWindowCount + 2)
+            #expect(group.selectedWindow === group.windows[originalIndex + 1])
+            #expect(hostedEditor(in: group.windows[originalIndex + 1])?.string == "Original document\n")
+            #expect(group.windows[originalIndex + 1].title == "Original document copy")
         }
-        let newWindow = try #require(group.windows.first { $0 !== original.window && $0 !== second.window })
-        let newEditor = try #require(hostedEditor(in: newWindow))
-        let newDocument = try #require(newWindow.windowController?.document as? NSDocument)
-        try await Task.sleep(for: .milliseconds(100))
-        let newScratchID = try #require(ScratchSession.shared.scratchID(for: newDocument))
-
-        #expect(group.windows.count == originalWindowCount + 1)
-        let originalIndex = try #require(group.windows.firstIndex(of: original.window))
-        let newIndex = try #require(group.windows.firstIndex(of: newWindow))
-        #expect(newIndex == originalIndex + 1)
-        #expect(group.selectedWindow === newWindow)
-        #expect(original.editor.string == "Original document\n")
-        #expect(original.editor.selectedRange() == NSRange(location: 4, length: 8))
-        #expect(ScratchSession.shared.scratchID(for: original.document) == originalDocumentID)
-        #expect(original.document.fileURL == nil)
-        #expect(newDocument.fileURL == nil)
-        #expect(newScratchID != originalDocumentID)
-        #expect(newEditor !== original.editor)
-        #expect(newEditor.undoManager !== originalUndoManager)
-        #expect(newEditor.undoManager?.canUndo == false)
-        #expect(newEditor.string == "# Imported\n\nFrom clipboard\n")
-        #expect(newWindow.title == "Imported")
-        #expect(hostedPreview(in: newWindow)?.markdown == newEditor.string)
-        #expect(snapshot(pasteboard) == pasteboardBefore)
-
-        // An advertised flavor does not permit an empty conversion to open a tab.
-        let unusable = privatePasteboard()
-        defer { unusable.clearContents(); unusable.releaseGlobally() }
-        try set(unusable, flavors: [.html: Data("<div> \r\n </div>".utf8)])
-        let unusableBefore = snapshot(unusable)
-        let windowsBeforeRejection = group.windows
-        #expect(NewTabFromClipboardCommand.canPaste(pasteboard: unusable))
-        #expect(!NewTabFromClipboardCommand.perform(pasteboard: unusable, in: original.window))
-        #expect(group.windows == windowsBeforeRejection)
-        #expect(original.editor.selectedRange() == NSRange(location: 4, length: 8))
-        #expect(original.editor.string == "Original document\n")
-        #expect(snapshot(unusable) == unusableBefore)
-
-        group.selectedWindow = original.window
-        ScratchSession.shared.duplicate(window: original.window)
-        try await Task.sleep(for: .milliseconds(100))
-        #expect(group.windows.count == originalWindowCount + 2)
-        #expect(group.selectedWindow === group.windows[originalIndex + 1])
-        #expect(hostedEditor(in: group.windows[originalIndex + 1])?.string == "Original document\n")
-        #expect(group.windows[originalIndex + 1].title == "Original document copy")
     }
 
     private func privatePasteboard() -> NSPasteboard {
         NSPasteboard(name: .init("NewTabFromClipboardTests.\(UUID().uuidString)"))
     }
 }
-
-private struct HostedDocument {
-    let document: NSDocument
-    let window: NSWindow
-    let editor: NativeEditorTextView
 }
 
 @MainActor
-private func makeHostedDocument(text: String, in host: NSWindow? = nil, selected: NSRange = NSRange(location: 0, length: 0)) async throws -> HostedDocument {
-    let existing = Set(NSDocumentController.shared.documents.map(ObjectIdentifier.init))
-    DocumentTabs.newDocument(in: host)
-    for _ in 0..<60 {
-        try await Task.sleep(for: .milliseconds(20))
-        if let document = NSDocumentController.shared.documents.first(where: { !existing.contains(ObjectIdentifier($0)) }),
-           let window = document.windowControllers.compactMap(\.window).first,
-           let editor = hostedEditor(in: window), editor.editorCoordinator != nil {
-            if !text.isEmpty {
-                editor.insertText(text, replacementRange: NSRange(location: 0, length: (editor.string as NSString).length))
-                editor.setSelectedRange(selected)
-            }
-            editor.editorCoordinator?.flushPendingEdit()
-            try await Task.sleep(for: .milliseconds(30))
-            return HostedDocument(document: document, window: window, editor: editor)
-        }
-    }
-    Issue.record("the real document host did not publish its native Editor")
-    throw CancellationError()
+private func hostedEditor(in window: NSWindow?) -> NativeEditorTextView? {
+    let found: NativeEditorTextView? = firstHostedView(in: window)
+    return found
 }
 
 @MainActor
-private func hostedEditor(in window: NSWindow?) -> NativeEditorTextView? { firstView(in: window) }
-
-@MainActor
-private func hostedPreview(in window: NSWindow?) -> PreviewWebView? { firstView(in: window) }
-
-@MainActor
-private func firstView<T: NSView>(in window: NSWindow?) -> T? {
-    func find(_ view: NSView?) -> T? {
-        guard let view else { return nil }
-        if let found = view as? T { return found }
-        for child in view.subviews { if let found = find(child) { return found } }
-        return nil
-    }
-    return find(window?.contentView)
+private func hostedPreview(in window: NSWindow?) -> PreviewWebView? {
+    let found: PreviewWebView? = firstHostedView(in: window)
+    return found
 }
 
 private struct PasteboardSnapshot: Equatable {

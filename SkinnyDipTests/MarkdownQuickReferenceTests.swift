@@ -4,6 +4,7 @@ import MarkdownCore
 import Testing
 @testable import SkinnyDip
 
+extension ScratchSessionIsolation {
 /// A concise, usable document—not a modal Help window, formatter or special Scratch mode.
 @MainActor
 @Suite(.serialized)
@@ -149,132 +150,76 @@ struct MarkdownQuickReferenceRenderTests {
         #expect(NSApp.windows == windows)
     }
 
-    @Test func realHelpCommandOpensTwoIndependentAdjacentDocuments() async throws {
-        let original = try await makeQuickReferenceHost(text: "Original *document*\n", selected: NSRange(location: 2, length: 7))
-        let group = try #require(original.window.tabGroup)
-        defer { original.window.closeDocumentWindow() }
-        group.selectedWindow = original.window
-        original.window.makeKeyAndOrderFront(nil)
-        original.window.makeMain()
-        NSApp.activate()
-        NSApp.updateWindows()
-        #expect(DocumentTabs.frontDocumentTab() === original.window)
-        let help = try #require(NSApp.mainMenu?.items.first { $0.title == "Help" }?.submenu)
-        let item = try #require(help.items.first { $0.title == MarkdownQuickReferenceCommand.title })
-        #expect(item.isEnabled)
-
-        var guides: [QuickReferenceHost] = []
-        var originalIndex = try #require(group.windows.firstIndex { $0 === original.window })
-        for _ in 1...2 {
-            let before = Set(NSDocumentController.shared.documents.map(ObjectIdentifier.init))
-            let action = try #require(item.action)
-            #expect(NSApp.sendAction(action, to: item.target, from: item))
-            let guide = try await waitForQuickReference(group: group, existingDocuments: before)
-            guides.append(guide)
-            #expect(guide.editor.string == MarkdownQuickReferenceCommand.source)
-            #expect(guide.document !== original.document)
-            #expect(group.selectedWindow === guide.window)
-            #expect(group.windows.firstIndex { $0 === guide.window } == originalIndex + 1)
-            originalIndex = try #require(group.windows.firstIndex { $0 === guide.window })
-            #expect(original.editor.string == "Original *document*\n")
-            #expect(original.editor.selectedRange() == NSRange(location: 2, length: 7))
-            #expect(guide.editor.undoManager?.canUndo == false)
-            #expect(guide.editor.undoManager?.canRedo == false)
+    @Test func windowCommandOpensTwoIndependentAdjacentDocuments() async throws {
+        try await withHostedDocumentFixture { fixture in
+            let original = try await fixture.makeHost(text: "Original *document*\n", selected: NSRange(location: 2, length: 7))
+            fixture.select(original)
+            let group = try #require(original.window.tabGroup)
+            let help = try #require(NSApp.mainMenu?.items.first { $0.title == "Help" }?.submenu)
+            let item = try #require(help.items.first { $0.title == MarkdownQuickReferenceCommand.title })
+            #expect(item.isEnabled)
+            #expect(item.action != nil)
+            var guides: [QuickReferenceHost] = []
+            var current = original
+            var originalIndex = try #require(group.windows.firstIndex { $0 === original.window })
+            for _ in 1...2 {
+                fixture.select(current)
+                // The installed item is exercised by native Drive. This inactive
+                // host cannot resolve its default foreground window reliably.
+                #expect(fixture.openGuide(in: current.window) {
+                    MarkdownQuickReferenceCommand.perform(in: current.window)
+                })
+                let guide = try await fixture.waitForGuide()
+                #expect(fixture.contains(guide.document))
+                guides.append(guide)
+                #expect(guide.editor.string == MarkdownQuickReferenceCommand.source)
+                #expect(guide.document !== original.document)
+                #expect(group.selectedWindow === guide.window)
+                #expect(group.windows.firstIndex { $0 === guide.window } == originalIndex + 1)
+                current = guide
+                originalIndex = try #require(group.windows.firstIndex { $0 === guide.window })
+                #expect(original.editor.string == "Original *document*\n")
+                #expect(original.editor.selectedRange() == NSRange(location: 2, length: 7))
+                #expect(guide.editor.undoManager?.canUndo == false)
+                #expect(guide.editor.undoManager?.canRedo == false)
+            }
+            #expect(guides[0].document !== guides[1].document)
+            #expect(guides[0].window !== guides[1].window)
         }
-        #expect(guides[0].document !== guides[1].document)
-        #expect(guides[0].window !== guides[1].window)
     }
 
     @Test func openingARealEditorBindsExactSourceAndFreshScratchIdentity() async throws {
-        let original = try await makeQuickReferenceHost(text: "Original *document*\n", selected: NSRange(location: 1, length: 4))
-        let group = try #require(original.window.tabGroup)
-        defer { original.window.closeDocumentWindow() }
-        group.selectedWindow = original.window
-        original.window.makeKeyAndOrderFront(nil)
-        original.window.makeMain()
-        NSApp.activate()
-        let originalScratchID = ScratchSession.shared.scratchID(for: original.document)
-        let originalFileURL = original.document.fileURL
-        let before = Set(NSDocumentController.shared.documents.map(ObjectIdentifier.init))
-        #expect(MarkdownQuickReferenceCommand.perform(in: original.window))
-        let guide = try await waitForQuickReference(group: group, existingDocuments: before)
+        try await withHostedDocumentFixture { fixture in
+            let original = try await fixture.makeHost(text: "Original *document*\n", selected: NSRange(location: 1, length: 4))
+            let group = try #require(original.window.tabGroup)
+            fixture.select(original)
+            let originalScratchID = ScratchSession.shared.scratchID(for: original.document)
+            let originalFileURL = original.document.fileURL
+            #expect(fixture.openGuide(in: original.window) { MarkdownQuickReferenceCommand.perform(in: original.window) })
+            let guide = try await fixture.waitForGuide()
+            #expect(fixture.contains(guide.document))
 
-        #expect(guide.document !== original.document)
-        #expect(guide.editor.string == MarkdownQuickReferenceCommand.source)
-        #expect(guide.editor.isEditable)
-        #expect(guide.editor.isSelectable)
-        #expect(guide.editor.undoManager?.canUndo == false)
-        #expect(guide.editor.undoManager?.canRedo == false)
-        #expect(ScratchSession.shared.scratchID(for: guide.document) != nil)
-        #expect(ScratchSession.shared.scratchID(for: guide.document) != ScratchSession.shared.scratchID(for: original.document))
-        #expect(guide.document.fileURL == nil)
-        #expect(DocumentTitle.suggested(from: guide.editor.string) == "Markdown Quick Reference")
-        #expect(original.editor.string == "Original *document*\n")
-        #expect(original.editor.selectedRange() == NSRange(location: 1, length: 4))
-        #expect(original.editor.undoManager?.canUndo == true)
-        #expect(original.editor.undoManager?.canRedo == false)
-        #expect(ScratchSession.shared.scratchID(for: original.document) == originalScratchID)
-        #expect(original.document.fileURL == originalFileURL)
-        #expect(group.selectedWindow === guide.window)
-    }
-}
-
-private struct QuickReferenceHost {
-    let document: NSDocument
-    let window: NSWindow
-    let editor: NativeEditorTextView
-}
-
-@MainActor
-private func makeQuickReferenceHost(text: String, selected: NSRange) async throws -> QuickReferenceHost {
-    let existing = Set(NSDocumentController.shared.documents.map(ObjectIdentifier.init))
-    DocumentTabs.newDocument(in: DocumentTabs.frontDocumentWindow())
-    for _ in 0..<60 {
-        try await Task.sleep(for: .milliseconds(20))
-        if let document = NSDocumentController.shared.documents.first(where: { !existing.contains(ObjectIdentifier($0)) }),
-           let window = document.windowControllers.compactMap(\.window).first,
-           let editor = firstQuickReferenceView(in: window), editor.editorCoordinator != nil {
-            editor.insertText(text, replacementRange: NSRange(location: 0, length: (editor.string as NSString).length))
-            editor.setSelectedRange(selected)
-            editor.editorCoordinator?.flushPendingEdit()
-            try await Task.sleep(for: .milliseconds(30))
-            return QuickReferenceHost(document: document, window: window, editor: editor)
+            #expect(guide.document !== original.document)
+            #expect(guide.editor.string == MarkdownQuickReferenceCommand.source)
+            #expect(guide.editor.isEditable)
+            #expect(guide.editor.isSelectable)
+            #expect(guide.editor.undoManager?.canUndo == false)
+            #expect(guide.editor.undoManager?.canRedo == false)
+            #expect(ScratchSession.shared.scratchID(for: guide.document) != nil)
+            #expect(ScratchSession.shared.scratchID(for: guide.document) != ScratchSession.shared.scratchID(for: original.document))
+            #expect(guide.document.fileURL == nil)
+            #expect(DocumentTitle.suggested(from: guide.editor.string) == "Markdown Quick Reference")
+            #expect(original.editor.string == "Original *document*\n")
+            #expect(original.editor.selectedRange() == NSRange(location: 1, length: 4))
+            #expect(original.editor.undoManager?.canUndo == true)
+            #expect(original.editor.undoManager?.canRedo == false)
+            #expect(ScratchSession.shared.scratchID(for: original.document) == originalScratchID)
+            #expect(original.document.fileURL == originalFileURL)
+            #expect(group.selectedWindow === guide.window)
         }
     }
-    Issue.record("the real document host did not publish its native Editor")
-    throw CancellationError()
+}
 }
 
-@MainActor
-private func waitForQuickReference(
-    group: NSWindowTabGroup,
-    existingDocuments: Set<ObjectIdentifier>
-) async throws -> QuickReferenceHost {
-    for _ in 0..<60 {
-        try await Task.sleep(for: .milliseconds(20))
-        guard let document = NSDocumentController.shared.documents.first(where: { !existingDocuments.contains(ObjectIdentifier($0)) }),
-              let window = document.windowControllers.compactMap(\.window).first,
-              let editor = firstQuickReferenceView(in: window),
-              editor.editorCoordinator != nil else { continue }
-        editor.editorCoordinator?.flushPendingEdit()
-        try await Task.sleep(for: .milliseconds(30))
-        if editor.string == MarkdownQuickReferenceCommand.source,
-           ScratchSession.shared.scratchID(for: document) != nil {
-            return QuickReferenceHost(document: document, window: window, editor: editor)
-        }
-    }
-    Issue.record("the command did not bind the exact Source in the real document host")
-    throw CancellationError()
-}
-
-@MainActor
-private func firstQuickReferenceView(in window: NSWindow) -> NativeEditorTextView? {
-    func find(_ view: NSView) -> NativeEditorTextView? {
-        if let editor = view as? NativeEditorTextView { return editor }
-        for child in view.subviews { if let editor = find(child) { return editor } }
-        return nil
-    }
-    guard let content = window.contentView else { return nil }
-    return find(content)
-}
+private typealias QuickReferenceHost = HostedDocument
 #endif
