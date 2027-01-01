@@ -119,7 +119,7 @@ extension NativeEditorTextView {
     /// An external document replacement has no unique textual diff. Preserve each
     /// old UTF-16 offset, clamp it to the nearest valid boundary in the new text,
     /// and apply the established touch/overlap merge. No content-based guessing.
-    func multiRestoreAfterExternalReplacement(_ snapshot: MultiSelectionSnapshot) {
+    func multiRestoreAfterExternalReplacement(_ snapshot: MultiSelectionSnapshot, skipPrimaryAffinity: Bool = false) {
         let merged = multiClampedSelections(snapshot.selections)
         let primary = merged.first(where: { $0.isPrimary }) ?? merged.last ?? (range: NSRange(location: 0, length: 0), isPrimary: true)
         let wasApplying = multiApplying
@@ -130,7 +130,13 @@ extension NativeEditorTextView {
         // the coordinator after restoring this snapshot.
         occurrenceApplying = true
         // A historical primary, not the first AppKit range, owns selection affinity.
-        setSelectedRange(primary.range, affinity: snapshot.affinity, stillSelecting: false)
+        if skipPrimaryAffinity {
+            // Selection-only backtick moves must leave an empty AppKit caret's
+            // native affinity alone rather than re-asserting a stale value.
+            setSelectedRange(primary.range)
+        } else {
+            setSelectedRange(primary.range, affinity: snapshot.affinity, stillSelecting: false)
+        }
         multiExtras = merged.filter { !$0.isPrimary }.map(\.range)
         occurrenceApplying = wasOccurrenceApplying
         multiApplying = wasApplying
@@ -190,9 +196,19 @@ extension NativeEditorTextView {
         _ spans: [MultiSpan],
         after: [(range: NSRange, isPrimary: Bool)],
         undoable: Bool = true,
-        coalesce: Bool = false
+        coalesce: Bool = false,
+        skipPrimaryAffinity: Bool = false
     ) {
-        let before = multiSelections
+        let before = multiSelectionSnapshot
+        // Empty deletions in TextEdit are selection markers, not text changes.
+        // Do not call shouldChangeText/didChangeText or register an undo step.
+        guard !spans.allSatisfy({ $0.range.length == 0 && $0.replacement.isEmpty }) else {
+            multiRestoreAfterExternalReplacement(
+                MultiSelectionSnapshot(selections: after, affinity: before.affinity),
+                skipPrimaryAffinity: true
+            )
+            return
+        }
         // AppKit adjusts the selection inside shouldChangeText/didChangeText;
         // those internal sets must not break the typing session.
         multiApplying = true
@@ -224,7 +240,10 @@ extension NativeEditorTextView {
             changed = true
         }
         if changed { didChangeText() }
-        multiSetSelections(after)
+        multiRestoreAfterExternalReplacement(
+            MultiSelectionSnapshot(selections: after, affinity: before.affinity),
+            skipPrimaryAffinity: skipPrimaryAffinity
+        )
         if !coalesce { breakUndoCoalescing() }
         editorCoordinator?.multiSuppressAppKitUndo = false
         allowsUndo = allowedUndo
@@ -238,7 +257,9 @@ extension NativeEditorTextView {
             inverse.append(MultiSpan(range: NSRange(location: span.range.location + delta, length: length), replacement: old))
             delta += length - span.range.length
         }
-        undoManager?.registerUndo(withTarget: self) { $0.multiApply(inverse, after: before) }
+        undoManager?.registerUndo(withTarget: self) {
+            $0.multiApply(inverse, after: before.selections, skipPrimaryAffinity: skipPrimaryAffinity)
+        }
     }
 
     // MARK: Typing

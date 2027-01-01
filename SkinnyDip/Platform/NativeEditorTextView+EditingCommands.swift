@@ -37,20 +37,27 @@ extension NativeEditorTextView {
     /// selection, or once on the union of touched lines for line commands.
     /// All or nothing; one edit, one undo step. Returns false when there is no
     /// Multi-Selection or the command declines, so the caller falls through.
-    func performMulti(_ command: (EditorState) -> TextEdit?, lines: Bool = false) -> Bool {
-        let selections = multiSelections
+    /// A precombined command owns its per-range fallback and source snapshot;
+    /// the usual per-selection decline contract otherwise remains unchanged.
+    func performMulti(
+        _ command: (EditorState) -> TextEdit?,
+        lines: Bool = false,
+        precombined: Bool = false,
+        skipPrimaryAffinity: Bool = false
+    ) -> Bool {
+        let selections = multiSelectionSnapshot.selections
         guard selections.count > 1, !hasMarkedText(), !isWritingToolsActive else { return false }
         let primary = selections.firstIndex { $0.isPrimary } ?? (selections.count - 1)
         let state = EditorState(text: string, selections: selections.map { $0.range.location..<NSMaxRange($0.range) }, primaryIndex: primary)
-        let combined = lines ? MarkdownEditing.combineLines(command, in: state) : MarkdownEditing.combine(command, in: state)
-        guard let edit = combined else { return false }
+        let edit = precombined ? command(state) : lines ? MarkdownEditing.combineLines(command, in: state) : MarkdownEditing.combine(command, in: state)
+        guard let edit else { return false }
         let spans = edit.spans.map {
             MultiSpan(range: NSRange(location: $0.range.lowerBound, length: $0.range.count), replacement: $0.replacement)
         }
         let after = edit.selections.enumerated().map {
             (NSRange(location: $0.element.lowerBound, length: $0.element.count), $0.offset == edit.primaryIndex)
         }
-        multiApply(spans, after: after)
+        multiApply(spans, after: after, skipPrimaryAffinity: skipPrimaryAffinity || edit.isSelectionOnly)
         return true
     }
 
@@ -60,23 +67,7 @@ extension NativeEditorTextView {
     /// for a caret that does not receive a special edit.
     func performBacktick(_ command: (EditorState) -> TextEdit?) -> Bool {
         if multiSelections.count > 1 {
-            let selections = multiSelections
-            guard !hasMarkedText(), !isWritingToolsActive else { return false }
-            let primary = selections.firstIndex { $0.isPrimary } ?? (selections.count - 1)
-            let state = EditorState(
-                text: string,
-                selections: selections.map { $0.range.location..<NSMaxRange($0.range) },
-                primaryIndex: primary
-            )
-            guard let edit = command(state) else { return false }
-            let spans = edit.spans.map {
-                MultiSpan(range: NSRange(location: $0.range.lowerBound, length: $0.range.count), replacement: $0.replacement)
-            }
-            let after = edit.selections.enumerated().map {
-                (NSRange(location: $0.element.lowerBound, length: $0.element.count), $0.offset == edit.primaryIndex)
-            }
-            multiApply(spans, after: after)
-            return true
+            return performMulti(command, precombined: true)
         }
         return perform(command)
     }

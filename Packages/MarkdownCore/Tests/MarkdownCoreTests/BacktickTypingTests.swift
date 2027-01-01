@@ -51,7 +51,7 @@ struct BacktickTypingTests {
 
     @Test(arguments: [
         "a|", "Z|", "0|", "_|", "`|", "|a", "|_", "|;", "|!", "|(", "|[",
-        "|{", "|\n", "|é", "|e\u{301}", "|`", "a| ",
+        "|{", "|\n", "|é", "|e\u{301}", "a| ",
     ])
     func ordinaryBacktickInsertionIsLeftToNative(_ marked: String) {
         declines(marked)
@@ -62,7 +62,6 @@ struct BacktickTypingTests {
         declines("``co|de``")
         // The exact closer is asserted here and in acquiredInlineClosing....
         // A caret before its body-space content is a separate literal case.
-        declines("``| ``")
         declines("``\na|b\n``")
         declines("# ``co|de``")
         declines("```\nco|de\n```")
@@ -70,16 +69,44 @@ struct BacktickTypingTests {
         declines("    co|de")
     }
 
-    @Test func cmarkRawEmptySpanInsideBodyDoesNotPair() {
-        declines("``| ``")
+    @Test func rawBodyNextBacktickSkipsWithoutAnInlineRawEnd() {
+        // This is a body or an opening-delimiter run, not an acquired raw.end:
+        // Build 4215 moves for ANY next backtick in inline markup.raw.
+        for marked in ["`a|`b`", "``a|`b``"] {
+            skipsOneWithoutChangingText(marked)
+        }
     }
 
-    @Test(arguments: [
-        "``|`", "before ``| after", "``|`code``",
-        "```|`code``", "`` `|``", "`` |```",
-    ])
-    func missingRawCloserDoesNotPair(_ marked: String) {
-        declines(marked)
+    @Test func outsideRawAdjacentBacktickSkipsWithoutPairBoundary() {
+        // A non-space paragraph prefix keeps this cmark-unmatched three-tick
+        // run OUTSIDE a fence. It has no InlineCode or CodeBlock AST node.
+        let unmatched = EditFixture.state("x ``|`")
+        #expect(MarkdownRawCode(unmatched.text).inline.isEmpty)
+        #expect(MarkdownRawCode(unmatched.text).blocks.isEmpty)
+        skipsOneWithoutChangingText("x ``|`")
+        skipsOneWithoutChangingText("`|`")
+        skipsOneWithoutChangingText("`code`|`")
+
+        // Without a parsed span, a previous backtick, and a next backtick,
+        // this unmatched run is not an approximation of Sublime's raw scope.
+        let literal = EditFixture.state("before `code|`` after")
+        #expect(MarkdownRawCode(literal.text).inline.isEmpty)
+        #expect(MarkdownRawCode(literal.text).blocks.isEmpty)
+        declines("before `code|`` after")
+    }
+
+    @Test func rawCodeCoordinatesStayUTF16AfterUnicodeSource() throws {
+        let fenced = EditFixture.state("👨‍👩‍👧‍👦e\u{301}\n```\ncode\n```\n|")
+        let fenceStart = (fenced.text as NSString).range(of: "```").location
+        #expect(MarkdownRawCode(fenced.text).blocks == [fenceStart..<(fenceStart + 12)])
+        #expect(MarkdownEditing.typeBacktick(fenced)?.replacement == "``")
+
+        // An indented block must include its own indentation, not an earlier
+        // Unicode line. cmark reports byte columns; this caret is UTF-16.
+        let indented = EditFixture.state("👨‍👩‍👧‍👦e\u{301}| \n\n    code")
+        let lineStart = (indented.text as NSString).range(of: "    code").location
+        #expect(MarkdownRawCode(indented.text).blocks == [lineStart..<indented.text.utf16.count])
+        #expect(MarkdownEditing.typeBacktick(indented)?.replacement == "``")
     }
 
     @Test func caretAfterFencedCodeBlockCanPairAtTheKeymapBoundary() throws {
@@ -121,6 +148,7 @@ struct BacktickTypingTests {
             #expect(edit.applied(to: state) == EditorState(text: state.text, selection: (state.selection.lowerBound + 1)..<(state.selection.lowerBound + 1)))
         }
         declines("```\n``|`\ncode\n```")
+        declines("``|`")
         declines("    ``|``")
     }
 
@@ -147,11 +175,14 @@ struct BacktickTypingTests {
         }
     }
 
-    /// Fences, an already closed span and unmatched raw scopes never acquire
-    /// a new closer from an adjacent backtick in this bounded implementation.
-    @Test func closingSkipDoesNotApplyToFencesOrAfterInlineCode() {
+    /// Fences never acquire a raw-body skip. After a parsed span, the official
+    /// outside-raw binding still moves across adjacent backticks.
+    @Test func closingSkipKeepsFenceExclusionAndAppliesAfterInlineCode() {
         declines("```\ncode\n``|`")
+        skipsOneWithoutChangingText("`code`|`")
         declines("`code`|.")
+        declines("before ``| after")
+        declines("`` |```")
     }
 
     @Test func rawBeginEmptyPairDeletesBothDelimitersWithoutHistory() throws {
@@ -166,7 +197,40 @@ struct BacktickTypingTests {
         }
     }
 
+    @Test func rawBeginRunNextBacktickSkips() throws {
+        for count in 2..<5 {
+            let delimiter = String(repeating: "`", count: count)
+            let caret = count - 1
+            let state = EditorState(text: "\(delimiter) \(delimiter)", selection: caret..<caret)
+            #expect(MarkdownRawCode(state.text).inline == [0..<(count * 2 + 1)])
+            let edit = try #require(MarkdownEditing.typeBacktick(state))
+
+            #expect(edit.isSelectionOnly)
+            #expect(edit.applied(to: state) == EditorState(text: state.text, selection: (caret + 1)..<(caret + 1)))
+        }
+    }
+
+    @Test func rawBeginRunDeletionIsNotLimitedToItsFirstScalar() throws {
+        // Sublime's code-span opener is (`+), with the whole run scoped as
+        // punctuation.definition.raw.begin. Its macro deletes one scalar on
+        // each side, not the run: there is no pair-history special case here.
+        for count in 2..<5 {
+            let delimiter = String(repeating: "`", count: count)
+            let state = EditorState(text: "\(delimiter) \(delimiter)", selection: (count - 1)..<(count - 1))
+            let raw = MarkdownRawCode(state.text)
+            #expect(raw.inline == [0..<(count * 2 + 1)])
+            let edit = try #require(MarkdownEditing.deleteBackwardBacktick(state))
+
+            #expect(edit.range == (count - 2)..<count)
+            #expect(edit.replacement.isEmpty)
+            #expect(edit.selection == (count - 2)..<(count - 2))
+            #expect(edit.inverse(from: state).applied(to: edit.applied(to: state)) == state)
+        }
+    }
+
     @Test func backspaceDoesNotDeleteArbitraryCodeDelimiters() {
+        deletesLiterally("``|`")
+        deletesLiterally("`code`|`")
         deletesLiterally("word `|")
         deletesLiterally("``|word``")
         deletesLiterally("```\n`|`\n```")
@@ -207,6 +271,18 @@ struct BacktickTypingTests {
         #expect(deleted.inverse(from: paired).applied(to: deleted.applied(to: paired)) == paired)
     }
 
+    @Test(arguments: ["x", "e\u{301}", "👨‍👩‍👧‍👦"])
+    func mixedCaretSpecialAndLiteralBackspaceCommitTogether(_ literal: String) throws {
+        let state = EditFixture.state("pair `|`, literal \(literal)‖")
+        let edit = try #require(MarkdownEditing.deleteBackwardBacktick(in: state))
+        #expect(edit.applied(to: state) == EditFixture.state("pair |, literal ‖"))
+        #expect(edit.inverse(from: state).applied(to: edit.applied(to: state)) == state)
+    }
+
+    @Test func allLiteralBackspaceStillDeclinesToNative() {
+        #expect(MarkdownEditing.deleteBackwardBacktick(in: EditFixture.state("a| caféx‖")) == nil)
+    }
+
     @Test func mixedCaretSpecialAndLiteralEditsCommitTogether() throws {
         let state = EditFixture.state("pair |, literal a‖")
         let edit = try #require(MarkdownEditing.typeBacktick(in: state))
@@ -233,6 +309,17 @@ struct BacktickTypingTests {
             let state = EditFixture.state("|")
             #expect(MarkdownEditing.type(replacement, in: state).applied(to: state).text == replacement)
         }
+    }
+
+    private func skipsOneWithoutChangingText(_ marked: String) {
+        let state = EditFixture.state(marked)
+        let caret = state.selection.lowerBound
+        guard let edit = MarkdownEditing.typeBacktick(state) else {
+            Issue.record("Expected a selection-only backtick skip for \(marked)")
+            return
+        }
+        #expect(edit == .select((caret + 1)..<(caret + 1)))
+        #expect(edit.applied(to: state) == EditorState(text: state.text, selection: (caret + 1)..<(caret + 1)))
     }
 
     private func deletesLiterally(_ marked: String) {

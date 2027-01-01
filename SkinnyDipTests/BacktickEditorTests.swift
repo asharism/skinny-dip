@@ -78,25 +78,26 @@ struct BacktickEditorTests {
         #expect(textView.selectedRange() == NSRange(location: 2, length: 0))
     }
 
-    @Test func acquiredCloserSkipsWithoutANewCharacterOrUndoEntry() throws {
-        let harness = NativeEditorHarness(text: "before `code` after")
+    @Test func acquiredCloserSkipAndRawBeginDeleteUseCurrentSource() throws {
+        let original = "before ``code`` after"
+        let harness = NativeEditorHarness(text: original)
         defer { harness.teardown() }
         let textView = try harness.focus()
-        textView.setSelectedRange(NSRange(location: 12, length: 0))
+        textView.setSelectedRange(NSRange(location: 14, length: 0))
 
         try type("`", harness)
-        #expect(textView.string == "before `code` after")
-        #expect(textView.selectedRange() == NSRange(location: 13, length: 0))
+        #expect(textView.string == original)
+        #expect(textView.selectedRange() == NSRange(location: 15, length: 0))
         #expect(textView.undoManager?.canUndo == false)
 
-        // Move back to the opener and reconstruct the raw source decision;
-        // no typing or paired-caret history survives this independent action.
+        // Reconstruct the decision independently between the two raw-begin
+        // scalars; no paired-caret history connects this to the closing skip.
         textView.setSelectedRange(NSRange(location: 8, length: 0))
         harness.event { textView.deleteBackward(nil) }
-        #expect(textView.string == "before  after")
-        #expect(textView.selectedRange() == NSRange(location: 8, length: 0))
+        #expect(textView.string == "before code`` after")
+        #expect(textView.selectedRange() == NSRange(location: 7, length: 0))
         textView.undoManager?.undo()
-        #expect(textView.string == "before `code` after")
+        #expect(textView.string == original)
         #expect(textView.selectedRange() == NSRange(location: 8, length: 0))
     }
 
@@ -105,7 +106,7 @@ struct BacktickEditorTests {
         let harness = NativeEditorHarness(text: original)
         defer { harness.teardown() }
         let textView = try harness.focus()
-        textView.setSelectedRange(NSRange(location: 2, length: 0))
+        textView.setSelectedRange(NSRange(location: 2, length: 0), affinity: .upstream, stillSelecting: false)
         textView.multiExtras = [NSRange(location: 8, length: 0)]
         let affinity = textView.selectionAffinity
         let before = textView.undoManager?.canUndo
@@ -116,6 +117,105 @@ struct BacktickEditorTests {
         #expect(textView.multiSelections.count == 2)
         #expect(textView.selectionAffinity == affinity)
         #expect(textView.undoManager?.canUndo == before)
+    }
+
+    @Test func rawBodyAndOutsideAdjacentBackticksSkipWithoutUndo() throws {
+        // At 3, the single tick is body content between two-tick delimiters.
+        // The final unmatched run has no raw AST span; both adjacent characters
+        // around its last caret are ticks, so the outside-raw binding applies.
+        let original = "``a`b``\n\nx ```"
+        let harness = NativeEditorHarness(text: original)
+        defer { harness.teardown() }
+        let textView = try harness.focus()
+        let outsideRun = (original as NSString).length - 1
+        textView.setSelectedRange(NSRange(location: 3, length: 0))
+        textView.multiExtras = [NSRange(location: outsideRun, length: 0)]
+
+        try type("`", harness)
+        #expect(textView.string == original)
+        #expect(carets(textView) == [4, outsideRun + 1])
+        #expect(textView.undoManager?.canUndo == false)
+    }
+
+    @Test func allNonemptyWrapsRetainHistoricalPrimaryAndAffinityThroughUndo() throws {
+        let original = "one two three"
+        let harness = NativeEditorHarness(text: original)
+        defer { harness.teardown() }
+        let textView = try harness.focus()
+        let originalPrimary = NSRange(location: 8, length: 5)
+        textView.setSelectedRange(originalPrimary, affinity: .upstream, stillSelecting: false)
+        textView.multiExtras = [NSRange(location: 0, length: 3)]
+        let wrappedPrimary = NSRange(location: 9, length: 5)
+
+        try type("`", harness)
+        #expect(textView.string == "`one` two `three`")
+        #expect(textView.selectedRange() == wrappedPrimary)
+        #expect(textView.multiSelections.map { $0.isPrimary } == [false, true])
+        #expect(textView.selectionAffinity == .upstream)
+
+        textView.undoManager?.undo()
+        #expect(textView.string == original)
+        #expect(textView.selectedRange() == originalPrimary)
+        #expect(textView.multiSelections.map { $0.isPrimary } == [false, true])
+        #expect(textView.selectionAffinity == .upstream)
+        textView.undoManager?.redo()
+        #expect(textView.string == "`one` two `three`")
+        #expect(textView.selectedRange() == wrappedPrimary)
+        #expect(textView.multiSelections.map { $0.isPrimary } == [false, true])
+        #expect(textView.selectionAffinity == .upstream)
+    }
+
+    @Test func mixedPairAndUnicodeLiteralBackspaceUsesOneUndo() throws {
+        let original = "pair `` and 👨‍👩‍👧‍👦e\u{301}"
+        let expected = "pair  and 👨‍👩‍👧‍👦"
+        let harness = NativeEditorHarness(text: original)
+        defer { harness.teardown() }
+        let textView = try harness.focus()
+        let pair = (original as NSString).range(of: "``").location + 1
+        let originalPrimary = NSRange(location: original.utf16.count, length: 0)
+        textView.setSelectedRange(originalPrimary, affinity: .upstream, stillSelecting: false)
+        textView.multiExtras = [NSRange(location: pair, length: 0)]
+
+        harness.event { textView.deleteBackward(nil) }
+        #expect(textView.string == expected)
+        #expect(carets(textView) == [pair - 1, expected.utf16.count])
+        #expect(textView.multiSelections.map { $0.isPrimary } == [false, true])
+        #expect(textView.selectionAffinity == .upstream)
+        textView.undoManager?.undo()
+        #expect(textView.string == original)
+        #expect(carets(textView) == [pair, originalPrimary.location])
+        #expect(textView.multiSelections.map { $0.isPrimary } == [false, true])
+    }
+
+    @Test func rawBeginRunDeletionRestoresTextAndExactSelection() throws {
+        let original = "``` ```"
+        let harness = NativeEditorHarness(text: original)
+        defer { harness.teardown() }
+        let textView = try harness.focus()
+        textView.setSelectedRange(NSRange(location: 2, length: 0))
+        harness.event { textView.deleteBackward(nil) }
+
+        #expect(textView.string == (original as NSString).replacingCharacters(in: NSRange(location: 1, length: 2), with: ""))
+        #expect(textView.selectedRange() == NSRange(location: 1, length: 0))
+        textView.undoManager?.undo()
+        #expect(textView.string == original)
+        #expect(textView.selectedRange() == NSRange(location: 2, length: 0))
+    }
+
+    @Test func declinedRawSelectionFallsBackToLiteralNotLegacyWrap() throws {
+        let original = "before `code` after"
+        let selection = NSRange(location: 8, length: 4)
+        let harness = NativeEditorHarness(text: original)
+        defer { harness.teardown() }
+        let textView = try harness.focus()
+        textView.setSelectedRange(selection)
+
+        try type("`", harness)
+        #expect(textView.string == (original as NSString).replacingCharacters(in: selection, with: "`"))
+        #expect(textView.selectedRange() == NSRange(location: 9, length: 0))
+        textView.undoManager?.undo()
+        #expect(textView.string == original)
+        #expect(textView.selectedRange() == selection)
     }
 
     @Test func emptyStarAndUnderscoreRemainLiteral() throws {
@@ -232,7 +332,7 @@ struct BacktickEditorTests {
 
         try type("`", harness)
         #expect(textView.string == "raw ``` and plain ``")
-        #expect(carets(textView) == [6, 20])
+        #expect(carets(textView) == [6, 19])
         textView.undoManager?.undo()
         #expect(textView.string == original)
         #expect(textView.multiSelections.map(\.range) == [

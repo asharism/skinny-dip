@@ -29,7 +29,7 @@ extension NativeEditorTextView {
         if isTypingFromKeyboard,
            replacementRange.location == NSNotFound || replacementRange == selectedRange(),
            let typed, typed.count == 1, let character = typed.first,
-           MarkdownEditing.wrapPairs[character] != nil {
+           character != "`", MarkdownEditing.wrapPairs[character] != nil {
             // #120: wrap each selection, all or nothing; a decline types the
             // character at every selection instead.
             if multiSelections.count > 1 {

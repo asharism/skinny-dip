@@ -26,29 +26,41 @@ private struct RawCodeWalker: MarkupWalker {
     var blocks: [Range<Int>] = []
 
     mutating func visitInlineCode(_ code: InlineCode) {
-        guard let range = sourceRange(code) else { return }
+        guard let range = utf16Range(for: code) else { return }
         inline.append(range)
     }
 
     mutating func visitCodeBlock(_ block: CodeBlock) {
-        guard let range = sourceRange(block, includeIndentation: true) else { return }
-        // A block's AST range can include its final line break. The following
-        // caret is outside the block, not in an empty line of raw source.
-        var upper = range.upperBound
-        while upper > range.lowerBound,
+        guard var sourceRange = sourceUTF8Range(for: block, includeIndentation: true) else { return }
+        // A block's AST range can include its final line break. Trim it while
+        // still in cmark's UTF-8 coordinates, never with a UTF-16 offset.
+        var upper = sourceRange.upperBound
+        while upper > sourceRange.lowerBound,
               let byte = map.byte(at: upper - 1), byte == 0x0A || byte == 0x0D {
             upper -= 1
         }
-        blocks.append(range.lowerBound..<upper)
+        sourceRange = sourceRange.lowerBound..<upper
+        guard let range = utf16Range(for: sourceRange) else { return }
+        blocks.append(range)
     }
 
-    private func sourceRange(_ markup: some Markup, includeIndentation: Bool = false) -> Range<Int>? {
+    private func sourceUTF8Range(for markup: some Markup, includeIndentation: Bool = false) -> Range<Int>? {
         guard let sourceRange = markup.range else { return nil }
         let lower = map.offset(sourceRange.lowerBound)
         let upper = map.offset(sourceRange.upperBound)
-        guard upper > lower, let whole = map.nsRange(lower, upper) else { return nil }
-        let start = includeIndentation ? map.lineStart(of: lower) : whole.location
-        return start..<NSMaxRange(whole)
+        let start = includeIndentation ? map.lineStart(of: lower) : lower
+        guard upper > start else { return nil }
+        return start..<upper
+    }
+
+    private func utf16Range(for markup: some Markup) -> Range<Int>? {
+        guard let sourceRange = sourceUTF8Range(for: markup) else { return nil }
+        return utf16Range(for: sourceRange)
+    }
+
+    private func utf16Range(for sourceRange: Range<Int>) -> Range<Int>? {
+        guard let whole = map.nsRange(sourceRange.lowerBound, sourceRange.upperBound) else { return nil }
+        return whole.location..<NSMaxRange(whole)
     }
 }
 extension MarkdownEditing {
@@ -77,16 +89,19 @@ extension MarkdownEditing {
 
         let caret = selection.lowerBound
         if rawCode.containsCaret(caret) {
-            // The AST's boundaries, rather than the adjacent character alone,
-            // distinguish an acquired inline-code closer from a code fence.
-            if rawCode.isInlineClosingDelimiter(caret, source: source) {
+            // Build 4215's inline binding: markup.raw, excluding code fences
+            // and meta.code-fence, plus following_text ^`. It is not limited
+            // to the matching raw.end; body and delimiter runs move too.
+            if MarkdownEditing.isBacktick(source, at: caret) {
                 return .select((caret + 1)..<(caret + 1))
             }
             return nil
         }
-        // The immediate empty pair can skip its closer without an InlineCode
-        // AST node. Other unmatched source takes the literal-input path.
-        if !rawCode.intersectsBlock(caret), rawCode.isExactEmptyPair(caret, source: source) {
+        // The separate outside-raw binding needs only ` before and after.
+        // No pairing boundary applies. Fences remain excluded above and here.
+        if !rawCode.intersectsBlock(caret),
+           MarkdownEditing.isBacktick(source, at: caret - 1),
+           MarkdownEditing.isBacktick(source, at: caret) {
             return .select((caret + 1)..<(caret + 1))
         }
         // Official Markdown/Default.sublime-keymap: preceding [^\w`] and
@@ -142,16 +157,37 @@ extension MarkdownEditing {
         // No history or approximate raw-scope scan: recognize a parsed
         // raw.begin, or an isolated `` whose exact keymap boundaries persist.
         guard !rawCode.intersectsBlock(caret),
-              rawCode.isInlineOpeningDelimiter(at: start) ||
+              rawCode.isInlineOpeningDelimiter(at: start, source: source) ||
                 (!rawCode.containsCaret(caret) && rawCode.isExactEmptyPair(caret, source: source))
         else { return nil }
         return TextEdit(range: start..<(caret + 1), replacement: "", selection: start..<start)
     }
 
-    /// One parsed raw-code context shared by every Backspace decision.
+    /// One parsed raw-code context shared by every Backspace decision. A
+    /// literal range is the same composed-character deletion AppKit would make.
+    /// When no range needs paired deletion, decline so native Backspace owns
+    /// the whole event instead of manufacturing another undo path.
     public static func deleteBackwardBacktick(in state: EditorState) -> TextEdit? {
         let rawCode = MarkdownRawCode(state.text)
-        return combine({ deleteBackwardBacktick($0, rawCode: rawCode) }, in: state)
+        let source = state.text as NSString
+        var special = false
+        let combined = combine({ selection in
+            if let edit = deleteBackwardBacktick(selection, rawCode: rawCode) {
+                special = true
+                return edit
+            }
+            let range = selection.selection
+            guard isInBounds(range, source: source) else { return nil }
+            if !range.isEmpty {
+                return TextEdit(range: range, replacement: "", selection: range.lowerBound..<range.lowerBound)
+            }
+            let caret = range.lowerBound
+            guard caret > 0 else { return .select(caret..<caret) }
+            let deleted = source.rangeOfComposedCharacterSequence(at: caret - 1)
+            let start = deleted.location
+            return TextEdit(range: start..<NSMaxRange(deleted), replacement: "", selection: start..<start)
+        }, in: state)
+        return special ? combined : nil
     }
 
     fileprivate static func isInBounds(_ range: Range<Int>, source: NSString) -> Bool {
@@ -203,8 +239,14 @@ private extension MarkdownRawCode {
         blocks.contains { $0.lowerBound < caret && caret < $0.upperBound }
     }
 
-    func isInlineOpeningDelimiter(at offset: Int) -> Bool {
-        inline.contains { $0.lowerBound == offset }
+    func isInlineOpeningDelimiter(at offset: Int, source: NSString) -> Bool {
+        inline.contains { range in
+            guard range.contains(offset) else { return false }
+            let opening = backtickRunLength(startingAt: range.lowerBound, source: source)
+            // The grammar captures (`+) as one raw.begin. Any scalar in that
+            // run receives the macro; body and closing ticks do not.
+            return offset < range.lowerBound + opening
+        }
     }
 
     func isExactEmptyPair(_ caret: Int, source: NSString) -> Bool {
@@ -213,27 +255,9 @@ private extension MarkdownRawCode {
             !MarkdownEditing.isBacktick(source, at: caret + 1) && MarkdownEditing.hasPairSuccessor(source, at: caret + 1)
     }
 
-    func isInlineClosingDelimiter(_ caret: Int, source: NSString) -> Bool {
-        inline.contains { range in
-            guard range.lowerBound < caret && caret < range.upperBound,
-                  source.character(at: caret) == 0x60,
-                  let closer = backtickRunLength(endingAt: range.upperBound, source: source),
-                  closer == backtickRunLength(startingAt: range.lowerBound, source: source)
-            else { return false }
-            return caret >= range.upperBound - closer
-        }
-    }
-
     private func backtickRunLength(startingAt offset: Int, source: NSString) -> Int {
         var end = offset
         while end < source.length && source.character(at: end) == 0x60 { end += 1 }
         return end - offset
-    }
-
-    private func backtickRunLength(endingAt offset: Int, source: NSString) -> Int? {
-        var start = offset
-        while start > 0 && source.character(at: start - 1) == 0x60 { start -= 1 }
-        let length = offset - start
-        return length > 0 ? length : nil
     }
 }
