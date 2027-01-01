@@ -262,6 +262,7 @@ public struct ResolvedTheme: Equatable, Sendable {
             "--fg": foreground.css,
             "--muted": muted.css,
             "--accent": accent.css,
+            "--on-accent": onAccent.css,
             "--selection": selection.css,
             "--heading": heading.css,
             "--marker": marker.css,

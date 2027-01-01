@@ -3,6 +3,7 @@
   --fg: #2b2b2b;
   --muted: #67625c;
   --accent: #a84d26;
+  --on-accent: #fff;
   --selection: #f0ddd2;
   --heading: #943f1b;
   --marker: #8f8a84;
@@ -129,7 +130,7 @@ ul > li > p:first-child > [data-task-line] {
   top: 0.06em;
   width: 0.22em;
   height: 0.45em;
-  border: solid #fff;
+  border: solid var(--on-accent);
   border-width: 0 0.12em 0.12em 0;
   transform: rotate(45deg);
 }
@@ -251,6 +252,7 @@ img {
     --fg: #000 !important;
     --muted: #555 !important;
     --accent: #000 !important;
+    --on-accent: #fff !important;
     --heading: #000 !important;
     --marker: #555 !important;
     --emphasis: #000 !important;

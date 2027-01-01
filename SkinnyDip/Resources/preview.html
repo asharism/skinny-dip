@@ -170,14 +170,41 @@
     // tests) the boxes are inert.
     const taskHandler = window.webkit?.messageHandlers?.toggleTask;
     if (taskHandler) document.documentElement.setAttribute("data-tasks-clickable", "");
-    document.addEventListener("click", (event) => {
-      const box = event.target instanceof Element ? event.target.closest("[data-task-line]") : null;
-      if (!box || !taskHandler) return;
-      event.preventDefault();
+    // Preview-only semantics: the bridge identifies live Tasks. Print, Quick Look,
+    // and an inert fixture must keep the bare render's original non-interactive DOM.
+    function prepareInteractiveTasks(root) {
+      if (!taskHandler) return;
+      root.querySelectorAll("[data-task-line]").forEach((box) => {
+        const checked = box.getAttribute("data-task-checked") === "true";
+        box.setAttribute("role", "checkbox");
+        box.setAttribute("tabindex", "0");
+        box.setAttribute("aria-checked", checked ? "true" : "false");
+        box.setAttribute("aria-label", "Toggle task");
+      });
+    }
+    function toggleTask(box) {
       taskHandler.postMessage({
         line: Number(box.getAttribute("data-task-line")),
         checked: box.getAttribute("data-task-checked") === "true",
       });
+    }
+    document.addEventListener("click", (event) => {
+      const box = event.target instanceof Element ? event.target.closest("[data-task-line]") : null;
+      if (!box || !taskHandler) return;
+      event.preventDefault();
+      toggleTask(box);
+    });
+    document.addEventListener("keydown", (event) => {
+      const box = event.target instanceof Element ? event.target.closest("[data-task-line]") : null;
+      if (!box || !taskHandler || (event.key !== " " && event.code !== "Space")) return;
+      // Like a native checkbox, stop Space scrolling the Preview and activate on keyup.
+      event.preventDefault();
+    });
+    document.addEventListener("keyup", (event) => {
+      const box = event.target instanceof Element ? event.target.closest("[data-task-line]") : null;
+      if (!box || !taskHandler || (event.key !== " " && event.code !== "Space")) return;
+      event.preventDefault();
+      if (!event.repeat) toggleTask(box);
     });
 
     function render(html, line, fraction) {
@@ -187,9 +214,21 @@
       }
       const root = document.getElementById("content");
       const y = scrollRoot().scrollTop;
+      const focusedBox = document.activeElement instanceof Element && document.activeElement.matches("[data-task-line]")
+        ? document.activeElement : null;
+      const focusedTask = focusedBox === null ? null : {
+        line: focusedBox.getAttribute("data-task-line"),
+        occurrence: [...root.querySelectorAll('[data-task-line="' + focusedBox.getAttribute("data-task-line") + '"]')].indexOf(focusedBox),
+      };
       root.innerHTML = html && html.trim()
         ? html
         : '<p class="placeholder">Your formatted text appears here.</p>';
+      prepareInteractiveTasks(root);
+      if (taskHandler && focusedTask !== null) {
+        const replacements = root.querySelectorAll('[data-task-line="' + focusedTask.line + '"]');
+        const replacement = replacements[focusedTask.occurrence];
+        if (replacement) replacement.focus({ preventScroll: true });
+      }
       root.querySelectorAll("pre code[data-lang]").forEach((block) => {
         const lang = block.getAttribute("data-lang");
         if (lang) block.className = "language-" + lang;

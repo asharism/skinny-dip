@@ -21,7 +21,16 @@ enum CopyKind: String {
     }
 }
 
+@MainActor
 enum CopyFeedback {
+    static func message(in notification: Notification, documentID: UUID, kind allowedKind: CopyKind? = nil) -> String? {
+        guard let id = notification.userInfo?["documentID"] as? String, id == documentID.uuidString,
+              let kind = CopyKind(raw: notification.userInfo?["kind"] as? String ?? ""),
+              allowedKind == nil || allowedKind == kind
+        else { return nil }
+        return kind.confirmation
+    }
+
     static func post(_ kind: CopyKind, documentID: UUID?) {
         var info: [String: Any] = ["kind": kind.rawValue]
         if let documentID { info["documentID"] = documentID.uuidString }
@@ -103,9 +112,8 @@ struct CopySplitButton: View {
         .accessibilityElement(children: .contain)
         .animation(.easeOut(duration: 0.15), value: confirming)
         .onReceive(NotificationCenter.default.publisher(for: .skinnyDipDidCopy)) { note in
-            guard let id = note.userInfo?["documentID"] as? String, id == documentID.uuidString else { return }
-            let kind = CopyKind(raw: note.userInfo?["kind"] as? String ?? "") ?? .richText
-            confirmation = kind.confirmation
+            guard let message = CopyFeedback.message(in: note, documentID: documentID) else { return }
+            confirmation = message
             clearTask?.cancel()
             clearTask = Task {
                 try? await Task.sleep(nanoseconds: 1_400_000_000)
