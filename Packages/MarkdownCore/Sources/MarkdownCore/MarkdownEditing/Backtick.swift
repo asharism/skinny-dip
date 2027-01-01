@@ -80,10 +80,14 @@ extension MarkdownEditing {
             // Wrap the literal UTF-16 slice, rather than running it through the
             // bold/italic toggle command or otherwise normalizing its Markdown.
             guard !rawCode.intersects(selection) else { return nil }
+            let start = selection.lowerBound + 1
             return TextEdit(
-                range: selection,
-                replacement: "`\(source.substring(with: NSRange(selection)))`",
-                selection: (selection.lowerBound + 1)..<(selection.upperBound + 1)
+                spans: [
+                    TextEdit.Span(range: selection.lowerBound..<selection.lowerBound, replacement: "`"),
+                    TextEdit.Span(range: selection.upperBound..<selection.upperBound, replacement: "`"),
+                ],
+                selections: [start..<(start + selection.count)],
+                primaryIndex: 0
             )
         }
 

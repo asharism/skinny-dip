@@ -80,6 +80,19 @@ extension NativeEditorTextView {
     /// redo the same way. A selection-only edit just moves the selection, with
     /// no undo step.
     func apply(_ edit: TextEdit) {
+        if edit.spans.count > 1 {
+            // Boundary-only edits still need one native undo transaction and
+            // the exact primary/affinity restoration of a Multi-Selection.
+            // Keep every established single-span path below unchanged.
+            let spans = edit.spans.map {
+                MultiSpan(range: NSRange(location: $0.range.lowerBound, length: $0.range.count), replacement: $0.replacement)
+            }
+            let after = edit.selections.enumerated().map {
+                (NSRange(location: $0.element.lowerBound, length: $0.element.count), $0.offset == edit.primaryIndex)
+            }
+            multiApply(spans, after: after, skipPrimaryAffinity: edit.isSelectionOnly)
+            return
+        }
         let selection = NSRange(location: edit.selection.lowerBound, length: edit.selection.count)
         guard !edit.isSelectionOnly else {
             setSelectedRange(selection)

@@ -26,6 +26,9 @@ extension NativeEditorTextView {
            performBacktick({ MarkdownEditing.typeBacktick(in: $0) }) {
             return
         }
+        // Backticks have their own contextual path. Their generic Core wrapPairs
+        // entry remains available to direct callers, but cannot bypass raw-code
+        // handling here. The Cmd-B/Cmd-I emphasis routes below are unchanged.
         if isTypingFromKeyboard,
            replacementRange.location == NSNotFound || replacementRange == selectedRange(),
            let typed, typed.count == 1, let character = typed.first,

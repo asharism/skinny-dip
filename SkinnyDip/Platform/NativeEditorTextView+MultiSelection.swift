@@ -116,10 +116,10 @@ extension NativeEditorTextView {
         MultiSelectionSnapshot(selections: multiSanitizedSelections, affinity: selectionAffinity)
     }
 
-    /// An external document replacement has no unique textual diff. Preserve each
-    /// old UTF-16 offset, clamp it to the nearest valid boundary in the new text,
-    /// and apply the established touch/overlap merge. No content-based guessing.
-    func multiRestoreAfterExternalReplacement(_ snapshot: MultiSelectionSnapshot, skipPrimaryAffinity: Bool = false) {
+    /// Restore a complete snapshot after a native edit or external replacement.
+    /// Preserve UTF-16 offsets where valid, clamp them to the new text, and apply
+    /// the established touch/overlap merge. No content-based guessing.
+    func multiRestoreSelections(_ snapshot: MultiSelectionSnapshot, skipPrimaryAffinity: Bool = false) {
         let merged = multiClampedSelections(snapshot.selections)
         let primary = merged.first(where: { $0.isPrimary }) ?? merged.last ?? (range: NSRange(location: 0, length: 0), isPrimary: true)
         let wasApplying = multiApplying
@@ -144,6 +144,12 @@ extension NativeEditorTextView {
         if !wasApplying {
             editorCoordinator?.textViewDidChangeSelection(Notification(name: NSTextView.didChangeSelectionNotification, object: self))
         }
+    }
+
+    /// External document replacement entry point used by NativeEditorView.
+    /// Native edits call the general snapshot restorer directly.
+    func multiRestoreAfterExternalReplacement(_ snapshot: MultiSelectionSnapshot) {
+        multiRestoreSelections(snapshot)
     }
 
     private func multiMerge(_ selections: [(range: NSRange, isPrimary: Bool)]) -> [(range: NSRange, isPrimary: Bool)] {
@@ -203,7 +209,7 @@ extension NativeEditorTextView {
         // Empty deletions in TextEdit are selection markers, not text changes.
         // Do not call shouldChangeText/didChangeText or register an undo step.
         guard !spans.allSatisfy({ $0.range.length == 0 && $0.replacement.isEmpty }) else {
-            multiRestoreAfterExternalReplacement(
+            multiRestoreSelections(
                 MultiSelectionSnapshot(selections: after, affinity: before.affinity),
                 skipPrimaryAffinity: true
             )
@@ -240,7 +246,7 @@ extension NativeEditorTextView {
             changed = true
         }
         if changed { didChangeText() }
-        multiRestoreAfterExternalReplacement(
+        multiRestoreSelections(
             MultiSelectionSnapshot(selections: after, affinity: before.affinity),
             skipPrimaryAffinity: skipPrimaryAffinity
         )

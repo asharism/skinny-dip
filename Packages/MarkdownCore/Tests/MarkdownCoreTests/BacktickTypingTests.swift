@@ -10,10 +10,35 @@ struct BacktickTypingTests {
         let selected = (state.text as NSString).substring(with: NSRange(state.selection))
 
         #expect(selected == "_word_👨‍👩‍👧‍👦e\u{301}")
-        #expect(edit.replacement == "`\(selected)`")
-        #expect(edit.selection == (state.selection.lowerBound + 1)..<(state.selection.upperBound + 1))
-        #expect(edit.applied(to: state).text == "before `_word_👨‍👩‍👧‍👦e\u{301}` after")
-        #expect(edit.inverse(from: state).applied(to: edit.applied(to: state)) == state)
+        // ADR-0012 minimal edit: the unchanged inner Source is not a replacement span.
+        // The upper bound 26 includes 6 UTF-16 units for _word_, 11 for the family,
+        // and 2 for the decomposed e, after the 7-unit "before " prefix.
+        #expect(edit.spans == [
+            TextEdit.Span(range: 7..<7, replacement: "`"),
+            TextEdit.Span(range: 26..<26, replacement: "`"),
+        ])
+        #expect(edit.selection == 8..<27)
+        let after = edit.applied(to: state)
+        #expect(after.text == "before `_word_👨‍👩‍👧‍👦e\u{301}` after")
+        #expect(edit.inverse(from: state).applied(to: after) == state)
+    }
+
+    @Test func multiCaretWrapUsesBoundarySpansAndRestoresPrimary() throws {
+        let state = EditFixture.state("«one» / x‹e\u{301}👨‍👩‍👧‍👦›")
+        let edit = try #require(MarkdownEditing.combine(MarkdownEditing.typeBacktick, in: state))
+
+        // 7 is the second selection's start; 20 adds 2 UTF-16 units for decomposed
+        // e and 11 for the family. Combining must not reintroduce unchanged Source.
+        #expect(edit.spans == [
+            TextEdit.Span(range: 0..<0, replacement: "`"),
+            TextEdit.Span(range: 3..<3, replacement: "`"),
+            TextEdit.Span(range: 7..<7, replacement: "`"),
+            TextEdit.Span(range: 20..<20, replacement: "`"),
+        ])
+        #expect(edit.primaryIndex == 1)
+        let after = edit.applied(to: state)
+        #expect(EditFixture.render(after) == "`«one»` / x`‹e\u{301}👨‍👩‍👧‍👦›`")
+        #expect(edit.inverse(from: state).applied(to: after) == state)
     }
 
     @Test func multiLineSelectionWrapsLiterally() {
