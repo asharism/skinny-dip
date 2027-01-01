@@ -79,6 +79,7 @@ private final class SkinnyDipAppDelegate: NSObject, NSApplicationDelegate {
         ScratchSession.shared.prepareLaunch()
         EditorTextCheckerDefaults.enable()
         object_setClass(NSApp, SkinnyDipApplication.self)
+        NewTabFromClipboardMenuAdapter.shared.installIfPresent()
         if let editMenu = NSApp.mainMenu?.item(withTitle: "Edit")?.submenu {
             editMenu.delegate = EditMenuDelegate.shared
         }
@@ -98,6 +99,11 @@ private final class SkinnyDipAppDelegate: NSObject, NSApplicationDelegate {
             }
             return event
         }
+    }
+
+    func applicationWillUpdate(_ notification: Notification) {
+        // SwiftUI assembles its Commands after the app delegate's launch hooks.
+        NewTabFromClipboardMenuAdapter.shared.installIfPresent()
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {

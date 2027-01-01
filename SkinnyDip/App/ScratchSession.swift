@@ -709,20 +709,53 @@ final class ScratchSession: ObservableObject {
         NotificationCenter.default.post(name: .tabsDidChange, object: nil)
     }
 
+    @discardableResult
+    func newTabFromClipboard(
+        contents: PasteboardContents,
+        in window: NSWindow?,
+        openDocument: (NSWindow?, Int?) -> Void = { DocumentTabs.newDocument(in: $0, at: $1) }
+    ) -> Bool {
+        guard let text = PasteAsMarkdown.text(for: contents),
+              !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        else { return false }
+        queue.append(Queued(
+            id: UUID(), text: text,
+            meta: ScratchMeta(createdAt: Date(), updatedAt: Date(), windowIndex: 0, tabIndex: 0),
+            pinnedTitle: nil
+        ))
+        guard let window, openDocuments[ObjectIdentifier(window)] != nil else {
+            // The command's caller resolves the normal front window. With no
+            // document host, a rejected conversion must never reach this step
+            // and a useful conversion creates a new window.
+            openDocument(nil, nil)
+            return true
+        }
+        openScratchAfter(window, openDocument: openDocument)
+        return true
+    }
+
     func duplicate(window: NSWindow) {
         let key = ObjectIdentifier(window)
         guard let document = openDocuments[key] else { return }
         let title = DocumentTitle.duplicateTitle(fileName: document.fileName, suggested: document.suggested)
-        let group = window.tabGroup
-        let before = Set((group?.windows ?? [window]).map { ObjectIdentifier($0) })
-        let currentIndex = group?.windows.firstIndex(where: { $0 === window }) ?? 0
+        let now = Date()
         queue.append(Queued(
             id: UUID(),
             text: document.text,
-            meta: ScratchMeta(createdAt: Date(), updatedAt: Date(), windowIndex: 0, tabIndex: 0),
+            meta: ScratchMeta(createdAt: now, updatedAt: now, windowIndex: 0, tabIndex: 0),
             pinnedTitle: title
         ))
-        DocumentTabs.newDocument(in: window, at: currentIndex + 1)
+        openScratchAfter(window)
+    }
+
+    private func openScratchAfter(
+        _ window: NSWindow,
+        openDocument: (NSWindow?, Int?) -> Void = { DocumentTabs.newDocument(in: $0, at: $1) }
+    ) {
+        let group = window.tabGroup
+        let before = Set((group?.windows ?? [window]).map { ObjectIdentifier($0) })
+        let currentIndex = group?.windows.firstIndex(where: { $0 === window }) ?? 0
+        openDocument(window, currentIndex + 1)
         guard let group else { return }
         guard let newWindow = group.windows.first(where: { !before.contains(ObjectIdentifier($0)) }) else { return }
         let from = group.windows.firstIndex(where: { $0 === newWindow }) ?? 0
