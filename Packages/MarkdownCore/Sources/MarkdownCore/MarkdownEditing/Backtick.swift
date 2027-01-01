@@ -103,7 +103,7 @@ extension MarkdownEditing {
         }
         // The separate outside-raw binding needs only ` before and after.
         // No pairing boundary applies. Fences remain excluded above and here.
-        if !rawCode.intersectsBlock(caret),
+        if !rawCode.isBlockCaret(caret, source: state.text),
            MarkdownEditing.isBacktick(source, at: caret - 1),
            MarkdownEditing.isBacktick(source, at: caret) {
             return .select((caret + 1)..<(caret + 1))
@@ -111,7 +111,7 @@ extension MarkdownEditing {
         // Official Markdown/Default.sublime-keymap: preceding [^\w`] and
         // following (?:\t| |\)|\]|\}|\.|,|$). Confined to an ASCII \w
         // interpretation, hence é/é + combining mark are non-word boundaries.
-        guard isPairBoundary(source, at: caret) else { return nil }
+        guard !rawCode.isBlockCaret(caret, source: state.text), isPairBoundary(source, at: caret) else { return nil }
         return TextEdit(
             range: caret..<caret,
             replacement: "``",
@@ -160,7 +160,7 @@ extension MarkdownEditing {
         let rawCode = suppliedRawCode ?? MarkdownRawCode(state.text)
         // No history or approximate raw-scope scan: recognize a parsed
         // raw.begin, or an isolated `` whose exact keymap boundaries persist.
-        guard !rawCode.intersectsBlock(caret),
+        guard !rawCode.isBlockCaret(caret, source: state.text),
               rawCode.isInlineOpeningDelimiter(at: start, source: source) ||
                 (!rawCode.containsCaret(caret) && rawCode.isExactEmptyPair(caret, source: source))
         else { return nil }
@@ -241,6 +241,14 @@ private extension MarkdownRawCode {
 
     func intersectsBlock(_ caret: Int) -> Bool {
         blocks.contains { $0.lowerBound < caret && caret < $0.upperBound }
+    }
+
+    func isBlockCaret(_ caret: Int, source: String) -> Bool {
+        // A parsed block omits some source-only blank lines. In particular,
+        // an unclosed fence's trailing newline can put the caret just beyond
+        // the block range. Reuse the editor's established fence-line policy;
+        // inline editable raw scope and indented code remain parser-derived.
+        intersectsBlock(caret) || MarkdownEditing.isInsideFencedCode(line: caret, in: source)
     }
 
     func isInlineOpeningDelimiter(at offset: Int, source: NSString) -> Bool {

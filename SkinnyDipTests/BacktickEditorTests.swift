@@ -78,6 +78,35 @@ struct BacktickEditorTests {
         #expect(textView.selectedRange() == NSRange(location: 2, length: 0))
     }
 
+    @Test func codeBlockBoundariesStayLiteralThroughNativeInputAndUndo() throws {
+        for (original, caret) in [("```\n \n```", 4), ("    code", 4), ("~~~\ncode\n", 9)] {
+            let harness = NativeEditorHarness(text: original)
+            let textView = try harness.focus()
+            textView.setSelectedRange(NSRange(location: caret, length: 0))
+
+            try type("`", harness)
+            let expected = (original as NSString).replacingCharacters(in: NSRange(location: caret, length: 0), with: "`")
+            #expect(textView.string == expected, original.debugDescription)
+            #expect(textView.selectedRange() == NSRange(location: caret + 1, length: 0), original.debugDescription)
+            textView.undoManager?.undo()
+            #expect(textView.string == original, original.debugDescription)
+            #expect(textView.selectedRange() == NSRange(location: caret, length: 0), original.debugDescription)
+            harness.teardown()
+        }
+
+        let original = "```\ncode\n``"
+        let harness = NativeEditorHarness(text: original)
+        defer { harness.teardown() }
+        let textView = try harness.focus()
+        textView.setSelectedRange(NSRange(location: original.utf16.count, length: 0))
+        harness.event { textView.deleteBackward(nil) }
+        #expect(textView.string == "```\ncode\n`")
+        #expect(textView.selectedRange() == NSRange(location: original.utf16.count - 1, length: 0))
+        textView.undoManager?.undo()
+        #expect(textView.string == original)
+        #expect(textView.selectedRange() == NSRange(location: original.utf16.count, length: 0))
+    }
+
     @Test func acquiredCloserSkipAndRawBeginDeleteUseCurrentSource() throws {
         let original = "before ``code`` after"
         let harness = NativeEditorHarness(text: original)
@@ -145,7 +174,8 @@ struct BacktickEditorTests {
         let originalPrimary = NSRange(location: 8, length: 5)
         textView.setSelectedRange(originalPrimary, affinity: .upstream, stillSelecting: false)
         textView.multiExtras = [NSRange(location: 0, length: 3)]
-        let wrappedPrimary = NSRange(location: 9, length: 5)
+        // The earlier one-wrap contributes +2; this wrap's opening tick +1.
+        let wrappedPrimary = NSRange(location: 11, length: 5)
 
         try type("`", harness)
         #expect(textView.string == "`one` two `three`")

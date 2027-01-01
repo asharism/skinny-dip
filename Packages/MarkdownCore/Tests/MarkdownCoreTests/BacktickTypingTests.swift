@@ -39,6 +39,11 @@ struct BacktickTypingTests {
         let after = edit.applied(to: state)
         #expect(EditFixture.render(after) == "`«one»` / x`‹e\u{301}👨‍👩‍👧‍👦›`")
         #expect(edit.inverse(from: state).applied(to: after) == state)
+
+        let exact = try #require(MarkdownEditing.typeBacktick(in: EditorState(
+            text: "one two three", selections: [8..<13, 0..<3], primaryIndex: 0
+        )))
+        #expect(exact.selections[exact.primaryIndex] == 11..<16)
     }
 
     @Test func multiLineSelectionWrapsLiterally() {
@@ -118,6 +123,20 @@ struct BacktickTypingTests {
         #expect(MarkdownRawCode(literal.text).inline.isEmpty)
         #expect(MarkdownRawCode(literal.text).blocks.isEmpty)
         declines("before `code|`` after")
+    }
+
+    @Test(arguments: [
+        "```\n| \n```", "~~~\n| \n~~~", "    | code", "    co|de",
+    ])
+    func emptyCaretInsideCodeBlockDoesNotPair(_ marked: String) {
+        declines(marked)
+    }
+
+    @Test func unterminatedFenceStillExcludesPairingAtEOF() {
+        declines("```\ncode\n|")
+        declines("~~~\ncode\n|")
+        declines("```\n👨‍👩‍👧‍👦e\u{301}\n|")
+        declines("```\ncode|\n")
     }
 
     @Test func rawCodeCoordinatesStayUTF16AfterUnicodeSource() throws {
