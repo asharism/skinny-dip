@@ -140,7 +140,7 @@ struct PreviewPrintTests {
         let ready = PrintPreparationContinuation()
         let finish = PrintPreparationContinuation()
         defer {
-            PreviewPrinter.performPrint = PreviewPrinter.runPrint
+            PreviewPrinter.resetPrintHook()
             PreviewPrinter.cancelActivePrints()
         }
         var loadCount = 0
@@ -165,17 +165,146 @@ struct PreviewPrintTests {
 
     @Test func differentWindowsCanPrintIndependently() async throws {
         defer {
-            PreviewPrinter.performPrint = PreviewPrinter.runPrint
+            PreviewPrinter.resetPrintHook()
             PreviewPrinter.cancelActivePrints()
         }
-        PreviewPrinter.performPrint = { _, _, _, _ in }
-        let first = Task { PreviewPrinter.print(markdown: "First", title: "", window: NSWindow()) }
-        let second = Task { PreviewPrinter.print(markdown: "Second", title: "", window: NSWindow()) }
-        await first.value
-        await second.value
-        #expect(PreviewPrinter.hasActivePrints)
+        let firstWindow = NSWindow()
+        let secondWindow = NSWindow()
+        var calls: [ObjectIdentifier] = []
+        PreviewPrinter.performPrint = { _, _, _, key in
+            calls.append(key)
+        }
+        PreviewPrinter.print(markdown: "First", title: "", window: firstWindow)
+        PreviewPrinter.print(markdown: "Second", title: "", window: secondWindow)
+        await PrintWait.yieldUntil { calls.count >= 2 }
+        #expect(Set(calls) == [ObjectIdentifier(firstWindow), ObjectIdentifier(secondWindow)])
         PreviewPrinter.cancelActivePrints()
         #expect(!PreviewPrinter.hasActivePrints)
+    }
+
+    @Test func closingDuringRenderingReleasesPrintOwnership() async throws {
+        defer {
+            PreviewPrinter.resetPrintHook()
+            PreviewPrinter.cancelActivePrints()
+        }
+        var window: NSWindow? = NSWindow()
+        // ARC owns this bare fixture window, not AppKit's legacy close release.
+        window?.isReleasedWhenClosed = false
+        weak var weakWindow = window
+        let lifetime = PrintLifetime()
+        let rendering = PrintPreparationContinuation()
+        var cancelOnClose: (() -> Void)!
+        cancelOnClose = { [weak window] in
+            cancelOnClose = nil
+            window?.close()
+        }
+        var printed = false
+        PreviewPrinter.performPrint = { _, _, _, _ in printed = true }
+        try #require(window != nil)
+        PreviewPrinter.print(markdown: "Close during Rendering", title: "", window: window!)
+        var printer: PreviewPrinter? = try #require(PreviewPrinter.printer(for: window!))
+        lifetime.printer = printer
+        printer?.renderPreview = { _ in
+            cancelOnClose()
+            rendering.resume()
+            try await UncancellableWait().wait()
+        }
+        printer = nil
+        await rendering.wait()
+        await PrintWait.yieldUntil { lifetime.printer == nil }
+        window = nil
+        PrintWait.drainMainQueue()
+        #expect(!PreviewPrinter.hasActivePrints)
+        #expect(lifetime.printer == nil)
+        #expect(!printed)
+        #expect(weakWindow == nil)
+    }
+
+    @Test func lateCompletionAfterWindowCloseClearsOwnershipByTheStoredKey() async throws {
+        defer {
+            PreviewPrinter.resetPrintHook()
+            PreviewPrinter.cancelActivePrints()
+        }
+        var window: NSWindow? = NSWindow()
+        // ARC owns this bare fixture window, not AppKit's legacy close release.
+        window?.isReleasedWhenClosed = false
+        weak var weakWindow = window
+        let lifetime = PrintLifetime()
+        let callback = PrintPreparationContinuation()
+        let entered = PrintPreparationContinuation()
+        PreviewPrinter.performPrint = { printer, _, _, _ in
+            lifetime.printer = printer
+            entered.resume()
+            await callback.wait()
+            printer.completePrint()
+        }
+        PreviewPrinter.print(markdown: "Close before completion", title: "", window: window!)
+        await entered.wait()
+        window?.close()
+        window = nil
+        callback.resume()
+        await PrintWait.yieldUntil { !PreviewPrinter.hasActivePrints }
+        #expect(!PreviewPrinter.hasActivePrints)
+        PrintWait.drainMainQueue()
+        #expect(lifetime.printer?.hasOwner == false)
+        // AppKit may keep a closed NSWindow alive for its own run loop work.
+    }
+
+    @Test func cancellationDuringAWebKitWaitReleasesAppOwnership() async throws {
+        defer {
+            PreviewPrinter.resetPrintHook()
+            PreviewPrinter.cancelActivePrints()
+        }
+        let lifetime = PrintLifetime()
+        let window = NSWindow()
+        let rendering = PrintPreparationContinuation()
+        var printed = false
+        PreviewPrinter.performPrint = { _, _, _, _ in printed = true }
+        PreviewPrinter.print(markdown: "Non-cancellable JavaScript", title: "", window: window)
+        var printer: PreviewPrinter? = try #require(PreviewPrinter.printer(for: window))
+        lifetime.printer = printer
+        weak var webView = printer?.webView
+        printer?.renderPreview = { [weak webView] html in
+            _ = try await webView?.callAsyncJavaScript(
+                "setScrollSync(false); render(html);",
+                arguments: ["html": html], contentWorld: .page
+            )
+            rendering.resume()
+            _ = try await webView?.callAsyncJavaScript(
+                "return await new Promise(() => {});", arguments: [:], contentWorld: .page
+            )
+        }
+        printer = nil
+        await rendering.wait()
+        PreviewPrinter.cancelActivePrints()
+        await PrintWait.yieldUntil { lifetime.printer == nil && lifetime.webView == nil }
+        #expect(lifetime.printer == nil)
+        withKnownIssue("WebKit can retain an unfinished non-cooperative JavaScript call's WebView") {
+            #expect(lifetime.webView == nil)
+        }
+        #expect(!printed)
+    }
+
+    @Test func cancellationDuringRenderingCannotReachThePrintPanel() async throws {
+        defer {
+            PreviewPrinter.cancelActivePrints()
+        }
+        let printer = PreviewPrinter(pageWidth: 540)
+        let rendering = PrintPreparationContinuation()
+        var printed = false
+        // Cancellation after navigation must cancel rendering and image waits.
+        printer.renderPreview = { _ in
+            rendering.resume()
+            try await UncancellableWait().wait()
+        }
+        let preparation = Task {
+            try await printer.load(html: PreviewHTML.render("Cancel"), readinessTimeout: 0.25)
+            printed = true
+        }
+        await rendering.wait()
+        preparation.cancel()
+        await #expect(throws: CancellationError.self) { try await preparation.value }
+        #expect(!printed)
     }
 
     @Test func readinessFailureHasConciseRetryMessage() {
@@ -204,6 +333,24 @@ struct PreviewPrintTests {
     }
 }
 
+@MainActor private final class PrintLifetime {
+    weak var printer: PreviewPrinter? {
+        didSet { webView = printer?.webView }
+    }
+    weak var webView: WKWebView?
+}
+
+/// A stored, deliberately unresolved continuation reproduces a JavaScript
+/// promise which ignores Swift task cancellation.
+private actor UncancellableWait {
+    nonisolated(unsafe) private static var pending: [CheckedContinuation<Void, Never>] = []
+
+    func wait() async throws {
+        try Task.checkCancellation()
+        await withCheckedContinuation { Self.pending.append($0) }
+    }
+}
+
 @MainActor private final class PrintPreparationContinuation {
     private var continuation: CheckedContinuation<Void, Never>?
     private(set) var completed = false
@@ -226,6 +373,18 @@ extension Task where Success == Never, Failure == Never {
 
 /// A synchronous wrapper keeps AppKit's wait primitives out of an async context.
 private enum PrintWait {
+    static func drainMainQueue() {
+        _ = CFRunLoopRunInMode(.defaultMode, 0.15, false)
+    }
+
+    @MainActor
+    static func yieldUntil(_ condition: () -> Bool) async {
+        for _ in 0..<200 where !condition() {
+            await Task.yield()
+            try? await Task.sleep(for: .milliseconds(1))
+        }
+    }
+
     static func wait(for done: PrintDone, seconds: TimeInterval) -> Bool {
         let deadline = Date().addingTimeInterval(seconds)
         while !done.completed && Date() < deadline {

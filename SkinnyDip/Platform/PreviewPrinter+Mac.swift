@@ -18,11 +18,22 @@ final class PreviewPrinter: NSObject, WKNavigationDelegate, WKUIDelegate {
     /// One in-flight request per document Window. The printer owns itself here until
     /// its panel closes (or loading fails), so Print cannot deallocate its web view.
     private static var active: [ObjectIdentifier: PreviewPrinter] = [:]
-    static var performPrint: (PreviewPrinter, String, String, NSWindow) async throws -> Void = runPrint
+    static var performPrint: (PreviewPrinter, String, String, ObjectIdentifier) async throws -> Void = printOnOpenWindow
 
+    private static func printOnOpenWindow(printer: PreviewPrinter, html: String, title: String, key: ObjectIdentifier) async throws {
+        guard active[key] === printer, !printer.isCancelled, let window = printer.ownerWindow else {
+            throw CancellationError()
+        }
+        try await runPrint(printer: printer, html: html, title: title, window: window)
+    }
     let webView: WKWebView
     var title = ""
     private weak var ownerWindow: NSWindow?
+    private var ownerKey: ObjectIdentifier?
+    private var windowCloseObserver: NSObjectProtocol?
+    private var isCancelled = false
+    private var cancelPreparation: RaceCancellation?
+    private var printingWindow: NSWindow?
     private var navigationContinuation: CheckedContinuation<Void, Error>?
     private let startNavigation: (WKWebView, URL, URL) -> Void
     /// Injected only by deterministic readiness tests; normal printing calls the
@@ -61,30 +72,42 @@ final class PreviewPrinter: NSObject, WKNavigationDelegate, WKUIDelegate {
         guard active[key] == nil else { return }
         let info = printInfo()
         let printer = PreviewPrinter(pageWidth: info.imageablePageBounds.width)
+        printer.ownerKey = key
         printer.ownerWindow = window
+        printer.observeWindowClose(window)
         active[key] = printer
         let html = PreviewHTML.render(markdown, options: options)
+        let request = PrintRequest(printer: printer, window: window, key: key, html: html, title: title)
         Task { @MainActor in
             do {
-                guard printer.ownerWindow === window else { throw Failure.cancelled }
-                try await performPrint(printer, html, title, window)
+                try await request.print()
             } catch is CancellationError {
-                if active[key] === printer { active[key] = nil }
+                request.complete()
+            } catch PreviewPrinter.Failure.cancelled {
+                request.cancel()
             } catch {
-                if active[key] === printer { active[key] = nil }
-                if printer.ownerWindow === window {
-                    presentPrintFailure(on: window)
-                }
+                request.cancel()
+                request.presentFailure()
             }
         }
     }
 
+    static func resetPrintHook() {
+        performPrint = printOnOpenWindow
+    }
+
     static func runPrint(printer: PreviewPrinter, html: String, title: String, window: NSWindow) async throws {
-        try await printer.load(html: html)
+        // Called only after the separately owned readiness work has finished.
+        // The final owner check also covers a close nested in operation setup.
+        guard !printer.isCancelled, let key = printer.ownerKey,
+              active[key] === printer, printer.ownerWindow === window else {
+            throw CancellationError()
+        }
         let operation = printer.operation(printInfo: printInfo(), title: title)
-        // Retain the operation until AppKit has delivered its completion callback.
-        // `runModal` does not itself keep a Swift printed operation alive.
+        // Retain both this session and the operation until AppKit has delivered
+        // its completion callback. Preparation no longer retains the window.
         printer.operation = operation
+        printer.printingWindow = window
         operation.runModal(
             for: window,
             delegate: printer,
@@ -107,12 +130,66 @@ final class PreviewPrinter: NSObject, WKNavigationDelegate, WKUIDelegate {
         NSAlert(error: printFailure()).beginSheetModal(for: window)
     }
 
+    /// The asynchronous request does not own either reference: the active
+    /// printer owns itself, and its owner Window belongs to its document.
+    @MainActor private struct PrintRequest {
+        weak var printer: PreviewPrinter?
+        weak var window: NSWindow?
+        let key: ObjectIdentifier
+        let html: String
+        let title: String
+
+        func print() async throws {
+            try await PreviewPrinter.prepare(ownerKey: key, html: html)
+            try await printPrepared()
+        }
+
+        private func printPrepared() async throws {
+            // Keep the Window only for the actual print panel. Preparation and
+            // the outer request never hold this reference across an await.
+            guard let printer, active[key] === printer, !printer.isCancelled else {
+                throw CancellationError()
+            }
+            try await performPrint(printer, html, title, key)
+        }
+
+        func complete() { printer?.completePrint() }
+        func cancel() { printer?.cancel() }
+
+        func presentFailure() {
+            guard let window else { return }
+            presentPrintFailure(on: window)
+        }
+    }
+
     static var hasActivePrints: Bool { !active.isEmpty }
+    static func printer(for window: NSWindow) -> PreviewPrinter? { active[ObjectIdentifier(window)] }
     static func performPrintIsUnclaimed(for window: NSWindow) -> Bool { active[ObjectIdentifier(window)] == nil }
+    var hasOwner: Bool { ownerWindow != nil }
     static func cancelActivePrints() {
         let pending = active.values
-        active.removeAll()
-        for printer in pending { printer.failLoading(with: CancellationError()) }
+        for printer in pending { printer.cancel() }
+    }
+
+    private func observeWindowClose(_ window: NSWindow) {
+        windowCloseObserver = NotificationCenter.default.addObserver(
+            forName: NSWindow.willCloseNotification, object: window, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.cancel() }
+        }
+    }
+
+    func cancel() {
+        guard !isCancelled else { return }
+        isCancelled = true
+        cancelPreparation?.cancel()
+        failLoading(with: CancellationError())
+        completePrint()
+        // WebKit may retain a pending non-cooperative JavaScript callback
+        // even after navigation has stopped and the delegates are detached.
+        webView.stopLoading()
+        webView.navigationDelegate = nil
+        webView.uiDelegate = nil
     }
 
     /// Waits at most one bounded interval for navigation and rendering together.
@@ -121,56 +198,104 @@ final class PreviewPrinter: NSObject, WKNavigationDelegate, WKUIDelegate {
         imageTimeout: TimeInterval = PreviewPrinter.imageTimeout,
         readinessTimeout: TimeInterval = PreviewPrinter.readinessTimeout
     ) async throws {
+        try await Self.prepare(owner: PrintOwner(self), html: html, imageTimeout: imageTimeout, readinessTimeout: readinessTimeout)
+    }
+
+    private static func prepare(ownerKey: ObjectIdentifier, html: String) async throws {
+        guard let owner = active[ownerKey].map(PrintOwner.init), owner.printer != nil else {
+            throw CancellationError()
+        }
+        try await prepare(owner: owner, html: html)
+    }
+
+    private static func prepare(
+        owner: PrintOwner, html: String,
+        imageTimeout: TimeInterval = PreviewPrinter.imageTimeout,
+        readinessTimeout: TimeInterval = PreviewPrinter.readinessTimeout
+    ) async throws {
         guard let page = WebBundleResources.page(named: "preview.html") else { throw Failure.missingPage }
         let access = WebBundleResources.readAccessRoot() ?? page.deletingLastPathComponent()
-        let loadTask = Task { @MainActor [weak self] in
-            guard let self else { throw CancellationError() }
-            try await self.waitForNavigation(page, access: access)
+        let renderPreview = owner.printer?.renderPreview
+        let loadTask = Task { @MainActor in
+            @MainActor func waitForNavigation() async throws {
+                guard let printer = owner.printer else { throw CancellationError() }
+                try await printer.waitForNavigation(page, access: access)
+            }
+            try await waitForNavigation()
+            try Task.checkCancellation()
             // Some WebKit versions don't propagate cancellation to pending async
             // JavaScript. The race below discards its result after the deadline.
             if let renderPreview {
                 try await renderPreview(html)
             } else {
-                _ = try await self.webView.callAsyncJavaScript(
+                _ = try await owner.printer?.webView.callAsyncJavaScript(
                     "setScrollSync(false); render(html);",
                     arguments: ["html": html], contentWorld: .page
                 )
             }
-            _ = try await self.webView.callAsyncJavaScript(
+            _ = try await owner.printer?.webView.callAsyncJavaScript(
                 "return await whenImagesLoaded(ms);",
                 arguments: ["ms": imageTimeout * 1000], contentWorld: .page
             )
         }
+        guard owner.printer?.isCancelled != true else { throw CancellationError() }
         let race = ReadyRace()
         let timeoutTask = Task {
             try? await Task.sleep(for: .seconds(readinessTimeout))
             if Task.isCancelled { return }
             await race.finish(with: .failure(Failure.readinessTimeout))
         }
+        owner.printer?.cancelPreparation = RaceCancellation(race: race, loadTask: loadTask)
+        if owner.printer?.isCancelled == true { owner.printer?.cancelPreparation?.cancel() }
         defer {
-            loadTask.cancel()
+            let cancellation = owner.printer?.cancelPreparation
+            cancellation?.cancel()
+            owner.printer?.cancelPreparation = nil
             timeoutTask.cancel()
         }
         do {
-            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-                Task { await race.install(continuation) }
-                Task {
-                    do {
-                        try await loadTask.value
-                        await race.finish(with: .success(()))
-                    } catch {
-                        await race.finish(with: .failure(error))
+            try await withTaskCancellationHandler {
+                try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                    Task { await race.install(continuation) }
+                    Task {
+                        do {
+                            try await loadTask.value
+                            await race.finish(with: .success(()))
+                        } catch {
+                            await race.finish(with: .failure(error))
+                        }
                     }
                 }
-                // Check only in this operation closure: a later parent-task
-                // cancellation means the current Print was intentionally dismissed.
-                if Task.isCancelled {
-                    Task { await race.finish(with: .failure(CancellationError())) }
+            } onCancel: {
+                Task { @MainActor [owner, race, loadTask] in
+                    let cancellation = RaceCancellation(race: race, loadTask: loadTask)
+                    cancellation.cancel()
+                    owner.printer?.cancel()
                 }
             }
         } catch {
-            if ownerWindow == nil, Self.active.values.contains(where: { $0 === self }) { throw Failure.cancelled }
+            if owner.printer?.isCancelled == true { throw CancellationError() }
             throw error
+        }
+    }
+
+    @MainActor private final class PrintOwner {
+        weak var printer: PreviewPrinter?
+        init(_ printer: PreviewPrinter) { self.printer = printer }
+    }
+
+    /// Main-actor access is required to cancel the load Task and signal this
+    /// session's race; no ownership of the printer or window crosses threads.
+    @MainActor private final class RaceCancellation {
+        let race: ReadyRace
+        let loadTask: Task<Void, any Error>
+        init(race: ReadyRace, loadTask: Task<Void, any Error>) {
+            self.race = race
+            self.loadTask = loadTask
+        }
+        func cancel() {
+            loadTask.cancel()
+            Task { await race.finish(with: .failure(CancellationError())) }
         }
     }
 
@@ -245,8 +370,14 @@ final class PreviewPrinter: NSObject, WKNavigationDelegate, WKUIDelegate {
 
     func completePrint() {
         operation = nil
-        guard let key = ownerWindow.map(ObjectIdentifier.init), Self.active[key] === self else { return }
+        printingWindow = nil
+        guard let key = ownerKey, Self.active[key] === self else { return }
         Self.active[key] = nil
+        if let windowCloseObserver {
+            NotificationCenter.default.removeObserver(windowCloseObserver)
+            self.windowCloseObserver = nil
+        }
+        ownerWindow = nil
     }
 
     // MARK: Header and footer

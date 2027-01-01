@@ -299,7 +299,7 @@ final class DriveExecutor {
                 throw NSError(domain: NSCocoaErrorDomain, code: NSUserCancelledError)
             }
         case "restorePrint":
-            PreviewPrinter.performPrint = PreviewPrinter.runPrint
+            PreviewPrinter.resetPrintHook()
         case "readSheets":
             let window = try editor().window
             func labels(in view: NSView) -> [String] {
