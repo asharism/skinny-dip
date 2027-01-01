@@ -22,6 +22,17 @@ final class EditorController: ObservableObject {
     func preparedSource(fallback: @autoclosure () -> String) -> String {
         nativeTextView?.editorCoordinator?.flushPendingEdit() ?? fallback()
     }
+
+    /// FocusedValue Rich/HTML uses the same commit as a native selector. The live
+    /// text view supplies the selection after a pending insertion; otherwise the
+    /// FocusedValue's binding and selection remain authoritative after a reload.
+    func preparedCopySource(fallback: CopySource) -> CopySource {
+        guard let textView = nativeTextView,
+              let markdown = textView.editorCoordinator?.flushPendingEdit()
+        else { return fallback }
+        let selection = textView.copySource().selection
+        return CopySource(markdown: markdown, selection: selection, documentID: fallback.documentID)
+    }
     #if DEBUG
     /// Soak harness (#62): the editor calls this with every text change it reports.
     var debugTextObserver: ((String) -> Void)?

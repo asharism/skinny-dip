@@ -148,7 +148,7 @@ struct ContentView: View {
         }
         .onChange(of: document.source) { _, newValue in
             // A notice explains the bytes of its copy, not the document's later edits.
-            copyStatus.dismissOmissions()
+            copyStatus.sourceDidChange(newValue)
             if document.pinnedTitle != nil, newValue != duplicateBaseline {
                 document.pinnedTitle = nil
             }
@@ -377,11 +377,7 @@ struct ContentView: View {
             controller: editor
         )
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .focusedSceneValue(\.copySource, CopySource(
-            markdown: document.source,
-            selection: selection,
-            documentID: documentID
-        ))
+        .focusedSceneValue(\.copySource, editorCopySource)
         .focusedSceneValue(\.editorHistoryMenuState, EditorHistoryMenuState(canUndo: canUndo, canRedo: canRedo))
         .focusedSceneValue(\.editorPasteboardMenuState, editorPasteboardMenuState)
         .onAppear { refreshPasteboardMenuState() }
@@ -638,6 +634,21 @@ struct ContentView: View {
             guard let document = window?.windowController?.document as? NSDocument else { return }
             ScratchSession.shared.clearUntitledEdits(of: document)
         }
+    }
+
+    private var editorCopySource: CopySource {
+        var published = CopySource(markdown: document.source, selection: selection, documentID: documentID)
+        published.prepareForCopy = { [editor, copyStatus, document, selection, localID] _ in
+            // Read the binding at command time: an external reload with no pending
+            // native edit must not be overwritten by the old text-view contents.
+            let latest = CopySource(
+                markdown: document.source,
+                selection: selection,
+                documentID: document.scratchID ?? localID
+            )
+            return copyStatus.preparedForCopy(editor.preparedCopySource(fallback: latest))
+        }
+        return published
     }
 
     private func copyRich() {

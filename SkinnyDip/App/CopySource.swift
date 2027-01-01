@@ -9,6 +9,11 @@ struct CopySource {
     var selection: Range<String.Index>?
     /// Which window should show the copy confirmation. Nil stays silent.
     var documentID: UUID?
+    /// Rich/HTML producers commit a debounced native edit before reading Source.
+    /// The default keeps the published snapshot, including external-reload authority.
+    var prepareForCopy: (CopySource) -> CopySource = { $0 }
+
+    var preparedForCopy: CopySource { prepareForCopy(self) }
 }
 
 /// Undo/redo menu state for the editor (Edit ▸ Undo/Redo).

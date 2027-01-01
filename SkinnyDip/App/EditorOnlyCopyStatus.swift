@@ -12,6 +12,10 @@ final class EditorOnlyCopyStatusModel: ObservableObject {
     private let acceptsHTML: Bool
     private var subscription: AnyCancellable?
     private var clearTask: Task<Void, Never>?
+    /// A binding flush that belongs to the copy about to be written is not an
+    /// independent later edit. Consume its invalidation once, whether it arrives
+    /// during preparation or after CopyFeedback has posted its new omissions.
+    private var preparedSource: String?
 
     init(documentID: @escaping () -> UUID, acceptsHTML: Bool = false) {
         self.documentID = documentID
@@ -51,6 +55,17 @@ final class EditorOnlyCopyStatusModel: ObservableObject {
     func dismissOmissions() {
         omissions = nil
         omissionsExpanded = false
+    }
+
+    func preparedForCopy(_ source: CopySource) -> CopySource {
+        preparedSource = source.markdown
+        return source
+    }
+
+    func sourceDidChange(_ markdown: String) {
+        defer { preparedSource = nil }
+        guard preparedSource != markdown else { return }
+        dismissOmissions()
     }
 
     deinit { clearTask?.cancel() }
