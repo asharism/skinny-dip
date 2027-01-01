@@ -63,17 +63,106 @@
       Object.keys(vars).forEach((key) => root.style.setProperty(key, String(vars[key])));
     };
 
-    window.setZoom = (zoom) => {
+    function topLevelAnchors() {
+      const content = document.getElementById("content");
+      return anchors.filter((anchor) => anchor.el.isConnected && anchor.el.parentElement === content);
+    }
+
+    function captureViewportAnchor() {
       const root = scrollRoot();
-      const height = root.scrollHeight || 1;
-      const relative = root.scrollTop / height;
+      const candidates = topLevelAnchors();
+      const viewportTop = root.scrollTop;
+      const rootRect = root.getBoundingClientRect();
+      let rank = candidates.findIndex((anchor) => {
+        const rect = anchor.el.getBoundingClientRect();
+        return rect.bottom > rootRect.top && rect.top < rootRect.bottom;
+      });
+      if (rank < 0 && candidates.length) {
+        // At the ends there may be no block in the viewport. Prefer the next
+        // block, or the preceding one at the end; never a nearest-pixel guess.
+        rank = candidates.findIndex((anchor) => elementTop(anchor.el) >= viewportTop);
+        if (rank < 0) rank = candidates.length - 1;
+      }
+      if (rank < 0) return { el: null, line: lastLine, rank: -1, fraction: 0, y: viewportTop };
+      const el = candidates[rank].el;
+      const top = elementTop(el);
+      const height = el.getBoundingClientRect().height;
+      const fraction = height > 0 ? Math.min(1, Math.max(0, (viewportTop - top) / height)) : 0;
+      return { el, line: candidates[rank].line, rank, fraction, y: viewportTop };
+    }
+
+    let pendingZoomRestore = null;
+    let zoomGeneration = 0;
+    let renderGeneration = 0;
+
+    function restoreViewportAnchor(anchor) {
+      const root = scrollRoot();
+      let el = anchor.el && anchor.el.isConnected ? anchor.el : null;
+      if (!el) {
+        const candidates = topLevelAnchors();
+        const sameLine = candidates.find((candidate) => candidate.line === anchor.line);
+        el = sameLine?.el || candidates[Math.min(Math.max(anchor.rank, 0), candidates.length - 1)]?.el || null;
+      }
+      if (!el) {
+        root.scrollTop = Math.min(anchor.y, Math.max(0, root.scrollHeight - root.clientHeight));
+        return;
+      }
+      const height = el.getBoundingClientRect().height;
+      root.scrollTop = elementTop(el) + (height > 0 ? anchor.fraction * height : 0);
+    }
+
+    async function settleZoomRestore(pending) {
+      // Match Printing's 1500 ms resource bound. Fonts and only the images in
+      // blocks through the reading anchor participate, never the tail of a
+      // long document. A timeout releases ownership rather than waiting on a
+      // missing image, font or WebContent process indefinitely.
+      const deadline = Date.now() + 1500;
+      const bounded = (promise) => Promise.race([
+        Promise.resolve(promise).catch(() => false),
+        new Promise((resolve) => setTimeout(resolve, Math.max(0, deadline - Date.now()))),
+      ]);
+      try {
+        await bounded((async () => {
+          await pending.document.fonts?.ready;
+          await whenImagesLoaded(Math.max(0, deadline - Date.now()), pending.anchor.el);
+        })());
+        if (!isCurrentZoomRestore(pending)) return;
+        // Resource events precede layout. Reading the target's rect forces
+        // WebKit to commit the completed image/font layout; no assumed delay.
+        pending.anchor.el?.getBoundingClientRect();
+        if (!isCurrentZoomRestore(pending)) return;
+        restoreViewportAnchor(pending.anchor);
+      } finally {
+        if (pendingZoomRestore === pending) pendingZoomRestore = null;
+      }
+    }
+
+    window.setZoom = (zoom) => {
+      // Capture and apply in this one JS turn, so the anchor belongs to the old
+      // text layout and can be restored against the new wrapping immediately.
+      const generation = ++zoomGeneration;
+      const anchor = scrollSync ? null : captureViewportAnchor();
       document.documentElement.style.setProperty("--zoom", String(zoom));
       if (scrollSync) {
         window.syncToLine(lastLine, lastFraction);
-      } else {
-        root.scrollTop = relative * root.scrollHeight;
+        return;
       }
+      restoreViewportAnchor(anchor);
+      const pending = { anchor, generation, renderGeneration, document, completion: null };
+      pendingZoomRestore = pending;
+      pending.completion = settleZoomRestore(pending);
+      // The page owns completion. Do not transfer an unresolved Promise to a
+      // native WebKit continuation, which may survive losing its WebContent.
+      pending.completion.catch(() => {});
     };
+
+    function isCurrentZoomRestore(pending) {
+      return pendingZoomRestore === pending
+        && pending.generation === zoomGeneration
+        && pending.renderGeneration === renderGeneration
+        && pending.document === document
+        && !scrollSync;
+    }
 
     // Tints the top-level block the Editor's caret is in. The class lives only in
     // this page; copies map back to Markdown, so it never reaches the clipboard.
@@ -92,6 +181,8 @@
     };
 
     window.setScrollSync = (on) => {
+      zoomGeneration += 1;
+      pendingZoomRestore = null;
       scrollSync = !!on;
     };
 
@@ -119,8 +210,16 @@
     };
 
     // Print waits for remote images so they don't print as empty boxes.
-    window.whenImagesLoaded = (timeoutMs) => {
-      const pending = Array.from(document.images).filter((img) => !img.complete);
+    // An optional block bounds the image wait to that block and the blocks
+    // above it. Without one, Printing keeps its document-wide behavior.
+    window.whenImagesLoaded = (timeoutMs, throughBlock) => {
+      const beforeTarget = (image) => {
+        if (throughBlock === undefined) return true;
+        if (!throughBlock) return false;
+        if (image === throughBlock || throughBlock.contains(image)) return true;
+        return (image.compareDocumentPosition(throughBlock) & Node.DOCUMENT_POSITION_FOLLOWING) !== 0;
+      };
+      const pending = Array.from(document.images).filter((img) => !img.complete && beforeTarget(img));
       if (!pending.length) return Promise.resolve(true);
       const loads = pending.map((img) => new Promise((resolve) => {
         img.addEventListener("load", resolve, { once: true });
@@ -208,6 +307,9 @@
     });
 
     function render(html, line, fraction) {
+      zoomGeneration += 1;
+      renderGeneration += 1;
+      pendingZoomRestore = null;
       if (line != null && line !== "") {
         lastLine = Number(line) || 1;
         lastFraction = fraction == null ? lastFraction : Number(fraction) || 0;
