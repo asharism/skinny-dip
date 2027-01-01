@@ -129,6 +129,7 @@ final class DriveExecutor {
     private let window: () -> NSWindow?
     private(set) var result = DriveResult()
     private var savedPasteboard: String??
+    private var malformedPasteboard: NSPasteboard?
     var onUpdate: ((DriveResult) -> Void)?
 
     init(window: @escaping () -> NSWindow?) {
@@ -150,6 +151,8 @@ final class DriveExecutor {
             onUpdate?(result)
         }
         restorePasteboard()
+        malformedPasteboard?.releaseGlobally()
+        malformedPasteboard = nil
         result.state = "done"
         onUpdate?(result)
     }
@@ -182,7 +185,7 @@ final class DriveExecutor {
             record.text = textView.string
             let range = textView.selectedRange()
             record.selection = [range.location, range.length]
-            record.selections = textView.selectedRanges.map { [$0.rangeValue.location, $0.rangeValue.length] }
+            record.selections = textView.multiSelections.map { [$0.range.location, $0.range.length] }
         }
     }
 
@@ -217,6 +220,15 @@ final class DriveExecutor {
             textView.multiExtras = locations.map { NSRange(location: $0, length: 0) }
         case "focusEditor":
             try focusEditor()
+        case "focusHelp":
+            let panel = NSPanel(
+                contentRect: NSRect(x: 0, y: 0, width: 360, height: 180),
+                styleMask: [.titled], backing: .buffered, defer: false
+            )
+            panel.title = "Command routing test"
+            NSApp.activate(ignoringOtherApps: true)
+            panel.makeKeyAndOrderFront(nil)
+            defer { panel.close() }
         case "focusPreview":
             let window = try editor().window
             NSApp.activate(ignoringOtherApps: true)
@@ -253,6 +265,9 @@ final class DriveExecutor {
             try focusEditor()
             guard let menu = step.menu, let item = step.item else { throw Failure("menu needs `menu` and `item`") }
             record.note = try performMenu(menu, item)
+        case "menuState":
+            guard let menu = step.menu, let item = step.item else { throw Failure("menuState needs `menu` and `item`") }
+            record.note = try menuState(menu, item)
         case "key":
             try focusEditor()
             guard let key = step.key else { throw Failure("key needs `key`") }
@@ -274,6 +289,22 @@ final class DriveExecutor {
             } else {
                 throw Failure("no responder handled \(name)")
             }
+        case "externalReplace":
+            let (_, textView) = try editor()
+            guard let source = step.text else { throw Failure("externalReplace needs `text`") }
+            guard let coordinator = textView.editorCoordinator else { throw Failure("editor binding is unavailable") }
+            // The same production path taken by Scratch restore/file reload,
+            // without using a shared filesystem or the user's real documents.
+            coordinator.replaceBindingFromOutside(source)
+        case "pasteMalformedArchive":
+            let textView = try editor().textView
+            let pasteboard = NSPasteboard(name: .init("SkinnyDipDrive.\(UUID().uuidString)"))
+            malformedPasteboard?.releaseGlobally()
+            malformedPasteboard = pasteboard
+            pasteboard.clearContents()
+            pasteboard.setData(Data([0, 159, 146, 150]), forType: .webArchive)
+            textView.pasteboard = pasteboard
+            textView.insertMarkdownFromPasteboard(plain: false)
         case "setPasteboard":
             guard let text = step.text else { throw Failure("setPasteboard needs `text`") }
             if savedPasteboard == nil { savedPasteboard = .some(NSPasteboard.general.string(forType: .string)) }
@@ -290,6 +321,19 @@ final class DriveExecutor {
         default:
             throw Failure("unknown step \(step.step)")
         }
+    }
+
+    private func menuState(_ menuTitle: String, _ itemTitle: String) throws -> String {
+        guard let main = NSApp.mainMenu else { throw Failure("no main menu") }
+        guard let top = main.items.first(where: { $0.title == menuTitle }), let submenu = top.submenu else {
+            throw Failure("no menu \(menuTitle); have \(main.items.map(\.title))")
+        }
+        submenu.delegate?.menuNeedsUpdate?(submenu)
+        submenu.update()
+        guard let item = submenu.items.first(where: { $0.title == itemTitle }) else {
+            throw Failure("no item \(itemTitle) in \(menuTitle); have \(submenu.items.map(\.title))")
+        }
+        return "\(itemTitle): \(item.isEnabled ? "enabled" : "disabled")"
     }
 
     private func performMenu(_ menuTitle: String, _ itemTitle: String) throws -> String {

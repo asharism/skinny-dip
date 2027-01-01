@@ -59,7 +59,16 @@ final class NativeEditorTextView: NSTextView, EditorResponder {
         // A URL over a selection links it (#94); paste plain never does.
         if !plain, let url = MarkdownEditing.linkURL(in: contents), perform({ MarkdownEditing.pasteLink($0, url: url) }) { return }
         let text = plain ? PasteAsMarkdown.plainText(for: contents) : PasteAsMarkdown.text(for: contents)
-        guard let text else { return }
+        guard let text else {
+            if pasteboard.canPasteFromPasteboard { PasteFailureStatus.post(documentID: documentID) }
+            return
+        }
+        // An empty conversion inserts nothing. Never replace a selection with
+        // nothing or collapse its additional carets as if that were a paste.
+        guard !text.isEmpty else {
+            if pasteboard.canPasteFromPasteboard { PasteFailureStatus.post(documentID: documentID) }
+            return
+        }
         // Multi-Selection (#121): one clipboard line per selection when the
         // counts match, else the whole clipboard at every selection.
         let selections = multiSanitizedSelections

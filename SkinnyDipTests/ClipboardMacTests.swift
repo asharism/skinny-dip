@@ -40,5 +40,84 @@ struct ClipboardMacTests {
 
         #expect(pasteboard.data(forType: .html) == nil)
     }
+    @Test func advertisedButUndecodablePasteLeavesTextUnchangedAndExplainsFailure() {
+        let item = NSPasteboardItem()
+        item.setData(Data([0, 159, 146, 150]), forType: .webArchive)
+        pasteboard.clearContents()
+        pasteboard.writeObjects([item])
+        defer { pasteboard.releaseGlobally() }
+        let harness = NativeEditorHarness(text: "unchanged")
+        defer { harness.teardown() }
+        harness.textView.pasteboard = pasteboard
+        var failures: [String] = []
+        let token = NotificationCenter.default.addObserver(forName: .skinnyDipPasteFailed, object: nil, queue: .main) { note in
+            if let message = note.userInfo?["message"] as? String,
+               note.object as? UUID == harness.coordinator.parent.documentID { failures.append(message) }
+        }
+        defer { NotificationCenter.default.removeObserver(token) }
+
+        // The menu still offers an advertised HTML conversion; conversion failing
+        // is a different state from there being nothing the app can paste at all.
+        harness.textView.selectAll(nil)
+        #expect(harness.textView.selectedRange().length == 9)
+        #expect(harness.textView.validateUserInterfaceItem(NSMenuItem(title: "Paste", action: #selector(NSTextView.paste(_:)), keyEquivalent: "v")))
+        harness.event { harness.textView.insertMarkdownFromPasteboard(plain: false) }
+
+        #expect(harness.textView.string == "unchanged")
+        #expect(harness.textView.selectedRange() == NSRange(location: 0, length: 9))
+        #expect(failures == [PasteFailureStatus.message])
+    }
+
+    @Test func unavailablePasteNeedsNoFailureFeedback() {
+        pasteboard.clearContents()
+        defer { pasteboard.releaseGlobally() }
+        let harness = NativeEditorHarness(text: "unchanged")
+        defer { harness.teardown() }
+        harness.textView.pasteboard = pasteboard
+        var failures: [String] = []
+        let token = NotificationCenter.default.addObserver(forName: .skinnyDipPasteFailed, object: nil, queue: .main) { note in
+            if let message = note.userInfo?["message"] as? String,
+               note.object as? UUID == harness.coordinator.parent.documentID { failures.append(message) }
+        }
+        defer { NotificationCenter.default.removeObserver(token) }
+        #expect(!pasteboard.canPasteFromPasteboard)
+        harness.textView.insertMarkdownFromPasteboard(plain: false)
+        #expect(harness.textView.string == "unchanged")
+        #expect(failures.isEmpty)
+    }
+
+    @Test func emptyConversionDoesNotEraseSelection() {
+        let item = NSPasteboardItem()
+        item.setData(Data(), forType: .html)
+        pasteboard.clearContents()
+        pasteboard.writeObjects([item])
+        defer { pasteboard.releaseGlobally() }
+        let harness = NativeEditorHarness(text: "keep me")
+        defer { harness.teardown() }
+        harness.textView.pasteboard = pasteboard
+        var failures: [String] = []
+        let token = NotificationCenter.default.addObserver(forName: .skinnyDipPasteFailed, object: nil, queue: .main) { note in
+            if let message = note.userInfo?["message"] as? String,
+               note.object as? UUID == harness.coordinator.parent.documentID { failures.append(message) }
+        }
+        defer { NotificationCenter.default.removeObserver(token) }
+        harness.textView.selectAll(nil)
+        harness.event { harness.textView.insertMarkdownFromPasteboard(plain: false) }
+        #expect(harness.textView.string == "keep me")
+        #expect(failures == [PasteFailureStatus.message])
+
+        pasteboard.clearContents()
+        pasteboard.setString("Plain from the Editor", forType: .string)
+        harness.event { harness.textView.paste(nil) }
+        #expect(harness.textView.string == "Plain from the Editor")
+        #expect(failures == [PasteFailureStatus.message])
+    }
+
+    @Test func rtfFallbackRetainsItsPlainText() {
+        pasteboard.clearContents()
+        pasteboard.setData(NSAttributedString(string: "Plain from rich text").rtf(from: NSRange(location: 0, length: 20), documentAttributes: [:])!, forType: .rtf)
+        defer { pasteboard.releaseGlobally() }
+        #expect(pasteboard.pasteContents.plainText == "Plain from rich text")
+    }
 }
 #endif
