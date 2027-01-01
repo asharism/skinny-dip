@@ -214,6 +214,13 @@ struct ClipboardMacTests {
         CopyCommands.write(.html, source: source, clipboard: clipboard)
         #expect(clipboard.plainText == "<p>Safe</p>", "A pending insertion preserves the live native selection")
     }
+
+    @Test func rtfFallbackRetainsItsPlainText() {
+        pasteboard.clearContents()
+        pasteboard.setData(NSAttributedString(string: "Plain from rich text").rtf(from: NSRange(location: 0, length: 20), documentAttributes: [:])!, forType: .rtf)
+        defer { pasteboard.releaseGlobally() }
+        #expect(pasteboard.pasteContents.plainText == "Plain from rich text")
+    }
 }
 
 private final class RecordingClipboard: Clipboard {
