@@ -94,6 +94,97 @@ struct PreviewPrintTests {
         return try #require(PDFDocument(data: data))
     }
 
+    @Test func navigationWithoutDelegateCompletionTimesOut() async throws {
+        let printer = PreviewPrinter(pageWidth: 540, startNavigation: { _, _, _ in })
+        await #expect(throws: PreviewPrinter.Failure.readinessTimeout.self) {
+            try await printer.load(html: PreviewHTML.render("Body"), readinessTimeout: 0.05)
+        }
+        // A late completion cannot resume the already completed continuation.
+        printer.finishLoading()
+    }
+
+    @Test func renderingWithoutCompletionTimesOut() async throws {
+        let printer = PreviewPrinter(pageWidth: 540, startNavigation: { webView, _, _ in
+            webView.navigationDelegate?.webView?(webView, didFinish: nil)
+        })
+        printer.renderPreview = { _ in try await Task.never() }
+        await #expect(throws: PreviewPrinter.Failure.readinessTimeout.self) {
+            try await printer.load(html: PreviewHTML.render("Body"), readinessTimeout: 0.05)
+        }
+    }
+
+    @Test func readinessContinuesWithinDeadline() async throws {
+        let printer = PreviewPrinter(pageWidth: 540)
+        try await printer.load(html: PreviewHTML.render("Body"), readinessTimeout: 1)
+        let body = try await printer.webView.evaluateJavaScript("document.getElementById('content').textContent") as? String
+        #expect(body == "Body")
+    }
+
+    @Test func readinessTimeoutRecoversForTheNextAttempt() async throws {
+        let responds = PrintPreparationContinuation()
+        let printer = PreviewPrinter(pageWidth: 540, startNavigation: { webView, page, access in
+            if responds.completed {
+                webView.loadFileURL(page, allowingReadAccessTo: access)
+            }
+        })
+        await #expect(throws: PreviewPrinter.Failure.readinessTimeout.self) {
+            try await printer.load(html: PreviewHTML.render("Body"), readinessTimeout: 0.01)
+        }
+        responds.markCompleted()
+        try await printer.load(html: PreviewHTML.render("Body"), readinessTimeout: 1)
+        let body = try await printer.webView.evaluateJavaScript("document.getElementById('content').textContent") as? String
+        #expect(body == "Body")
+    }
+
+    @Test func duplicatePrintForOneWindowIsIgnored() async throws {
+        let window = NSWindow()
+        let ready = PrintPreparationContinuation()
+        let finish = PrintPreparationContinuation()
+        defer {
+            PreviewPrinter.performPrint = PreviewPrinter.runPrint
+            PreviewPrinter.cancelActivePrints()
+        }
+        var loadCount = 0
+        PreviewPrinter.performPrint = { printer, _, _, _ in
+            loadCount += 1
+            ready.resume()
+            await finish.wait()
+            printer.completePrint()
+        }
+        let first = Task { PreviewPrinter.print(markdown: "First", title: "", window: window) }
+        await ready.wait()
+        PreviewPrinter.print(markdown: "Second", title: "", window: window)
+        #expect(loadCount == 1)
+        finish.resume()
+        await first.value
+        for _ in 0..<100 {
+            if PreviewPrinter.performPrintIsUnclaimed(for: window) { break }
+            try await Task.sleep(for: .milliseconds(1))
+        }
+        #expect(PreviewPrinter.performPrintIsUnclaimed(for: window))
+    }
+
+    @Test func differentWindowsCanPrintIndependently() async throws {
+        defer {
+            PreviewPrinter.performPrint = PreviewPrinter.runPrint
+            PreviewPrinter.cancelActivePrints()
+        }
+        PreviewPrinter.performPrint = { _, _, _, _ in }
+        let first = Task { PreviewPrinter.print(markdown: "First", title: "", window: NSWindow()) }
+        let second = Task { PreviewPrinter.print(markdown: "Second", title: "", window: NSWindow()) }
+        await first.value
+        await second.value
+        #expect(PreviewPrinter.hasActivePrints)
+        PreviewPrinter.cancelActivePrints()
+        #expect(!PreviewPrinter.hasActivePrints)
+    }
+
+    @Test func readinessFailureHasConciseRetryMessage() {
+        let error = PreviewPrinter.printFailure().localizedDescription
+        #expect(error == "Couldn’t Print")
+        #expect(PreviewPrinter.printFailure().localizedRecoverySuggestion == "The Preview didn’t finish loading. Please try again.")
+    }
+
     @Test func printDoesNotWaitForeverOnImages() async throws {
         let printer = PreviewPrinter(pageWidth: 540)
         let start = Date()
@@ -111,6 +202,26 @@ struct PreviewPrintTests {
         #expect(print.keyEquivalent == "p")
         #expect(print.keyEquivalentModifierMask == .command)
         #expect(fileMenu.items.contains { $0.title == "Page Setup…" })
+    }
+}
+
+@MainActor private final class PrintPreparationContinuation {
+    private var continuation: CheckedContinuation<Void, Never>?
+    private(set) var completed = false
+    func markCompleted() { completed = true }
+    func wait() async {
+        guard !completed else { return }
+        await withCheckedContinuation { continuation = $0 }
+    }
+    func resume() {
+        continuation?.resume()
+        continuation = nil
+        completed = true
+    }
+}
+extension Task where Success == Never, Failure == Never {
+    static func never() async throws {
+        try await sleep(nanoseconds: .max)
     }
 }
 

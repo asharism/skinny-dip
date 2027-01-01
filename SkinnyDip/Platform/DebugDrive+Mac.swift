@@ -285,11 +285,48 @@ final class DriveExecutor {
             guard let path = step.path else { throw Failure("snapshot needs `path`") }
             await DebugSnapshot.capture(to: URL(fileURLWithPath: path))
             guard FileManager.default.fileExists(atPath: path) else { throw Failure("no snapshot written to \(path)") }
+        case "simulatePrintFailure":
+            PreviewPrinter.performPrint = { _, _, _, _ in
+                throw PreviewPrinter.Failure.readinessTimeout
+            }
+        case "printDocument":
+            // Drive a particular document Window for feedback validation without
+            // requiring a real key-equivalent event. Shortcut routing has its own test.
+            let (window, editor) = try editor()
+            PreviewPrinter.print(markdown: editor.string, title: window.title, window: window)
+        case "simulatePrintPreparationFailure":
+            PreviewPrinter.performPrint = { _, _, _, _ in
+                throw NSError(domain: NSCocoaErrorDomain, code: NSUserCancelledError)
+            }
+        case "restorePrint":
+            PreviewPrinter.performPrint = PreviewPrinter.runPrint
+        case "readSheets":
+            let window = try editor().window
+            func labels(in view: NSView) -> [String] {
+                ([(view as? NSTextField)?.stringValue] + view.subviews.flatMap(labels(in:))).compactMap { $0 }.filter { !$0.isEmpty }
+            }
+            let context = "document key=\(window.isKeyWindow); app key=\(NSApp.keyWindow?.windowNumber ?? -1); main=\(NSApp.mainWindow?.windowNumber ?? -1); document=\(window.windowNumber)"
+            let descriptions = (window.attachedSheet.map { [$0] } ?? window.sheets).map { "\(type(of: $0)): \(labels(in: $0.contentView ?? NSView()))" }
+            record.note = "\(context); \(descriptions.joined(separator: " | "))"
+        case "clickSheetButton":
+            let window = try editor().window
+            guard let sheet = window.attachedSheet ?? window.sheets.first,
+                  let button = sheet.contentView.flatMap(Self.findButton(in:)) else {
+                throw Failure("no Print feedback button")
+            }
+            record.note = button.title
+            button.performClick(nil)
         case "dumpText":
             break
         default:
             throw Failure("unknown step \(step.step)")
         }
+    }
+
+    private static func findButton(in view: NSView) -> NSButton? {
+        if let button = view as? NSButton { return button }
+        for child in view.subviews { if let found = findButton(in: child) { return found } }
+        return nil
     }
 
     private func performMenu(_ menuTitle: String, _ itemTitle: String) throws -> String {

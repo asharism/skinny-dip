@@ -9,24 +9,34 @@ import WebKit
 /// matter; `theme.css` gives the page its paper style under `@media print`.
 @MainActor
 final class PreviewPrinter: NSObject, WKNavigationDelegate, WKUIDelegate {
-    enum Failure: Error { case missingPage }
+    enum Failure: Error { case missingPage, readinessTimeout, cancelled }
 
-    /// How long Print waits for remote images before printing what it has.
+    /// Readiness covers navigation and rendering, including remote images.
+    static let readinessTimeout: TimeInterval = 15
     static let imageTimeout: TimeInterval = 3
 
-    /// Printers in flight; each removes itself when its print panel closes.
+    /// One in-flight request per document Window. The printer owns itself here until
+    /// its panel closes (or loading fails), so Print cannot deallocate its web view.
     private static var active: [ObjectIdentifier: PreviewPrinter] = [:]
+    static var performPrint: (PreviewPrinter, String, String, NSWindow) async throws -> Void = runPrint
 
     let webView: WKWebView
-    /// Header text on every printed page (the Tab title).
     var title = ""
-    private var loaded: CheckedContinuation<Void, Error>?
+    private weak var ownerWindow: NSWindow?
+    private var navigationContinuation: CheckedContinuation<Void, Error>?
+    private let startNavigation: (WKWebView, URL, URL) -> Void
+    /// Injected only by deterministic readiness tests; normal printing calls the
+    /// live page directly, without keeping another reference to this printer.
+    var renderPreview: ((String) async throws -> Void)?
 
-    init(pageWidth: CGFloat) {
+    init(pageWidth: CGFloat, startNavigation: ((WKWebView, URL, URL) -> Void)? = nil) {
         webView = WKWebView(
             frame: NSRect(x: 0, y: 0, width: max(pageWidth, 320), height: 800),
             configuration: WKWebViewConfiguration()
         )
+        self.startNavigation = startNavigation ?? { webView, page, access in
+            webView.loadFileURL(page, allowingReadAccessTo: access)
+        }
         super.init()
         webView.navigationDelegate = self
         webView.uiDelegate = self
@@ -44,43 +54,170 @@ final class PreviewPrinter: NSObject, WKNavigationDelegate, WKUIDelegate {
         return info
     }
 
-    /// Prints the whole document through the system print panel, as a sheet on `window`.
-    static func print(markdown: String, options: RenderOptions, title: String, window: NSWindow) {
+    /// Prints through one window-scoped session. Duplicate ⌘P requests while loading
+    /// or while the panel is open are intentional no-ops, not another system sheet.
+    static func print(markdown: String, options: RenderOptions = .default, title: String, window: NSWindow) {
+        let key = ObjectIdentifier(window)
+        guard active[key] == nil else { return }
         let info = printInfo()
         let printer = PreviewPrinter(pageWidth: info.imageablePageBounds.width)
-        active[ObjectIdentifier(printer)] = printer
+        printer.ownerWindow = window
+        active[key] = printer
         let html = PreviewHTML.render(markdown, options: options)
         Task { @MainActor in
             do {
-                try await printer.load(html: html)
+                guard printer.ownerWindow === window else { throw Failure.cancelled }
+                try await performPrint(printer, html, title, window)
+            } catch is CancellationError {
+                if active[key] === printer { active[key] = nil }
             } catch {
-                active[ObjectIdentifier(printer)] = nil
-                NSSound.beep()
-                return
+                if active[key] === printer { active[key] = nil }
+                if printer.ownerWindow === window {
+                    presentPrintFailure(on: window)
+                }
             }
-            let operation = printer.operation(printInfo: info, title: title)
-            operation.runModal(
-                for: window,
-                delegate: printer,
-                didRun: #selector(PreviewPrinter.printOperationDidRun(_:success:contextInfo:)),
-                contextInfo: nil
-            )
         }
     }
 
-    /// Loads `preview.html`, renders `html` without scroll sync, and waits for images.
-    func load(html: String, imageTimeout: TimeInterval = PreviewPrinter.imageTimeout) async throws {
+    static func runPrint(printer: PreviewPrinter, html: String, title: String, window: NSWindow) async throws {
+        try await printer.load(html: html)
+        let operation = printer.operation(printInfo: printInfo(), title: title)
+        // Retain the operation until AppKit has delivered its completion callback.
+        // `runModal` does not itself keep a Swift printed operation alive.
+        printer.operation = operation
+        operation.runModal(
+            for: window,
+            delegate: printer,
+            didRun: #selector(PreviewPrinter.printOperationDidRun(_:success:contextInfo:)),
+            contextInfo: nil
+        )
+    }
+
+    static func printFailure() -> NSError {
+        NSError(
+            domain: "Skinny.Print", code: 1,
+            userInfo: [
+                NSLocalizedDescriptionKey: "Couldn’t Print",
+                NSLocalizedRecoverySuggestionErrorKey: "The Preview didn’t finish loading. Please try again.",
+            ]
+        )
+    }
+
+    private static func presentPrintFailure(on window: NSWindow) {
+        NSAlert(error: printFailure()).beginSheetModal(for: window)
+    }
+
+    static var hasActivePrints: Bool { !active.isEmpty }
+    static func performPrintIsUnclaimed(for window: NSWindow) -> Bool { active[ObjectIdentifier(window)] == nil }
+    static func cancelActivePrints() {
+        let pending = active.values
+        active.removeAll()
+        for printer in pending { printer.failLoading(with: CancellationError()) }
+    }
+
+    /// Waits at most one bounded interval for navigation and rendering together.
+    func load(
+        html: String,
+        imageTimeout: TimeInterval = PreviewPrinter.imageTimeout,
+        readinessTimeout: TimeInterval = PreviewPrinter.readinessTimeout
+    ) async throws {
         guard let page = WebBundleResources.page(named: "preview.html") else { throw Failure.missingPage }
         let access = WebBundleResources.readAccessRoot() ?? page.deletingLastPathComponent()
-        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-            loaded = continuation
-            webView.loadFileURL(page, allowingReadAccessTo: access)
+        let loadTask = Task { @MainActor [weak self] in
+            guard let self else { throw CancellationError() }
+            try await self.waitForNavigation(page, access: access)
+            // Some WebKit versions don't propagate cancellation to pending async
+            // JavaScript. The race below discards its result after the deadline.
+            if let renderPreview {
+                try await renderPreview(html)
+            } else {
+                _ = try await self.webView.callAsyncJavaScript(
+                    "setScrollSync(false); render(html);",
+                    arguments: ["html": html], contentWorld: .page
+                )
+            }
+            _ = try await self.webView.callAsyncJavaScript(
+                "return await whenImagesLoaded(ms);",
+                arguments: ["ms": imageTimeout * 1000], contentWorld: .page
+            )
         }
-        _ = try await webView.callAsyncJavaScript(
-            "setScrollSync(false); render(html); return await whenImagesLoaded(ms);",
-            arguments: ["html": html, "ms": imageTimeout * 1000],
-            contentWorld: .page
-        )
+        let race = ReadyRace()
+        let timeoutTask = Task {
+            try? await Task.sleep(for: .seconds(readinessTimeout))
+            if Task.isCancelled { return }
+            await race.finish(with: .failure(Failure.readinessTimeout))
+        }
+        defer {
+            loadTask.cancel()
+            timeoutTask.cancel()
+        }
+        do {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                Task { await race.install(continuation) }
+                Task {
+                    do {
+                        try await loadTask.value
+                        await race.finish(with: .success(()))
+                    } catch {
+                        await race.finish(with: .failure(error))
+                    }
+                }
+                // Check only in this operation closure: a later parent-task
+                // cancellation means the current Print was intentionally dismissed.
+                if Task.isCancelled {
+                    Task { await race.finish(with: .failure(CancellationError())) }
+                }
+            }
+        } catch {
+            if ownerWindow == nil, Self.active.values.contains(where: { $0 === self }) { throw Failure.cancelled }
+            throw error
+        }
+    }
+
+    private actor ReadyRace {
+        private var continuation: CheckedContinuation<Void, Error>?
+        private var result: Result<Void, Error>?
+
+        func install(_ continuation: CheckedContinuation<Void, Error>) {
+            guard self.continuation == nil else { return continuation.resume(throwing: Failure.cancelled) }
+            // Keep a delivered result recorded: it is the once-only winner,
+            // including when preparation finishes before this installation.
+            guard let result else { return self.continuation = continuation }
+            continuation.resume(with: result)
+        }
+
+        func finish(with result: Result<Void, Error>) {
+            guard self.result == nil else { return }
+            self.result = result
+            if let continuation {
+                self.continuation = nil
+                continuation.resume(with: result)
+            }
+        }
+    }
+
+    private func waitForNavigation(_ page: URL, access: URL) async throws {
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                guard navigationContinuation == nil else { return continuation.resume(throwing: Failure.cancelled) }
+                navigationContinuation = continuation
+                startNavigation(webView, page, access)
+            }
+        } onCancel: {
+            Task { @MainActor [weak self] in self?.failLoading(with: CancellationError()) }
+        }
+    }
+
+    func finishLoading() {
+        guard let continuation = navigationContinuation else { return }
+        navigationContinuation = nil
+        continuation.resume()
+    }
+
+    func failLoading(with error: Error) {
+        guard let continuation = navigationContinuation else { return }
+        navigationContinuation = nil
+        continuation.resume(throwing: error)
     }
 
     func operation(printInfo: NSPrintInfo, title: String) -> NSPrintOperation {
@@ -95,14 +232,21 @@ final class PreviewPrinter: NSObject, WKNavigationDelegate, WKUIDelegate {
         return operation
     }
 
+    private var operation: NSPrintOperation?
+
     /// AppKit can finish the operation on its own print thread, not main.
     @objc nonisolated private func printOperationDidRun(
         _ operation: NSPrintOperation,
         success: Bool,
         contextInfo: UnsafeMutableRawPointer?
     ) {
-        let key = ObjectIdentifier(self)
-        Task { @MainActor in Self.active[key] = nil }
+        Task { @MainActor in self.completePrint() }
+    }
+
+    func completePrint() {
+        operation = nil
+        guard let key = ownerWindow.map(ObjectIdentifier.init), Self.active[key] === self else { return }
+        Self.active[key] = nil
     }
 
     // MARK: Header and footer
@@ -158,18 +302,19 @@ final class PreviewPrinter: NSObject, WKNavigationDelegate, WKUIDelegate {
     }
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
-        loaded?.resume()
-        loaded = nil
+        finishLoading()
     }
 
     func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
-        loaded?.resume(throwing: error)
-        loaded = nil
+        failLoading(with: error)
     }
 
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
-        loaded?.resume(throwing: error)
-        loaded = nil
+        failLoading(with: error)
+    }
+
+    func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        failLoading(with: Failure.cancelled)
     }
 }
 /// The "Print header and footer" checkbox in the print panel; WKWebView's

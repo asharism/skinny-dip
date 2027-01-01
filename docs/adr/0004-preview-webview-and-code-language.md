@@ -9,3 +9,7 @@ Fenced code blocks render as plain `<pre><code>` in Bare HTML (ADR-0001), so hig
 - Two WebKit content processes on Mac until a later optimization proves a shared process is worth the coupling.
 - Preview syntax highlighting is cosmetic; paste fidelity stays unchanged.
 - `preview.html` calls `render(html)` to swap body HTML and re-run highlight.js while preserving scroll position.
+
+## Printing
+
+Printing stays in the same known-to-WebKit page, in an off-screen web view so the live Preview's Theme and Zoom cannot affect paper output. Navigation, rendering, and remote images share a 15-second readiness deadline; a missing delegate callback, WebKit process termination, or unfinished render shows a retryable **Couldn’t Print** error. One in-flight request per document Window owns its off-screen `WKWebView` and `NSPrintOperation` until completion. A second ⌘P is a no-op rather than another unfinished load or Print panel. A remote image never blocks beyond that readiness deadline.
