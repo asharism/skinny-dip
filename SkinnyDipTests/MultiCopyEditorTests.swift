@@ -130,5 +130,67 @@ struct MultiCopyEditorTests {
         harness.event { textView.insertMarkdownFromPasteboard(plain: false) }
         #expect(textView.string == "cat one cat")
     }
+    @Test func multiRichCopyReportsOriginalLinesWithExactClipboardBytes() throws {
+        let source = "plain\nplain\n![First](one.png) and [link](ftp://example.com)"
+        let pasteboard = makePasteboard()
+        defer { pasteboard.releaseGlobally() }
+        let id = UUID()
+        let harness = NativeEditorHarness(text: source, documentID: id)
+        defer { harness.teardown() }
+        let textView = try harness.focus()
+        textView.pasteboard = pasteboard
+        let ns = source as NSString
+        let first = ns.range(of: "![First](one.png)")
+        let second = ns.range(of: "[link](ftp://example.com)")
+        textView.setSelectedRanges([NSValue(range: first), NSValue(range: second)], affinity: .downstream, stillSelecting: false)
+        var event: CopyFeedbackEvent?
+        let observer = NotificationCenter.default.addObserver(forName: .skinnyDipDidCopy, object: nil, queue: nil) {
+            event = $0.userInfo?["documentID"] as? String == id.uuidString
+                ? CopyFeedbackEvent(
+                    kind: .richText,
+                    confirmation: "Copied rich text",
+                    omissions: $0.userInfo?["omissions"] as? [CopyOmission] ?? []
+                )
+                : nil
+        }
+        defer { NotificationCenter.default.removeObserver(observer) }
+        harness.event { textView.skinnyDipCopyRichText(nil) }
+        #expect(event?.omissions == [
+            CopyOmission(kind: .localImage, sourceLine: 3),
+            CopyOmission(kind: .unsupportedLink, sourceLine: 3),
+        ])
+        let joined = "![First](one.png)\n[link](ftp://example.com)"
+        #expect(pasteboard.string(forType: .string) == joined)
+        #expect(pasteboard.string(forType: .html) == CopyAsRichText.payload(forJoined: joined, in: source).html)
+    }
+
+    @Test func multiHTMLCopyCarriesTheSameOriginalLineReport() throws {
+        let source = "plain\nplain\n![First](one.png) and [link](ftp://example.com)"
+        let id = UUID()
+        let harness = NativeEditorHarness(text: source, documentID: id)
+        defer { harness.teardown() }
+        let textView = try harness.focus()
+        let ns = source as NSString
+        textView.setSelectedRanges([
+            NSValue(range: ns.range(of: "![First](one.png)")),
+            NSValue(range: ns.range(of: "[link](ftp://example.com)")),
+        ], affinity: .downstream, stillSelecting: false)
+        var omissions: [CopyOmission]?
+        let observer = NotificationCenter.default.addObserver(forName: .skinnyDipDidCopy, object: nil, queue: nil) { note in
+            guard note.userInfo?["documentID"] as? String == id.uuidString,
+                  note.userInfo?["kind"] as? String == "html" else { return }
+            omissions = note.userInfo?["omissions"] as? [CopyOmission]
+        }
+        defer { NotificationCenter.default.removeObserver(observer) }
+        let pasteboard = makePasteboard()
+        defer { pasteboard.releaseGlobally() }
+        textView.pasteboard = pasteboard
+        harness.event { textView.skinnyDipCopyHTML(nil) }
+        #expect(omissions == [CopyOmission(kind: .localImage, sourceLine: 3), CopyOmission(kind: .unsupportedLink, sourceLine: 3)])
+        #expect(pasteboard.string(forType: .html) == nil)
+        #expect(pasteboard.string(forType: .string) == CopyAsHTML.text(
+            forJoined: "![First](one.png)\n[link](ftp://example.com)", in: source
+        ))
+    }
 }
 #endif

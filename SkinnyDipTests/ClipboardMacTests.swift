@@ -1,6 +1,7 @@
 #if os(macOS)
 import AppKit
 import Testing
+import WebKit
 import MarkdownCore
 @testable import SkinnyDip
 
@@ -9,6 +10,23 @@ import MarkdownCore
 @MainActor
 struct ClipboardMacTests {
     private let pasteboard = NSPasteboard(name: .init("SkinnyDipTests.\(UUID().uuidString)"))
+
+    @Test func previewCopyCommitsAndUsesTheCurrentMarkdown() async throws {
+        let preview = PreviewWebView(frame: .zero, configuration: WKWebViewConfiguration())
+        preview.markdown = "![Old](image.png)"
+        var current = "[Safe](https://example.com)"
+        var prepareCount = 0
+        preview.prepareCopy = { prepareCount += 1; return current }
+        preview.pasteboard = pasteboard
+        defer { pasteboard.releaseGlobally() }
+
+        await preview.copySelection(.richText).value
+        #expect(prepareCount == 1)
+        #expect(pasteboard.string(forType: .string) == current)
+        let html = try #require(pasteboard.string(forType: .html))
+        #expect(html.contains("<a href=\"https://example.com\">Safe</a>"))
+        #expect(!html.contains("alt=\"Old\""))
+    }
 
     @Test func richTextWritesHTMLAndMarkdownButNoRTF() throws {
         let payload = CopyAsRichText.payload(for: "# Notes\n\n- [x] done ☑\n")

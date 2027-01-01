@@ -60,6 +60,22 @@ enum DebugSnapshot {
                 ? NSRect(x: frame.minX, y: bounds.height - frame.maxY, width: frame.width, height: frame.height)
                 : frame
             shot.draw(in: flipped, from: .zero, operation: .sourceOver, fraction: 1)
+            // WKWebView.takeSnapshot is the webpage, not its AppKit children.
+            // Composite the Preview's native omission Card back over that page.
+            if let host = (webView as? PreviewWebView)?.copyNoticeHostForSnapshot,
+               !host.isHiddenOrHasHiddenAncestor, host.bounds.width > 1, host.bounds.height > 1,
+               let hostRep = host.bitmapImageRepForCachingDisplay(in: host.bounds) {
+                host.layoutSubtreeIfNeeded()
+                host.cacheDisplay(in: host.bounds, to: hostRep)
+                let hostFrame = host.convert(host.bounds, to: root)
+                let hostRect = root.isFlipped
+                    ? NSRect(x: hostFrame.minX, y: bounds.height - hostFrame.maxY,
+                             width: hostFrame.width, height: hostFrame.height)
+                    : hostFrame
+                let hostImage = NSImage(size: host.bounds.size)
+                hostImage.addRepresentation(hostRep)
+                hostImage.draw(in: hostRect, from: .zero, operation: .sourceOver, fraction: 1)
+            }
             image.unlockFocus()
         }
         guard let tiff = image.tiffRepresentation,

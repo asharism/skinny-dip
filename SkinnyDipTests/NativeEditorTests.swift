@@ -30,6 +30,20 @@ struct NativeEditorTests {
         #expect(harness.textView.string == "Hello world")
     }
 
+    @Test func previewCopyCanFlushTheSameEditorBeforeReadingSource() {
+        let harness = NativeEditorHarness(text: "")
+        defer { harness.teardown() }
+        harness.event {
+            harness.textView.insertText("![local](image.png)", replacementRange: harness.textView.selectedRange())
+        }
+        #expect(harness.model.text == "")
+        #expect(harness.controller.nativeTextView === harness.textView)
+        harness.event {
+            #expect(harness.controller.preparedSource(fallback: harness.model.text) == "![local](image.png)")
+        }
+        #expect(harness.model.text == "![local](image.png)")
+    }
+
     /// Restore/reload keeps affinity at each old offset. Extra carets are not
     /// in AppKit's selectedRanges, but are still part of the user's selection.
     @Test func externalReplacementKeepsSelectionStructure() {
@@ -993,12 +1007,14 @@ final class NativeEditorHarness {
     let controller = EditorController()
     var themeVars: [String: String]
     private(set) var coordinator: NativeEditorView.Coordinator!
+    let documentID: UUID
     private(set) var scrollView: NSScrollView?
     private(set) var textView: NativeEditorTextView!
     private var window: NSWindow?
     var hostWindow: NSWindow { window! }
 
-    init(text: String) {
+    init(text: String, documentID: UUID = UUID()) {
+        self.documentID = documentID
         model = NativeEditorModel(text: text)
         var vars = ThemeStore().resolved(mode: ThemeSelection.matchSystem, fixed: ThemeSelection.defaultLight, light: ThemeSelection.defaultLight, dark: ThemeSelection.defaultDark, systemIsDark: false).cssVariables()
         vars["--editor-font-size"] = "13.0px"
@@ -1041,7 +1057,7 @@ final class NativeEditorHarness {
             canUndo: Binding(get: { model.canUndo }, set: { model.canUndo = $0 }),
             canRedo: Binding(get: { model.canRedo }, set: { model.canRedo = $0 }),
             hasEditorSelection: Binding(get: { model.hasEditorSelection }, set: { model.hasEditorSelection = $0 }),
-            documentID: UUID(),
+            documentID: documentID,
             themeVars: themeVars,
             controller: controller,
             showsLineNumbers: model.showsLineNumbers

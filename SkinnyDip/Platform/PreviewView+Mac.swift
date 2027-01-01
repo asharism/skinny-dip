@@ -19,6 +19,13 @@ struct PreviewView: NSViewRepresentable {
     var highlightLine: Int? = nil
     /// Nil while the Preview doesn't have focus, otherwise whether it has a selection.
     var onCopyStateChange: ((Bool?) -> Void)? = nil
+    /// Commits a pending Editor edit, then returns its current Markdown binding.
+    /// Every Preview copy route shares this, not only the Copy Split button.
+    var prepareCopy: (() -> String)? = nil
+    /// Native hosting inside WebKit keeps this overlay ahead in hit-test order.
+    var copyNotice: AnyView? = nil
+    /// Which copy kinds may present here changes when the Preview is hidden.
+    var copyReceivers: Set<String> = ["Preview"]
 
     func makeCoordinator() -> Coordinator {
         Coordinator()
@@ -55,6 +62,9 @@ struct PreviewView: NSViewRepresentable {
     func updateNSView(_ webView: PreviewWebView, context: Context) {
         webView.markdown = markdown
         webView.documentID = documentID
+        webView.prepareCopy = prepareCopy
+        webView.copyReceivers = copyReceivers
+        webView.copyNotice = copyNotice
         webView.onCopyStateChange = onCopyStateChange
         context.coordinator.parentHTML = html
         context.coordinator.themeVars = themeVars
@@ -209,6 +219,16 @@ struct PreviewView: NSViewRepresentable {
 /// touches (`PreviewSelection`). ⌘C copies that Markdown as plain text and does
 /// nothing with no selection; ⌘⇧C copies it as rich text and ⌥⌘C as HTML, both
 /// falling back to the whole document when nothing is selected.
+/// SwiftUI disclosure changes this native host's intrinsic size. Propagate that
+/// invalidation to its containing WKWebView before placing the floating Card.
+@MainActor
+private final class PreviewOmissionHost: NSHostingView<AnyView> {
+    override func invalidateIntrinsicContentSize() {
+        super.invalidateIntrinsicContentSize()
+        superview?.needsLayout = true
+    }
+}
+
 final class PreviewWebView: WKWebView {
     override var isOpaque: Bool { false }
 
@@ -226,6 +246,55 @@ final class PreviewWebView: WKWebView {
     /// Nil while the Preview doesn't have focus, otherwise whether the page has a
     /// selection. Feeds the Edit menu's Copy state.
     var onCopyStateChange: ((Bool?) -> Void)?
+    var prepareCopy: (() -> String)?
+    var copyReceivers: Set<String> = ["Preview"] { didSet { syncCopyNotice() } }
+    var copyNotice: AnyView? { didSet { syncCopyNotice() } }
+    private var copyNoticeHost: PreviewOmissionHost?
+
+#if DEBUG
+    /// Debug snapshots composite webpages separately from native children.
+    var copyNoticeHostForSnapshot: NSView? { copyNoticeHost }
+#endif
+
+    private func syncCopyNotice() {
+        if copyReceivers.contains("Preview"), let copyNotice {
+            if copyNoticeHost == nil {
+                let host = PreviewOmissionHost(rootView: copyNotice)
+                host.wantsLayer = true
+                addSubview(host)
+                copyNoticeHost = host
+            }
+            // The same native hosting view retains button and disclosure identity.
+            copyNoticeHost?.rootView = copyNotice
+        } else {
+            copyNoticeHost?.removeFromSuperview()
+            copyNoticeHost = nil
+        }
+        needsLayout = true
+    }
+
+    override func layout() {
+        super.layout()
+        guard let host = copyNoticeHost else { return }
+        // Only the visible Preview contributes a receiver. Hidden Preview
+        // controls must not steal Editor clicks or accessibility navigation.
+        host.isHidden = bounds.width < 1 || bounds.height < 1
+        guard !host.isHidden else { return }
+        let size = host.fittingSize
+        host.frame = NSRect(
+            x: bounds.maxX - size.width - 8,
+            y: bounds.maxY - size.height - 8,
+            width: size.width,
+            height: size.height
+        )
+        // AppKit orders genuine native subviews during hit testing. CALayer/SwiftUI
+        // zIndex alone cannot move a control ahead of WKWebView in that traversal.
+        if host.superview === self, subviews.last !== host {
+            host.removeFromSuperviewWithoutNeedingDisplay()
+            addSubview(host, positioned: .above, relativeTo: nil)
+        }
+    }
+
     private var pageHasSelection = false
 
     /// The Preview in the key window that has keyboard focus, if any.
@@ -316,8 +385,12 @@ final class PreviewWebView: WKWebView {
     /// captured now, so a render landing in between can't change what is copied.
     @discardableResult
     func copySelection(_ command: CopyCommand) -> Task<Void, Never> {
-        let markdown = markdown, documentID = documentID, pasteboard = pasteboard
+        let documentID = documentID, pasteboard = pasteboard
         return Task { @MainActor in
+            // This covers Preview menu/keyboard responders as well as the header.
+            // A binding update must never let a delayed Editor edit clear the new
+            // copy result or make the HTML describe different Markdown.
+            let markdown = self.prepareCopy?() ?? markdown
             let selection = await selectedSourceRange(in: markdown)
             CopyWriter.write(
                 command,

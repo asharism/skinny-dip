@@ -20,6 +20,7 @@ struct ContentView: View {
     @State private var canPasteFromPasteboard = NSPasteboard.general.canPasteFromPasteboard
     @StateObject private var previewState = DocumentPreviewState()
     @StateObject private var editor = EditorController()
+    @StateObject private var copyStatus: EditorOnlyCopyStatusModel
     @StateObject private var tabs = WindowTabModel()
     private var window: NSWindow? { windowAnchor.window }
     @State private var zoomed: CardKind?
@@ -78,6 +79,16 @@ struct ContentView: View {
 
     private var documentID: UUID { document.scratchID ?? localID }
 
+    init(document: Binding<MarkdownDocument>, fileURL: URL? = nil) {
+        _document = document
+        self.fileURL = fileURL
+        let initialID = document.wrappedValue.scratchID ?? UUID()
+        _localID = State(initialValue: initialID)
+        _copyStatus = StateObject(wrappedValue: EditorOnlyCopyStatusModel(documentID: {
+            document.wrappedValue.scratchID ?? initialID
+        }, acceptsHTML: true))
+    }
+
     private var stacked: Bool { paneOrientation == "stacked" }
 
     private var themeVars: [String: String] {
@@ -109,11 +120,12 @@ struct ContentView: View {
                 .padding(.bottom, metrics.cardPadding)
                 .padding(.top, metrics.cardPaddingTop)
             }
-            .overlay(alignment: .bottom) {
+            .overlay(alignment: .bottomTrailing) {
+                // With Preview visible, put its disclosure beside the copy confirmation,
+                // not in a separate window-level overlay competing with WKWebView.
                 if !showPreview || zoomed == .editor || soakHidesPreview {
-                    EditorOnlyCopyStatus(theme: theme, document: $document, localID: localID)
-                        .allowsHitTesting(false)
-                        .accessibilityHidden(true)
+                    EditorOnlyCopyStatus(theme: theme, model: copyStatus)
+                        .padding(.trailing, metrics.cardPadding)
                 }
             }
         }
@@ -135,6 +147,8 @@ struct ContentView: View {
             registerWindow()
         }
         .onChange(of: document.source) { _, newValue in
+            // A notice explains the bytes of its copy, not the document's later edits.
+            copyStatus.dismissOmissions()
             if document.pinnedTitle != nil, newValue != duplicateBaseline {
                 document.pinnedTitle = nil
             }
@@ -144,6 +158,7 @@ struct ContentView: View {
             scheduleWords(immediate: false)
             noteScratchEdit()
         }
+        .onChange(of: documentID) { _, _ in copyStatus.dismissOmissions() }
         .onChange(of: demotesHeadings) { refreshPreview() }
         .onChange(of: bordersTables) { refreshPreview() }
         .onChange(of: newlinesAsBreaks) { refreshPreview() }
@@ -337,7 +352,13 @@ struct ContentView: View {
                 syncActive: showPreview && zoomed == nil,
                 viewport: editor.viewport,
                 highlightLine: currentBlockLine,
-                onCopyStateChange: { previewCopyState = $0 }
+                onCopyStateChange: { previewCopyState = $0 },
+                prepareCopy: { [editor, document] in
+                    editor.preparedSource(fallback: document.source)
+                },
+                copyNotice: AnyView(
+                    EditorOnlyCopyStatus(theme: theme, model: copyStatus, receiver: "Preview", showsConfirmation: false)
+                )
             )
         } footer: {
             previewFooter
@@ -620,6 +641,7 @@ struct ContentView: View {
     }
 
     private func copyRich() {
+        editor.flushPendingEdit()
         CopyWriter.writeRichText(markdown: document.source, selection: selection, documentID: documentID)
     }
 
@@ -628,6 +650,7 @@ struct ContentView: View {
     }
 
     private func copyHTML() {
+        editor.flushPendingEdit()
         CopyWriter.writeHTML(markdown: document.source, selection: selection, documentID: documentID)
     }
     #endif

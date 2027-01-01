@@ -57,8 +57,9 @@ enum CopyWriter {
     }
 
     static func writeRichText(from source: CopySource, clipboard: any Clipboard) {
-        clipboard.write(richTextPayload(for: source))
-        CopyFeedback.post(.richText, documentID: source.documentID)
+        let payload = richTextPayload(for: source)
+        clipboard.write(payload)
+        CopyFeedback.post(.richText, documentID: source.documentID, omissions: payload.omissions)
     }
 
     static func writeRichText(markdown: String, selection: Range<String.Index>?, documentID: UUID? = nil) {
@@ -77,12 +78,13 @@ enum CopyWriter {
         documentID: UUID? = nil,
         clipboard: any Clipboard = MacClipboard()
     ) {
-        clipboard.write(plainText: CopyAsHTML.text(
+        let output = CopyAsHTML.output(
             for: markdown,
             selection: selection,
             options: RenderSettings.options()
-        ))
-        CopyFeedback.post(.html, documentID: documentID)
+        )
+        clipboard.write(plainText: output.html)
+        CopyFeedback.post(.html, documentID: documentID, omissions: output.omissions)
     }
 }
 #endif
