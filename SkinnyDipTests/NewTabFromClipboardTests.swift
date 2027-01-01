@@ -102,22 +102,19 @@ struct NewTabFromClipboardTests {
 
     @Test func fileMenuAvailabilityTracksFlavorsButConversionRemainsTheGuard() async throws {
         let file = try #require(NSApp.mainMenu?.items.first { $0.title == "File" }?.submenu)
-        NSPasteboard.general.clearContents()
-        DocumentCommandWindowState.shared.refreshClipboardAvailability()
+        let pasteboard = privatePasteboard()
+        defer { pasteboard.clearContents(); pasteboard.releaseGlobally() }
+        pasteboard.clearContents()
         let item = try #require(file.items.first { $0.title == NewTabFromClipboardCommand.title })
         NewTabFromClipboardMenuAdapter.shared.installIfPresent()
-        file.update()
-        #expect(!NewTabFromClipboardMenuAdapter.validate(item))
-        #expect(!NewTabFromClipboardCommand.perform(pasteboard: .general, in: nil))
+        #expect(!NewTabFromClipboardMenuAdapter.validate(item, pasteboard: pasteboard))
+        #expect(!NewTabFromClipboardCommand.perform(pasteboard: pasteboard, in: nil))
 
-        defer { NSPasteboard.general.clearContents() }
         // Availability is not conversion success: invalid advertised bytes
         // must still be rejected by the real command, not opened as a tab.
-        try set(.general, flavors: [.webArchive: Data([0, 159, 146, 150])])
-        DocumentCommandWindowState.shared.refreshClipboardAvailability()
-        file.update()
-        #expect(NewTabFromClipboardMenuAdapter.validate(item))
-        #expect(!NewTabFromClipboardCommand.perform(pasteboard: .general, in: nil))
+        try set(pasteboard, flavors: [.webArchive: Data([0, 159, 146, 150])])
+        #expect(NewTabFromClipboardMenuAdapter.validate(item, pasteboard: pasteboard))
+        #expect(!NewTabFromClipboardCommand.perform(pasteboard: pasteboard, in: nil))
     }
 
     @Test(arguments: [
@@ -153,11 +150,13 @@ struct NewTabFromClipboardTests {
         let group = try #require(original.window.tabGroup)
         group.selectedWindow = original.window
         let originalWindowCount = group.windows.count
-        try set(.general, flavors: [.skinnyDipMarkdown: Data("# Imported\r\n\r\nFrom clipboard\r\n".utf8)])
-        let generalBefore = snapshot(.general)
+        let pasteboard = privatePasteboard()
+        defer { pasteboard.clearContents(); pasteboard.releaseGlobally() }
+        try set(pasteboard, flavors: [.skinnyDipMarkdown: Data("# Imported\r\n\r\nFrom clipboard\r\n".utf8)])
+        let pasteboardBefore = snapshot(pasteboard)
         DocumentCommandWindowState.shared.refreshClipboardAvailability()
-        #expect(NewTabFromClipboardCommand.perform(pasteboard: .general, in: original.window))
-        #expect(snapshot(.general) == generalBefore)
+        #expect(NewTabFromClipboardCommand.perform(pasteboard: pasteboard, in: original.window))
+        #expect(snapshot(pasteboard) == pasteboardBefore)
         for _ in 0..<40 where hostedEditor(in: group.windows.first(where: { $0 !== original.window && $0 !== second.window })) == nil {
             try await Task.sleep(for: .milliseconds(20))
         }
@@ -184,7 +183,7 @@ struct NewTabFromClipboardTests {
         #expect(newEditor.string == "# Imported\n\nFrom clipboard\n")
         #expect(newWindow.title == "Imported")
         #expect(hostedPreview(in: newWindow)?.markdown == newEditor.string)
-        #expect(snapshot(.general) == generalBefore)
+        #expect(snapshot(pasteboard) == pasteboardBefore)
 
         // An advertised flavor does not permit an empty conversion to open a tab.
         let unusable = privatePasteboard()
