@@ -35,7 +35,9 @@ struct SplitSelectionEditorTests {
         // injection avoids the inactive hosted runner's unavailable key window.
         SelectionCommands.splitSelection(in: harness.hostWindow)
         #expect(harness.textView.string == "zero one\ntwo\nthree four")
-        #expect(selections(harness.textView) == [[5, 5, 0], [9, 3, 0], [13, 5, 1]])
+        // UTF-16 5..<19 includes the first line's `one`, complete `two`, and
+        // `three ` on the last intersected logical line; the space belongs to it.
+        #expect(selections(harness.textView) == [[5, 3, 0], [9, 3, 0], [13, 6, 1]])
         #expect(harness.controller.selectionCount == 3)
         #expect(harness.textView.selectionAffinity == .upstream)
         #expect(harness.textView.undoManager?.canUndo == false)
