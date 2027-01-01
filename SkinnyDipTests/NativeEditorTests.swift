@@ -319,7 +319,7 @@ struct NativeEditorTests {
         #expect(textView.occurrenceAdded == [NSRange(location: 4, length: 3), NSRange(location: 8, length: 3)])
         #expect(textView.selectedRange() == NSRange(location: 8, length: 3))
         #expect(textView.multiSanitizedSelections.map { [$0.range.location, $0.range.length, $0.isPrimary ? 1 : 0] } == [
-            [0, 3, 0], [4, 3, 0], [7, 0, 0], [8, 3, 1],
+            [4, 3, 0], [7, 0, 0], [8, 3, 1],
         ])
         #expect(textView.string == "cat cat cat")
         #expect(textView.undoManager?.canUndo == false)

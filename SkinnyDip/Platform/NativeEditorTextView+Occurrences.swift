@@ -177,7 +177,9 @@ extension NativeEditorTextView {
         }
         if !occurrenceApplying, !unchanged {
             occurrenceSessionEndedByExternalSelection()
+#if DEBUG
             nativeEditorTrace("OCCURRENCES phase:external-clear term:\(occurrenceTerm ?? "nil") added:\(occurrenceAdded)")
+#endif
         }
         // AppKit owning several ranges (column, find Select All): our extras
         // step aside so selections are not counted twice.

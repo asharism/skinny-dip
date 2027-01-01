@@ -153,8 +153,10 @@ struct BacktickTypingTests {
         }
         declines("````\ncode‹literal›\n```")
         declines("```\ncode‹literal›\n```swift")
+        declines("```\ncode‹literal›\n~~~")
         declines("~~~~\ncode‹literal›\n~~~")
         declines("~~~\ncode‹literal›\n~~~info")
+        declines("~~~\ncode‹literal›\n```")
         fixture("```\ncode\n```\n‹outside›", "```\ncode\n```\n`‹outside›`")
     }
 

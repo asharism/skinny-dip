@@ -95,6 +95,14 @@ struct BacktickEditorTests {
         #expect(textView.selectedRanges.map(\.rangeValue) == [NSRange(location: 1, length: 0)])
         #expect(textView.undoManager?.canUndo == false)
 
+        // Return to the paired caret before exercising paired Backspace.
+        textView.undoManager?.redo()
+        #expect(textView.string == " ``")
+        #expect(textView.selectedRange() == NSRange(location: 2, length: 0))
+        #expect(textView.selectionAffinity == affinity)
+        #expect(textView.selectedRanges.map(\.rangeValue) == [NSRange(location: 2, length: 0)])
+        #expect(textView.undoManager?.canUndo == true)
+
         harness.event { textView.deleteBackward(nil) }
         #expect(textView.string == " ")
         #expect(textView.undoManager?.canUndo == true)
@@ -172,7 +180,7 @@ struct BacktickEditorTests {
         #expect(textView.selectedRanges.map(\.rangeValue) == ranges)
         #expect(textView.multiSelections.map(\.isPrimary) == [true, false])
         textView.undoManager?.redo()
-        #expect(textView.string == original)
+        #expect(textView.string == "`foo` bar `foo`")
         #expect(textView.selectedRanges.map(\.rangeValue) == expectedRanges)
         #expect(textView.multiSelections.map(\.isPrimary) == [true, false])
         #expect(textView.multiExtras.isEmpty)
