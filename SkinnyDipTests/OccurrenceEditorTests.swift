@@ -33,6 +33,33 @@ struct OccurrenceEditorTests {
         #expect(textView.undoManager?.canUndo == false)
     }
 
+    @Test func cmdDAndSelectAllUseOccurrenceWordSeparators() throws {
+        let quickAdd = NativeEditorHarness(text: "foo_bar foo_bar")
+        defer { quickAdd.teardown() }
+        let editor = try quickAdd.focus()
+        editor.setSelectedRange(NSRange(location: 4, length: 0))
+        quickAdd.press("d", .command, keyCode: 2)
+        #expect(ranges(editor) == [NSRange(location: 0, length: 7)])
+        quickAdd.press("d", .command, keyCode: 2)
+        #expect(ranges(editor) == [NSRange(location: 0, length: 7), NSRange(location: 8, length: 7)])
+        #expect(editor.string == "foo_bar foo_bar")
+
+        let punctuation = NativeEditorHarness(text: "foo-bar")
+        defer { punctuation.teardown() }
+        let punctuated = try punctuation.focus()
+        punctuated.setSelectedRange(NSRange(location: 4, length: 0))
+        punctuation.press("d", .command, keyCode: 2)
+        #expect(ranges(punctuated) == [NSRange(location: 4, length: 3)])
+
+        let selectAll = NativeEditorHarness(text: "_cat_ cat")
+        defer { selectAll.teardown() }
+        let finder = try selectAll.focus()
+        finder.setSelectedRange(NSRange(location: 6, length: 0))
+        selectAll.press("l", [.command, .shift], keyCode: 37)
+        #expect(ranges(finder) == [NSRange(location: 6, length: 3)])
+        #expect(finder.string == "_cat_ cat")
+    }
+
     @Test func cmdDFromSelectionMatchesSubstrings() throws {
         let harness = NativeEditorHarness(text: "cat category cat")
         defer { harness.teardown() }

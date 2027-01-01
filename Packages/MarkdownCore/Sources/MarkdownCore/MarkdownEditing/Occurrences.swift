@@ -13,7 +13,7 @@ extension MarkdownEditing {
         in state: EditorState
     ) -> (term: String, wholeWord: Bool, range: Range<Int>)? {
         if state.selection.isEmpty {
-            guard let word = wordRange(around: state.selection.lowerBound, in: state.text) else { return nil }
+            guard let word = occurrenceWordRange(around: state.selection.lowerBound, in: state.text) else { return nil }
             return ((state.text as NSString).substring(with: NSRange(location: word.lowerBound, length: word.count)), true, word)
         }
         let term = (state.text as NSString).substring(with: NSRange(location: state.selection.lowerBound, length: state.selection.count))
@@ -22,8 +22,8 @@ extension MarkdownEditing {
     }
 
     /// Every case-sensitive match of `term` in `text`, in document order.
-    /// With `wholeWord`, a match only counts when neither neighbour is a word
-    /// character (letters and digits, as `wordRange` defines them).
+    /// With `wholeWord`, a match only counts when neither neighbour belongs to
+    /// the same occurrence word under Sublime's default word separators.
     public static func occurrences(of term: String, wholeWord: Bool, in text: String) -> [Range<Int>] {
         guard !term.isEmpty else { return [] }
         let ns = text as NSString
@@ -63,17 +63,33 @@ extension MarkdownEditing {
     }
 
     private static func isWholeWord(_ range: Range<Int>, in ns: NSString) -> Bool {
-        if range.lowerBound > 0, isWordCharacter(at: range.lowerBound - 1, in: ns) { return false }
-        if range.upperBound < ns.length, isWordCharacter(at: range.upperBound, in: ns) { return false }
+        if range.lowerBound > 0, isOccurrenceWordCharacter(at: range.lowerBound - 1, in: ns) { return false }
+        if range.upperBound < ns.length, isOccurrenceWordCharacter(at: range.upperBound, in: ns) { return false }
         return true
     }
 
-    /// The same word definition `wordRange` uses: letters and numbers over
-    /// whole grapheme clusters, so a combining mark or a non-BMP letter never
-    /// splits a word at a surrogate half.
-    private static func isWordCharacter(at index: Int, in ns: NSString) -> Bool {
+    /// Sublime Text 4 Build 4215's default `word_separators` from
+    /// `Default.sublime-package/Preferences.sublime-settings`. `_` appears only
+    /// in `sub_word_separators`, so Quick Add Next keeps it inside the word.
+    private static let occurrenceWordSeparators: Set<Character> = Set("./\\()\"'-:,.;<>~!@#$%^&*|+=[]{}`~?")
+
+    /// Occurrence words use Sublime's literal separators, independently of the
+    /// letter/digit classifier used by Markdown emphasis commands.
+    private static func occurrenceWordRange(around caret: Int, in text: String) -> Range<Int>? {
+        wordRange(around: caret, in: text, isWord: isOccurrenceWordCharacter)
+    }
+
+    /// Compare whole grapheme clusters so a combining mark or a surrogate half
+    /// never forms a boundary. Sublime documents separators, not a complete
+    /// locale-sensitive word specification; non-separator non-whitespace
+    /// graphemes therefore remain in the occurrence word.
+    private static func isOccurrenceWordCharacter(at index: Int, in ns: NSString) -> Bool {
         let composed = ns.rangeOfComposedCharacterSequence(at: index)
         let character = ns.substring(with: composed).first
-        return character.map { $0.isLetter || $0.isNumber } ?? false
+        return character.map(isOccurrenceWordCharacter) ?? false
+    }
+
+    private static func isOccurrenceWordCharacter(_ character: Character) -> Bool {
+        !character.isWhitespace && !occurrenceWordSeparators.contains(character)
     }
 }

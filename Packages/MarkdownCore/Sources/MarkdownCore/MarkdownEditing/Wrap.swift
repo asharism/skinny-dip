@@ -82,11 +82,17 @@ extension MarkdownEditing {
     /// The word the caret touches, on either side: a run of letters and digits
     /// within its line, in UTF-16 offsets. `nil` between two non-word characters.
     static func wordRange(around caret: Int, in text: String) -> Range<Int>? {
+        wordRange(around: caret, in: text, isWord: { $0.isLetter || $0.isNumber })
+    }
+
+    /// Scan a line in UTF-16 with the caller's grapheme word classifier. The
+    /// emphasis and occurrence commands deliberately use different classifiers.
+    static func wordRange(around caret: Int, in text: String, isWord: (Character) -> Bool) -> Range<Int>? {
         let line = lineRange(containing: caret, in: text)
         var characters: [(offset: Int, isWord: Bool)] = []
         var offset = line.start
         for character in line.text(in: text) {
-            characters.append((offset, character.isLetter || character.isNumber))
+            characters.append((offset, isWord(character)))
             offset += character.utf16.count
         }
         characters.append((offset, false))

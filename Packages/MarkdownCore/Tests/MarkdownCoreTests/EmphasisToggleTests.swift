@@ -88,6 +88,11 @@ struct EmphasisToggleTests {
         expectEdit(bold, from: "👋🏽 caf|é", to: "👋🏽 **caf|é**")
     }
 
+    @Test func caretWordKeepsUnderscoreBoundary() {
+        // Sharing the scanner with occurrence selection must not change CmdB.
+        expectEdit(bold, from: "foo|_bar", to: "**foo|**_bar")
+    }
+
     @Test func multiLineSelectionDeclines() {
         expectEdit(bold, from: "«one\ntwo»", to: nil)
     }
