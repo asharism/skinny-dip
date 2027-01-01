@@ -88,19 +88,30 @@ extension NativeEditorTextView {
         scrollRangeToVisible(NSRange(location: last.lowerBound, length: last.count))
     }
 
-    /// ⌘U: remove the last selection ⌘D added; the previous one becomes
-    /// primary. With only the first selection left, collapse to its caret.
-    /// A selection-only step: never touches text undo.
+    /// ⌘U restores one unchanged Split result, else keeps its existing
+    /// occurrence history. Neither route registers text undo.
     @objc func skinnyDipUndoSelection(_ sender: Any?) {
+        if skinnyDipUndoSplitSelectionIfPossible() { return }
         guard !occurrenceAdded.isEmpty else { return }
         let removed = occurrenceAdded.removeLast()
         occurrenceApplying = true
         if occurrenceAdded.isEmpty {
             occurrenceTerm = nil
             setSelectedRange(NSRange(location: removed.location, length: 0))
-        } else {
+        } else if multiExtras.isEmpty {
             let remaining = selectedRanges.map(\.rangeValue).filter { $0 != removed }
             setSelectedRanges(remaining.map { NSValue(range: $0) }, affinity: .downstream, stillSelecting: false)
+            if let primary = occurrenceAdded.last { scrollRangeToVisible(primary) }
+        } else {
+            // An exact Split restore can hold a historical primary plus other
+            // nonempty ranges in Multi-Selection state. AppKit's selectedRanges
+            // contains only the primary there; do not discard the other ranges
+            // merely because the removed occurrence is not that primary.
+            let before = multiSelectionSnapshot
+            let remaining = before.selections.filter { $0.range != removed }
+            multiRestoreAfterExternalReplacement(MultiSelectionSnapshot(
+                selections: remaining, affinity: before.affinity
+            ))
             if let primary = occurrenceAdded.last { scrollRangeToVisible(primary) }
         }
         occurrenceApplying = false
@@ -137,11 +148,13 @@ extension NativeEditorTextView {
         if ranges.count != 1, !multiApplying { multiExtras = [] }
         if !multiApplying { multiBreakTyping() }
         super.setSelectedRanges(ranges, affinity: affinity, stillSelecting: stillSelecting)
+        splitSelectionDidMove()
     }
 
     override func setSelectedRange(_ charRange: NSRange, affinity: NSSelectionAffinity, stillSelecting: Bool) {
         if !multiApplying { multiBreakTyping() }
         super.setSelectedRange(charRange, affinity: affinity, stillSelecting: stillSelecting)
+        splitSelectionDidMove()
     }
 
     /// Any selection change the user makes outside the session ends it.
@@ -165,7 +178,7 @@ extension NativeEditorTextView {
             guard ranges.count == 1 else { return false }
             return MarkdownEditing.occurrenceTerm(in: editorStateForOccurrences(ranges[0])) != nil
         case #selector(skinnyDipUndoSelection(_:)):
-            return !occurrenceAdded.isEmpty
+            return splitSelectionCanRestore || !occurrenceAdded.isEmpty
         default:
             return nil
         }
