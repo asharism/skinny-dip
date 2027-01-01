@@ -137,6 +137,17 @@ struct BacktickTypingTests {
         declines("~~~\ncode\n|")
         declines("```\n👨‍👩‍👧‍👦e\u{301}\n|")
         declines("```\ncode|\n")
+        declines("```\n|")
+        declines("```\n\n|")
+        declines("~~~\n|")
+        declines("~~~\n\n|")
+    }
+
+    @Test(arguments: [
+        "```\n|x|\n```", "~~~\n|x|\n~~~", "```\n|x|", "    |x|", "`|x|`",
+    ])
+    func nonemptySelectionInsideCodeDoesNotWrap(_ marked: String) {
+        declines(marked)
     }
 
     @Test func rawCodeCoordinatesStayUTF16AfterUnicodeSource() throws {
@@ -381,8 +392,10 @@ struct BacktickTypingTests {
 
     private func declines(_ marked: String) {
         #expect(
-            MarkdownEditing.typeBacktick(EditFixture.state(marked)) == nil,
-            "Expected literal insertion for \(marked.debugDescription)"
+            MarkdownEditing.typeBacktick(
+                in: EditorState(text: marked, selection: EditFixture.state(marked).selection)
+            ) == nil,
+            "Expected this single-caret/backtick transaction to decline for \(marked.debugDescription)"
         )
     }
 }

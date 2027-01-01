@@ -129,15 +129,21 @@ extension NativeEditorTextView {
         // occurrence session. Real external edits invalidate that session in
         // the coordinator after restoring this snapshot.
         occurrenceApplying = true
-        // A historical primary, not the first AppKit range, owns selection affinity.
-        if skipPrimaryAffinity {
+        // A historical primary may be later in native order, including among
+        // genuinely nonempty spans. setSelectedRange collapses all of those to
+        // a caret, so restore that case through AppKit's selectedRanges setter.
+        if merged.contains(where: { $0.range.length > 0 }) {
+            setSelectedRanges(merged.map { NSValue(range: $0.range) }, affinity: snapshot.affinity, stillSelecting: false)
+            multiExtras = []
+        } else if skipPrimaryAffinity {
             // Selection-only backtick moves must leave an empty AppKit caret's
             // native affinity alone rather than re-asserting a stale value.
             setSelectedRange(primary.range)
+            multiExtras = merged.filter { !$0.isPrimary }.map(\.range)
         } else {
             setSelectedRange(primary.range, affinity: snapshot.affinity, stillSelecting: false)
+            multiExtras = merged.filter { !$0.isPrimary }.map(\.range)
         }
-        multiExtras = merged.filter { !$0.isPrimary }.map(\.range)
         occurrenceApplying = wasOccurrenceApplying
         multiApplying = wasApplying
         multiRefreshCarets()

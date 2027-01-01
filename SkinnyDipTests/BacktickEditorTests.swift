@@ -107,6 +107,28 @@ struct BacktickEditorTests {
         #expect(textView.selectedRange() == NSRange(location: original.utf16.count, length: 0))
     }
 
+    @Test func allNonemptyNativeRangesStayNativeThroughOneUndo() throws {
+        let original = "foo bar foo"
+        let harness = NativeEditorHarness(text: original)
+        defer { harness.teardown() }
+        let textView = try harness.focus()
+        let ranges = [NSRange(location: 0, length: 3), NSRange(location: 8, length: 3)]
+        textView.setSelectedRanges(ranges.map { NSValue(range: $0) }, affinity: .downstream, stillSelecting: false)
+        let expectedRanges = [NSRange(location: 0, length: 1), NSRange(location: 8, length: 1)]
+
+        try type("x", keyCode: 7, harness)
+        #expect(textView.string == "x bar x")
+        #expect(textView.selectedRanges.map(\.rangeValue) == expectedRanges)
+        #expect(textView.multiSelections.map(\.isPrimary) == [true, false])
+        #expect(textView.multiExtras.isEmpty)
+        textView.undoManager?.undo()
+        #expect(textView.string == original)
+        #expect(textView.selectedRanges.map(\.rangeValue) == ranges)
+        #expect(textView.multiSelections.map(\.isPrimary) == [true, false])
+        textView.undoManager?.redo()
+        #expect(textView.selectedRanges.map(\.rangeValue) == expectedRanges)
+    }
+
     @Test func acquiredCloserSkipAndRawBeginDeleteUseCurrentSource() throws {
         let original = "before ``code`` after"
         let harness = NativeEditorHarness(text: original)
