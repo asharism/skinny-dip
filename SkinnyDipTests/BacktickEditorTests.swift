@@ -474,6 +474,71 @@ struct BacktickEditorTests {
         #expect(textView.undoManager?.canUndo == canUndoBeforeDeclinedKey)
     }
 
+    @Test func markedPrimaryAndSemanticExtraUseOneCompleteBacktickSnapshot() async throws {
+        let harness = makeHarness(text: "one two ")
+        defer { harness.teardown() }
+        let textView = try harness.focus()
+        textView.setSelectedRange(NSRange(location: 7, length: 1), affinity: .upstream, stillSelecting: false)
+        harness.event {
+            textView.setMarkedText(
+                "👋🏽",
+                selectedRange: NSRange(location: 4, length: 0),
+                replacementRange: NSRange(location: 7, length: 1)
+            )
+        }
+        try #require(textView.hasMarkedText())
+        // setMarkedText deliberately collapses extras in its generic path.
+        // Reintroduce this disjoint semantic co-selection to exercise the
+        // bounded ordinary-key route, not a general marked-text redesign.
+        let extra = NSRange(location: 0, length: 3)
+        textView.multiExtras = [extra]
+        let before = textView.multiSelectionSnapshot
+        let original = textView.string
+        let registrations = try #require(harness.undoRegistrationCount)
+        #expect(original == "one two 👋🏽")
+        #expect(textView.selectedRange() == NSRange(location: 11, length: 0))
+        #expect(before.selections.map { [$0.range.location, $0.range.length, $0.isPrimary ? 1 : 0] } == [
+            [0, 3, 0], [11, 0, 1],
+        ])
+        #expect(!before.usesNativeRanges)
+
+        try type("`", harness)
+        let expected = "`one` two 👋🏽``"
+        let wrappedExtra = NSRange(location: 1, length: 3)
+        let pairedPrimary = NSRange(location: 14, length: 0)
+        #expect(textView.string == expected)
+        #expect(!textView.hasMarkedText())
+        #expect(textView.selectedRange() == pairedPrimary)
+        #expect(textView.multiSelections.map { [$0.range.location, $0.range.length, $0.isPrimary ? 1 : 0] } == [
+            [1, 3, 0], [14, 0, 1],
+        ])
+        #expect(textView.multiExtras == [wrappedExtra])
+        #expect(textView.selectionAffinity == before.affinity)
+        #expect(!textView.multiSelectionSnapshot.usesNativeRanges)
+        #expect(harness.undoRegistrationCount == registrations + 1)
+
+        textView.undoManager?.undo()
+        #expect(textView.string == original)
+        #expect(textView.selectedRange() == NSRange(location: 11, length: 0))
+        #expect(textView.multiSelections.map { [$0.range.location, $0.range.length, $0.isPrimary ? 1 : 0] } == [
+            [0, 3, 0], [11, 0, 1],
+        ])
+        #expect(textView.multiExtras == [extra])
+        #expect(textView.selectionAffinity == before.affinity)
+        #expect(!textView.multiSelectionSnapshot.usesNativeRanges)
+
+        textView.undoManager?.redo()
+        #expect(textView.string == expected)
+        #expect(textView.selectedRange() == pairedPrimary)
+        #expect(textView.multiSelections.map { [$0.range.location, $0.range.length, $0.isPrimary ? 1 : 0] } == [
+            [1, 3, 0], [14, 0, 1],
+        ])
+        #expect(textView.multiExtras == [wrappedExtra])
+        #expect(textView.selectionAffinity == before.affinity)
+        #expect(!textView.multiSelectionSnapshot.usesNativeRanges)
+        #expect(harness.undoRegistrationCount == registrations + 1)
+    }
+
     @Test func oneHundredMixedNativeLinesRoundTripEveryRangeInOneUndo() throws {
         var originals = (0..<100).map { "item \($0)" }
         // The terminal pair caret is after this space, at EOF. Every other

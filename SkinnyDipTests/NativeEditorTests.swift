@@ -295,6 +295,21 @@ struct NativeEditorTests {
         ])
         #expect(textView.multiExtras.isEmpty)
         #expect(textView.undoManager?.canUndo == false)
+
+        // A later real edit moves the only unselected cat. This distinguishes
+        // recomputed current-Source offsets from accidentally valid old ones.
+        harness.model.text = "dog cat cat cat cat"
+        harness.update()
+        #expect(textView.string == "dog cat cat cat cat")
+        #expect(textView.occurrenceTerm == nil)
+        #expect(textView.occurrenceAdded.isEmpty)
+        harness.press("d", .command, keyCode: 2)
+        #expect(textView.occurrenceTerm == "cat")
+        #expect(textView.occurrenceAdded == [
+            NSRange(location: 4, length: 3), NSRange(location: 8, length: 3),
+            NSRange(location: 12, length: 3), NSRange(location: 16, length: 3),
+        ])
+        #expect(textView.selectedRanges.map(\.rangeValue) == textView.occurrenceAdded)
     }
 
     @Test func occurrenceRestartRetainsExtrasAndAddsOnTheFirstMenuInvocation() throws {
@@ -330,6 +345,27 @@ struct NativeEditorTests {
         ])
         #expect(textView.string == "cat cat cat")
         #expect(textView.undoManager?.canUndo == false)
+
+        // The retained empty extra is not an occurrence. A further genuine
+        // Source edit changes both the matching ranges and the next offset.
+        harness.model.text = "dog cat cat cat cat"
+        harness.update()
+        #expect(textView.string == "dog cat cat cat cat")
+        #expect(textView.occurrenceTerm == nil)
+        #expect(textView.occurrenceAdded.isEmpty)
+        #expect(textView.multiSanitizedSelections.map { [$0.range.location, $0.range.length, $0.isPrimary ? 1 : 0] } == [
+            [0, 0, 0], [4, 3, 0], [8, 3, 1],
+        ])
+        textView.skinnyDipAddNextOccurrence(item)
+        #expect(textView.occurrenceAdded == [
+            NSRange(location: 4, length: 3), NSRange(location: 8, length: 3),
+            NSRange(location: 12, length: 3), NSRange(location: 16, length: 3),
+        ])
+        #expect(textView.selectedRange() == NSRange(location: 16, length: 3))
+        #expect(textView.multiSanitizedSelections.map { [$0.range.location, $0.range.length, $0.isPrimary ? 1 : 0] } == [
+            [0, 0, 0], [4, 3, 0], [8, 3, 0], [12, 3, 0], [16, 3, 1],
+        ])
+        #expect(textView.string == "dog cat cat cat cat")
     }
 
     @Test func externalReplacementPreservesARequestedNonFirstPrimary() {

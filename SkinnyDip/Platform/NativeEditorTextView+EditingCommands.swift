@@ -63,15 +63,47 @@ extension NativeEditorTextView {
     /// its caller can parse once before any mutation and retain literal input
     /// for a caret that does not receive a special edit.
     func performBacktick(_ command: (EditorState) -> TextEdit?) -> Bool {
-        let snapshot = multiSelectionSnapshot
         guard !hasMarkedText(), !isWritingToolsActive else { return false }
+        guard let edit = backtickEdit(command, snapshot: multiSelectionSnapshot) else { return false }
+        applyBacktick(edit)
+        return true
+    }
+
+    /// An ordinary Backtick key may arrive while AppKit still has a marked
+    /// primary and a semantic co-selection. Decide against every selection in
+    /// the unchanged Source first. Only an accepted edit commits the preedit;
+    /// restoring its exact snapshot keeps the primary, affinity and range
+    /// representation before the existing owner applies one inverse.
+    /// A lone marked primary still falls through to AppKit, as do all generic
+    /// marked-text commands and an active Writing Tools session.
+    func performKeyboardBacktick(_ command: (EditorState) -> TextEdit?) -> Bool {
+        guard hasMarkedText(), multiSelections.count > 1 else { return performBacktick(command) }
+        guard !isWritingToolsActive else { return false }
+        let snapshot = multiSelectionSnapshot
+        guard let edit = backtickEdit(command, snapshot: snapshot) else { return false }
+        let source = string
+        unmarkText()
+        multiRestoreSelections(snapshot)
+        // unmarkText only ends marking. Do not apply Source-relative offsets
+        // if AppKit ever changed the text while committing the composition.
+        guard string == source else { return false }
+        applyBacktick(edit)
+        return true
+    }
+
+    private func backtickEdit(
+        _ command: (EditorState) -> TextEdit?,
+        snapshot: MultiSelectionSnapshot
+    ) -> TextEdit? {
         let primary = snapshot.selections.firstIndex { $0.isPrimary } ?? (snapshot.selections.count - 1)
-        let state = EditorState(
+        return command(EditorState(
             text: string,
             selections: snapshot.selections.map { $0.range.location..<NSMaxRange($0.range) },
             primaryIndex: primary
-        )
-        guard let edit = command(state) else { return false }
+        ))
+    }
+
+    private func applyBacktick(_ edit: TextEdit) {
         let spans = edit.spans.map {
             MultiSpan(range: NSRange(location: $0.range.lowerBound, length: $0.range.count), replacement: $0.replacement)
         }
@@ -86,7 +118,6 @@ extension NativeEditorTextView {
 #if DEBUG
         nativeEditorTrace("BACKTICK performed selection-only:\(edit.isSelectionOnly) spans:\(spans.count) text:\(string.debugDescription) selections:\(multiSelections) group:\(undoManager?.groupingLevel ?? -1)")
 #endif
-        return true
     }
 
     /// Applies `edit` as one undo step whose undo restores the old text and the

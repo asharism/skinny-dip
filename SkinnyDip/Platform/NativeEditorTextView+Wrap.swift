@@ -23,7 +23,7 @@ extension NativeEditorTextView {
         let typed = (string as? String) ?? (string as? NSAttributedString)?.string
         if isTypingFromKeyboard, typed == "`",
            replacementRange.location == NSNotFound || replacementRange == selectedRange(),
-           performBacktick({ MarkdownEditing.typeBacktick(in: $0) }) {
+           performKeyboardBacktick({ MarkdownEditing.typeBacktick(in: $0) }) {
             // The owned command already mutated Source and its exact inverse.
             // Additional AppKit insertion would duplicate or reject that edit.
             return
