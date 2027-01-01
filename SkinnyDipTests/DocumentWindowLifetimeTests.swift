@@ -56,6 +56,17 @@ final class DocumentWindowLifetimeTests: XCTestCase {
     /// autorelease pools and settling bound as the ordinary close above.
     @MainActor
     func testClosingAFailedRecoveryReleasesTheWindowAndEditorAfterLastTabRetry() {
+        let defaults = UserDefaults.standard
+        let key = PreviewVisibility.inNewDocuments
+        let previous = defaults.object(forKey: key)
+        defaults.set(true, forKey: key)
+        defer {
+            if let previous {
+                defaults.set(previous, forKey: key)
+            } else {
+                defaults.removeObject(forKey: key)
+            }
+        }
         let held = HeldViews()
         var closedScratch: UUID?
         defer {
