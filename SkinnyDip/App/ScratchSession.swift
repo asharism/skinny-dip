@@ -734,6 +734,20 @@ final class ScratchSession: ObservableObject {
         return true
     }
 
+    /// A supplied-text Scratch lives in the ordinary document window. Unlike
+    /// Clipboard import, this command never invents a host when there is none.
+    @discardableResult
+    func newTabWithText(_ text: String, in window: NSWindow?) -> Bool {
+        guard let window, openDocuments[ObjectIdentifier(window)] != nil else { return false }
+        queue.append(Queued(
+            id: UUID(), text: text,
+            meta: ScratchMeta(createdAt: Date(), updatedAt: Date(), windowIndex: 0, tabIndex: 0),
+            pinnedTitle: nil
+        ))
+        openScratchAfter(window)
+        return true
+    }
+
     func duplicate(window: NSWindow) {
         let key = ObjectIdentifier(window)
         guard let document = openDocuments[key] else { return }
