@@ -303,6 +303,9 @@ struct NativeEditorView: NSViewRepresentable {
 #if DEBUG
             guard acceptsExternalReplacement else { return false }
 #endif
+            // Capture the logical session before the Source changes, while
+            // its term and last-added cursor refer to the current text.
+            let restartSeed = textView.occurrenceSeedForExternalReplacement
             textView.textStorage?.replaceCharacters(in: whole, with: NSAttributedString(string: text, attributes: attributes))
             textView.didChangeText()
             // Centralize both the initial acceptance and explicit undo/redo:
@@ -311,13 +314,16 @@ struct NativeEditorView: NSViewRepresentable {
 #if DEBUG
             nativeEditorTrace("REPLACEMENT phase:before-save modelSource:\(parent.text.debugDescription) nativeSource:\(textView.string.debugDescription) snapshot:\(snapshot.selections) primary:\(textView.selectedRange()) term:\(textView.occurrenceTerm ?? "nil") added:\(textView.occurrenceAdded) group:\(textView.undoManager?.groupingLevel ?? -1)")
 #endif
-            completeAcceptedReplacement(of: textView, snapshot: snapshot)
+            completeAcceptedReplacement(
+                of: textView, snapshot: snapshot, occurrenceRestartSeed: restartSeed
+            )
             return true
         }
 
         private func completeAcceptedReplacement(
             of textView: NativeEditorTextView,
-            snapshot: NativeEditorTextView.MultiSelectionSnapshot
+            snapshot: NativeEditorTextView.MultiSelectionSnapshot,
+            occurrenceRestartSeed: NativeEditorTextView.OccurrenceRestartSeed?
         ) {
 #if DEBUG
             nativeEditorTrace("REPLACEMENT phase:begin currentSource:\(textView.string.debugDescription) modelSource:\(parent.text.debugDescription) snapshot:\(snapshot.selections) group:\(textView.undoManager?.groupingLevel ?? -1)")
@@ -328,9 +334,10 @@ struct NativeEditorView: NSViewRepresentable {
             // external edit or its undo/redo. Never apply that stale viewport.
             cancelReflowRestore()
             textView.multiRestoreAfterExternalReplacement(snapshot)
-            // Saved term/offsets from a prior occurrence cannot survive a
-            // replacement or an undo that changes the restored selection text.
-            textView.occurrenceSessionEndedByExternalSelection()
+            // Offsets are invalidated, but one accepted replacement may hand
+            // the logical term and cursor to Add Next for current-Source
+            // revalidation. A seed has no authority over stale matches.
+            textView.occurrenceSessionEndedByExternalReplacement(seed: occurrenceRestartSeed)
 #if DEBUG
             nativeEditorTrace("REPLACEMENT phase:end currentSource:\(textView.string.debugDescription) modelSource:\(parent.text.debugDescription) range:\(textView.selectedRange()) term:\(textView.occurrenceTerm ?? "nil") added:\(textView.occurrenceAdded)")
 #endif

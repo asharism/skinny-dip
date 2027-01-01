@@ -285,6 +285,9 @@ struct NativeEditorTests {
         harness.update()
         #expect(textView.occurrenceTerm == nil)
         #expect(textView.occurrenceAdded.isEmpty)
+        #expect(textView.occurrenceRestartSeed?.term == "cat")
+        #expect(textView.occurrenceRestartSeed?.wholeWord == true)
+        #expect(textView.occurrenceRestartSeed?.additionCursor == NSRange(location: 4, length: 3))
         harness.press("d", .command, keyCode: 2)
         #expect(textView.occurrenceTerm == "cat")
         #expect(textView.selectedRanges.map(\.rangeValue) == [
@@ -296,20 +299,105 @@ struct NativeEditorTests {
         #expect(textView.multiExtras.isEmpty)
         #expect(textView.undoManager?.canUndo == false)
 
-        // A later real edit moves the only unselected cat. This distinguishes
-        // recomputed current-Source offsets from accidentally valid old ones.
+        // A later real edit introduces a retained non-occurrence selection and
+        // two new current-Source matches. AppKit restores the first native
+        // range ("dog") as primary; the logical cat session owns the restart.
         harness.model.text = "dog cat cat cat cat"
         harness.update()
         #expect(textView.string == "dog cat cat cat cat")
         #expect(textView.occurrenceTerm == nil)
         #expect(textView.occurrenceAdded.isEmpty)
+        #expect(textView.occurrenceRestartSeed?.term == "cat")
+        #expect(textView.occurrenceRestartSeed?.additionCursor == NSRange(location: 8, length: 3))
+        #expect(textView.selectedRange() == NSRange(location: 0, length: 3))
+        #expect(textView.multiSanitizedSelections.map { [$0.range.location, $0.range.length, $0.isPrimary ? 1 : 0] } == [
+            [0, 3, 1], [4, 3, 0], [8, 3, 0],
+        ])
         harness.press("d", .command, keyCode: 2)
         #expect(textView.occurrenceTerm == "cat")
+        #expect(textView.occurrenceRestartSeed == nil)
+        #expect(textView.occurrenceAdded == [
+            NSRange(location: 4, length: 3), NSRange(location: 8, length: 3),
+            NSRange(location: 12, length: 3),
+        ])
+        #expect(textView.occurrenceAdded.last == NSRange(location: 12, length: 3))
+        #expect(textView.selectedRanges.map(\.rangeValue) == [
+            NSRange(location: 0, length: 3), NSRange(location: 4, length: 3),
+            NSRange(location: 8, length: 3), NSRange(location: 12, length: 3),
+        ])
+        // AppKit retains its native first-range primary here; the logical
+        // session's last addition is the authoritative current match.
+        #expect(textView.occurrenceAdded.allSatisfy {
+            (textView.string as NSString).substring(with: $0) == "cat"
+        })
+        // Every nonempty selection becomes AppKit-owned after Add Next. Its
+        // retained "dog" selection is not an occurrence; the next invocation
+        // continues after occurrenceAdded.last and adds exactly one more match.
+        harness.press("d", .command, keyCode: 2)
         #expect(textView.occurrenceAdded == [
             NSRange(location: 4, length: 3), NSRange(location: 8, length: 3),
             NSRange(location: 12, length: 3), NSRange(location: 16, length: 3),
         ])
+        #expect(textView.selectedRanges.map(\.rangeValue) == [
+            NSRange(location: 0, length: 3), NSRange(location: 4, length: 3),
+            NSRange(location: 8, length: 3), NSRange(location: 12, length: 3),
+            NSRange(location: 16, length: 3),
+        ])
+        #expect(textView.occurrenceAdded.last == NSRange(location: 16, length: 3))
+        #expect(textView.occurrenceAdded.allSatisfy {
+            (textView.string as NSString).substring(with: $0) == "cat"
+        })
+        #expect(textView.occurrenceRestartSeed == nil)
+        #expect(textView.undoManager?.canUndo == false)
+    }
+
+    @Test func occurrenceRestartRejectsAnExternalSelectionAndUnvalidatedTerm() throws {
+        let harness = NativeEditorHarness(text: "cat cat")
+        defer { harness.teardown() }
+        _ = try harness.focus()
+        let textView = try #require(harness.textView)
+        textView.setSelectedRange(NSRange(location: 0, length: 0))
+        harness.press("d", .command, keyCode: 2)
+        harness.press("d", .command, keyCode: 2)
+        harness.model.text = "dog dog cat"
+        harness.update()
+        #expect(textView.occurrenceTerm == nil)
+        #expect(textView.occurrenceAdded.isEmpty)
+        #expect(textView.occurrenceRestartSeed?.term == "cat")
+
+        // A real external selection, not snapshot restoration, drops the seed.
+        // Add Next therefore starts at the selected dog and adds just one dog.
+        textView.setSelectedRange(NSRange(location: 0, length: 3))
+        #expect(textView.occurrenceRestartSeed == nil)
+        harness.press("d", .command, keyCode: 2)
+        #expect(textView.occurrenceTerm == "dog")
+        #expect(textView.occurrenceAdded == [
+            NSRange(location: 0, length: 3), NSRange(location: 4, length: 3),
+        ])
+        #expect(textView.occurrenceAdded.last == NSRange(location: 4, length: 3))
         #expect(textView.selectedRanges.map(\.rangeValue) == textView.occurrenceAdded)
+
+        // The next replacement carries dog's cursor, but no retained range
+        // still contains dog. Discard it and use the actual primary's bird.
+        harness.model.text = "bird bird bird"
+        harness.update()
+        #expect(textView.occurrenceTerm == nil)
+        #expect(textView.occurrenceAdded.isEmpty)
+        #expect(textView.occurrenceRestartSeed?.term == "dog")
+        #expect(textView.selectedRange() == NSRange(location: 0, length: 4))
+        harness.press("d", .command, keyCode: 2)
+        #expect(textView.occurrenceTerm == "bird")
+        #expect(textView.occurrenceAdded == [
+            NSRange(location: 0, length: 4), NSRange(location: 5, length: 4),
+            NSRange(location: 10, length: 4),
+        ])
+        #expect(textView.occurrenceAdded.last == NSRange(location: 10, length: 4))
+        #expect(textView.selectedRanges.map(\.rangeValue) == textView.occurrenceAdded)
+        #expect(textView.occurrenceAdded.allSatisfy {
+            (textView.string as NSString).substring(with: $0) == "bird"
+        })
+        #expect(textView.string == "bird bird bird")
+        #expect(textView.undoManager?.canUndo == false)
     }
 
     @Test func occurrenceRestartRetainsExtrasAndAddsOnTheFirstMenuInvocation() throws {
@@ -356,6 +444,17 @@ struct NativeEditorTests {
         #expect(textView.multiSanitizedSelections.map { [$0.range.location, $0.range.length, $0.isPrimary ? 1 : 0] } == [
             [0, 0, 0], [4, 3, 0], [8, 3, 1],
         ])
+        textView.skinnyDipAddNextOccurrence(item)
+        #expect(textView.occurrenceAdded == [
+            NSRange(location: 4, length: 3), NSRange(location: 8, length: 3),
+            NSRange(location: 12, length: 3),
+        ])
+        #expect(textView.selectedRange() == NSRange(location: 12, length: 3))
+        #expect(textView.multiSanitizedSelections.map { [$0.range.location, $0.range.length, $0.isPrimary ? 1 : 0] } == [
+            [0, 0, 0], [4, 3, 0], [8, 3, 0], [12, 3, 1],
+        ])
+        // The first restart adds one occurrence. A second explicit invocation
+        // adds the fourth current-Source match; it is not part of the first one.
         textView.skinnyDipAddNextOccurrence(item)
         #expect(textView.occurrenceAdded == [
             NSRange(location: 4, length: 3), NSRange(location: 8, length: 3),

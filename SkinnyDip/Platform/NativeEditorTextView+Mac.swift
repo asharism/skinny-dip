@@ -38,6 +38,10 @@ final class NativeEditorTextView: NSTextView, EditorResponder {
     var occurrenceTerm: String?
     var occurrenceWholeWord = false
     var occurrenceAdded: [NSRange] = []
+    /// An accepted external Source replacement may hand the open session's
+    /// logical start and cursor to its next Add Next. These are not matches:
+    /// retained selections are revalidated against the new Source first.
+    var occurrenceRestartSeed: OccurrenceRestartSeed?
     /// True while the session sets selections itself: no session reset.
     var occurrenceApplying = false
 

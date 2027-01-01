@@ -27,6 +27,14 @@ extension NativeEditorTextView {
 
     // MARK: Commands
 
+    struct OccurrenceRestartSeed {
+        let term: String
+        let wholeWord: Bool
+        /// Where the logical session added its last occurrence. This is only
+        /// a search cursor after replacement, never a range to select again.
+        let additionCursor: NSRange
+    }
+
     /// ⌘D: from an empty caret, first select the word under it (whole-word
     /// mode); from a selection, match substrings. Each press adds the next
     /// match after the primary, wrapping at the end; the new match is primary.
@@ -34,11 +42,27 @@ extension NativeEditorTextView {
         let selections = multiSanitizedSelections
         guard let currentPrimary = selections.first(where: { $0.isPrimary })?.range ?? selections.last?.range else { return }
         let continuingSession = occurrenceTerm != nil
-        if occurrenceTerm == nil { occurrenceAdded = [] }
+        var restartCursor: NSRange?
         if occurrenceTerm == nil {
-            // External replacement clears offsets, not the retained native or
-            // Multi-Selection. Start at its actual primary and extend the full
-            // current selection on this same keypress, including empty extras.
+            occurrenceAdded = []
+            if let seed = occurrenceRestartSeed,
+               let current = validatedOccurrenceRestart(seed, selections: selections) {
+                // AppKit's first native range may now contain a different word.
+                // Revalidate the old logical term with retained current ranges;
+                // recompute its matches from this Source before using its cursor.
+                occurrenceTerm = seed.term
+                occurrenceWholeWord = seed.wholeWord
+                occurrenceAdded = current
+                restartCursor = seed.additionCursor
+            }
+            // A pending restart belongs to this one Add Next. If no retained
+            // range still matches, fall through to the actual primary instead.
+            occurrenceRestartSeed = nil
+        }
+        if occurrenceTerm == nil {
+            // An unrelated selection or an unvalidated seed starts a fresh
+            // session at the actual primary, using only the current Source.
+            // Retained empty selections are not occurrences.
             guard let start = MarkdownEditing.occurrenceTerm(in: editorStateForOccurrences(currentPrimary))
             else { return }
             occurrenceTerm = start.term
@@ -64,7 +88,7 @@ extension NativeEditorTextView {
                 occurrenceAdded = selections.map(\.range).filter { matches.contains($0) }
             }
         }
-        let primary = continuingSession ? occurrenceAdded.last ?? currentPrimary : currentPrimary
+        let primary = restartCursor ?? (continuingSession ? occurrenceAdded.last ?? currentPrimary : currentPrimary)
         guard let term = occurrenceTerm,
               let next = MarkdownEditing.nextOccurrence(
                   of: term,
@@ -216,11 +240,45 @@ extension NativeEditorTextView {
         }
     }
 
-    /// Any selection change the user makes outside the session ends it.
-    func occurrenceSessionEndedByExternalSelection() {
-        guard !occurrenceApplying else { return }
+    /// Capture only the open logical session. The cursor is not translated
+    /// through an edit and is never a stale match for the replacement Source.
+    var occurrenceSeedForExternalReplacement: OccurrenceRestartSeed? {
+        guard let occurrenceTerm, let last = occurrenceAdded.last else { return nil }
+        return OccurrenceRestartSeed(
+            term: occurrenceTerm, wholeWord: occurrenceWholeWord, additionCursor: last
+        )
+    }
+
+    /// Complete one accepted replacement using the state captured before it.
+    /// With no open session, this also discards an unconsumed seed: two Source
+    /// replacements do not resurrect a session from the first one's content.
+    func occurrenceSessionEndedByExternalReplacement(seed: OccurrenceRestartSeed?) {
+        occurrenceRestartSeed = seed
         occurrenceTerm = nil
         occurrenceAdded = []
+    }
+
+    /// Any selection change the user makes outside the session ends it and
+    /// clears a pending restart. Selection actions may not consume a stale seed.
+    func occurrenceSessionEndedByExternalSelection() {
+        guard !occurrenceApplying else { return }
+        occurrenceRestartSeed = nil
+        occurrenceTerm = nil
+        occurrenceAdded = []
+    }
+
+    /// At least one retained nonempty range must match the old term in the
+    /// current Source. Other retained ranges (for example "dog") stay selected
+    /// without entering `occurrenceAdded`; empty extras never validate a seed.
+    private func validatedOccurrenceRestart(
+        _ seed: OccurrenceRestartSeed,
+        selections: [(range: NSRange, isPrimary: Bool)]
+    ) -> [NSRange]? {
+        let matches = Set(MarkdownEditing.occurrences(
+            of: seed.term, wholeWord: seed.wholeWord, in: string
+        ).map { NSRange(location: $0.lowerBound, length: $0.count) })
+        let current = selections.map(\.range).filter { matches.contains($0) }
+        return current.isEmpty ? nil : current
     }
 
     private func editorStateForOccurrences(_ range: NSRange) -> EditorState {
@@ -234,6 +292,9 @@ extension NativeEditorTextView {
         case #selector(skinnyDipAddNextOccurrence(_:)), #selector(skinnyDipSelectAllOccurrences(_:)):
             if occurrenceTerm != nil { return true }
             let selections = multiSanitizedSelections
+            if let seed = occurrenceRestartSeed,
+               action == #selector(skinnyDipAddNextOccurrence(_:)),
+               validatedOccurrenceRestart(seed, selections: selections) != nil { return true }
             guard let primary = selections.first(where: { $0.isPrimary })?.range ?? selections.last?.range else { return false }
             return MarkdownEditing.occurrenceTerm(in: editorStateForOccurrences(primary)) != nil
         case #selector(skinnyDipUndoSelection(_:)):
