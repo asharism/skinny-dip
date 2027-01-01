@@ -20,6 +20,9 @@ struct FormatCommands: Commands {
             Button("Italic") { send(WrapCommands.italicSelector) }
                 .keyboardShortcut("i")
 
+            // Insert Table: a fixed 2-column skeleton at an empty-line caret.
+            Button("Insert Table") { send(#selector(NativeEditorTextView.skinnyDipInsertTable(_:))) }
+
             // Links: ⌘K (#94)
             Divider()
             Button("Link") { send(#selector(NativeEditorTextView.skinnyDipInsertLink(_:))) }

@@ -32,8 +32,9 @@ public func highlightSpans(in source: String) -> [HighlightSpan] {
 }
 
 /// Converts swift-markdown's 1-based (line, UTF-8 column) locations to UTF-8
-/// offsets, and UTF-8 offsets to UTF-16 offsets.
-private struct SourceMap {
+/// offsets, and UTF-8 offsets to UTF-16 offsets. Package-internal so editing
+/// commands and the highlighter use the same source-coordinate contract.
+struct SourceMap {
     let bytes: [UInt8]
     /// UTF-8 offset where each line starts. Lines end at `\n`, `\r\n` or `\r`, as in cmark.
     let lineStarts: [Int]
@@ -70,6 +71,13 @@ private struct SourceMap {
     func offset(_ location: SourceLocation) -> Int {
         let line = min(max(location.line - 1, 0), lineStarts.count - 1)
         return min(max(lineStarts[line] + location.column - 1, 0), bytes.count)
+    }
+
+    func containsUTF16Offset(_ offset: Int, in markup: some Markup, includingEnd: Bool = false) -> Bool {
+        guard let range = markup.range else { return false }
+        let lower = self.offset(range.lowerBound)
+        let upper = self.offset(range.upperBound)
+        return offset >= lower && (includingEnd ? offset <= upper : offset < upper)
     }
 
     /// The end of the content of the line holding `offset`, before its line break.
