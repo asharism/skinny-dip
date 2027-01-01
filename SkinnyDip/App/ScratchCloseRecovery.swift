@@ -61,7 +61,8 @@ private struct ScratchCloseRecoveryBanner: NSViewRepresentable {
 
     func makeNSView(context: Context) -> ScratchCloseRecoveryNativeBanner {
         let view = ScratchCloseRecoveryNativeBanner(theme: theme)
-        view.copyAction = { [weak model] in
+        view.copyAction = { [weak model, markdown] in
+            // Capture only the Source accessor, not self and its native window.
             guard let model, model.window != nil else { return }
             model.copyACopy(markdown: markdown())
         }
