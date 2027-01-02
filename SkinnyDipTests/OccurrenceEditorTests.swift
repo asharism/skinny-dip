@@ -914,6 +914,73 @@ struct OccurrenceEditorTests {
         #expect(textView.undoManager?.canUndo == false)
     }
 
+    @Test func nativeOccurrenceUndoRestoresRecordedPrimaryAndSession() throws {
+        let harness = NativeEditorHarness(text: "cat one cat cat", debugManagedInputHistory: true)
+        defer { harness.teardown() }
+        let textView = try harness.focus()
+        let caret0 = NSRange(location: 0, length: 0)
+        let cat0 = NSRange(location: 0, length: 3)
+        let cat8 = NSRange(location: 8, length: 3)
+        let cat12 = NSRange(location: 12, length: 3)
+        let undoCount = try #require(harness.undoRegistrationCount)
+
+        // Acquire a genuine session before constructing the exact predecessor.
+        textView.setSelectedRange(caret0)
+        harness.press("d", .command, keyCode: 2)
+        textView.multiRestoreSelections(NativeEditorTextView.MultiSelectionSnapshot(
+            selections: [(cat0, false), (cat8, true)],
+            affinity: .upstream
+        ))
+        textView.setSelectedRanges(
+            [cat8, cat0].map { NSValue(range: $0) },
+            affinity: .upstream, stillSelecting: false
+        )
+
+        let assertNativePredecessor = {
+            #expect(textView.selectedRange() == cat8)
+            #expect(textView.selectedRanges.map(\.rangeValue) == [cat0, cat8])
+            #expect(textView.multiSanitizedSelections.map { [$0.range.location, $0.range.length, $0.isPrimary ? 1 : 0] } == [
+                [0, 3, 0], [8, 3, 1],
+            ])
+            #expect(textView.multiSelectionSnapshot.usesNativeRanges)
+            #expect(textView.multiExtras.isEmpty)
+            #expect(textView.selectionAffinity == .upstream)
+            #expect(textView.occurrenceTerm == "cat")
+            #expect(textView.occurrenceWholeWord)
+            #expect(textView.occurrenceAdded == [cat0])
+            #expect(textView.occurrenceSearchCursor == caret0)
+            #expect(textView.string == "cat one cat cat")
+            #expect(harness.undoRegistrationCount == undoCount)
+        }
+        assertNativePredecessor()
+
+        let addCat12 = {
+            harness.press("d", .command, keyCode: 2)
+            #expect(textView.occurrenceAdded == [cat0, cat12])
+            #expect(textView.occurrenceSearchCursor == cat12)
+            #expect(textView.selectedRanges.map(\.rangeValue) == [cat0, cat8, cat12])
+            // New native additions keep their established document-first primary.
+            #expect(textView.selectedRange() == cat0)
+            #expect(textView.selectionAffinity == .downstream)
+            #expect(textView.multiSelectionSnapshot.usesNativeRanges)
+            #expect(textView.occurrenceTerm == "cat")
+            #expect(textView.occurrenceWholeWord)
+            #expect(textView.string == "cat one cat cat")
+            #expect(harness.undoRegistrationCount == undoCount)
+        }
+        addCat12()
+
+        // Exact Undo must restore primary8, not promote document-first cat0.
+        harness.press("u", .command, keyCode: 32)
+        assertNativePredecessor()
+
+        // The restored cursor, not native primary8, drives the next addition.
+        addCat12()
+        harness.press("u", .command, keyCode: 32)
+        assertNativePredecessor()
+        #expect(textView.undoManager?.canUndo == false)
+    }
+
     @Test func singleSetterRangeChangeInvalidatesEvenWithAnUnchangedPrimaryAPIValue() throws {
         let harness = NativeEditorHarness(text: "cat cat")
         defer { harness.teardown() }

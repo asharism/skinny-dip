@@ -94,11 +94,11 @@ extension NativeEditorTextView {
         }
     }
 
-    /// AppKit cannot restore an arbitrary primary among several nonempty ranges:
-    /// `setSelectedRanges` picks their first range. Record whether AppKit owned
-    /// multiple ranges so native edits can retain that representation. Other
-    /// snapshots keep their historical primary in `selectedRange`; `multiExtras`
-    /// and `drawBackground` support their nonempty spans and empty carets.
+    /// AppKit takes the primary for several nonempty ranges from the first range
+    /// supplied to `setSelectedRanges`. Record whether AppKit owned multiple
+    /// ranges so exact native restoration can supply its recorded primary first.
+    /// Other snapshots keep their historical primary in `selectedRange`;
+    /// `multiExtras` and `drawBackground` support their nonempty spans and empty carets.
     struct MultiSelectionSnapshot {
         var selections: [(range: NSRange, isPrimary: Bool)]
         var affinity: NSSelectionAffinity
@@ -139,12 +139,17 @@ extension NativeEditorTextView {
         // occurrence session. Real external edits invalidate that session in
         // the coordinator after restoring this snapshot.
         occurrenceApplying = true
-        // Only genuine native multiple ranges return to AppKit, and only when
-        // every restored range is nonempty. A primary-plus-extras selection can
-        // also become entirely nonempty after wrapping; keep its historical
-        // primary rather than letting AppKit promote the first range.
+        // Genuine native restoration supplies its recorded primary first and
+        // keeps other ranges in document order. A primary-plus-extras selection
+        // can also become entirely nonempty after wrapping; keep its historical
+        // primary rather than falsifying native ownership.
         if snapshot.usesNativeRanges && merged.allSatisfy({ $0.range.length > 0 }) {
-            setSelectedRanges(merged.map { NSValue(range: $0.range) }, affinity: snapshot.affinity, stillSelecting: false)
+            var nativeOrdered = merged
+            if let primaryIndex = nativeOrdered.firstIndex(where: { $0.isPrimary }) {
+                let recordedPrimary = nativeOrdered.remove(at: primaryIndex)
+                nativeOrdered.insert(recordedPrimary, at: 0)
+            }
+            setSelectedRanges(nativeOrdered.map { NSValue(range: $0.range) }, affinity: snapshot.affinity, stillSelecting: false)
             multiExtras = []
         } else if skipPrimaryAffinity {
             // Selection-only backtick moves must leave an empty AppKit caret's
