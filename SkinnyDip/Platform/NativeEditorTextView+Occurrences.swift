@@ -344,8 +344,31 @@ extension NativeEditorTextView {
             // nonempty ranges in Multi-Selection state. AppKit's selectedRanges
             // contains only the primary there; do not discard the other ranges
             // merely because the removed occurrence is not that primary.
+            // Keep exactly one valid primary when a custom predecessor did not
+            // yield an exact command step. Readback can merge overlapping native
+            // ranges even though the unsanitized live state has every addition.
+            // Never manufacture a text/occurrence declaration from physical order.
             let before = multiSelectionSnapshot
-            let remaining = before.selections.filter { $0.range != removed }
+            let removedWasPrimary = before.selections.first { $0.range == removed }?.isPrimary == true
+            var remaining: [(range: NSRange, isPrimary: Bool)] = []
+            for selection in before.selections {
+                guard selection.range != removed,
+                      !remaining.contains(where: { $0.range == selection.range }) else { continue }
+                remaining.append((
+                    range: selection.range,
+                    isPrimary: selection.isPrimary && !removedWasPrimary
+                ))
+            }
+            if !remaining.contains(where: { $0.isPrimary }),
+               let primary = occurrenceAdded.last,
+               let index = remaining.firstIndex(where: { $0.range == primary }) {
+                remaining[index].isPrimary = true
+            }
+            if let index = remaining.firstIndex(where: { $0.isPrimary }) {
+                for other in remaining.indices where other != index {
+                    remaining[other].isPrimary = false
+                }
+            }
             multiRestoreAfterExternalReplacement(MultiSelectionSnapshot(
                 selections: remaining, affinity: before.affinity
             ))
@@ -705,10 +728,17 @@ extension NativeEditorTextView {
     }
 
     func validatedBacktickLogicalPrimary(ranges: [NSRange]? = nil) -> NSRange? {
-        let native = ranges ?? selectedRanges.map(\.rangeValue)
-        guard let primary = validatedOccurrenceLogicalPrimary(ranges: native)
-                            ?? validatedTextEditLogicalPrimary(ranges: native),
-              primary != native.min(by: { $0.location < $1.location })
+        // An explicit range argument means AppKit's plural projection. With
+        // no override, one native primary PLUS nonempty extras is already the
+        // custom presentation: it must not be rejected as though it were sole.
+        let physicalFirst: NSRange? = if let ranges {
+            ranges.min(by: { $0.location < $1.location })
+        } else if selectedRanges.count == 1 && !multiExtras.isEmpty { nil } else {
+            selectedRanges.map(\.rangeValue).min(by: { $0.location < $1.location })
+        }
+        guard let primary = validatedOccurrenceLogicalPrimary(ranges: ranges ?? selectedRanges.map(\.rangeValue))
+                            ?? validatedTextEditLogicalPrimary(ranges: ranges ?? selectedRanges.map(\.rangeValue)),
+              primary != physicalFirst
         else { return nil }
         return primary
     }
@@ -727,7 +757,9 @@ extension NativeEditorTextView {
               occurrenceSelectionOwner == nil, occurrenceTerm == nil,
               occurrenceAdded.isEmpty, occurrenceSearchCursor == nil,
               occurrenceSelectionHistory.isEmpty, occurrenceSelectAllHistory == nil,
-              occurrenceRestartSeed == nil, hasExactMembership,
+              // The one-shot seed belongs only to search restart. A historical
+              // range declaration is independent of that pending search cursor.
+              hasExactMembership,
               allRanges.count == declaration.ranges.count,
               allRanges.count == Set(allRanges).count,
               Set(allRanges) == declaration.ranges,

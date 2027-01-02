@@ -269,7 +269,9 @@ extension NativeEditorTextView {
 
     /// External document replacement entry point used by NativeEditorView.
     /// Native edits call the general snapshot restorer directly.
-    func multiRestoreAfterExternalReplacement(_ snapshot: MultiSelectionSnapshot) {
+    func multiRestoreAfterExternalReplacement(
+        _ snapshot: MultiSelectionSnapshot
+    ) -> Bool {
         multiRestoreSelections(snapshot)
     }
 
@@ -392,7 +394,12 @@ extension NativeEditorTextView {
         let preservingBacktickLogicalPrimary = preservingBacktickLogicalPrimary
             || redo?.logicalPrimaryAfterTextEdit != nil
             || afterSnapshot?.logicalPrimaryAfterTextEdit != nil
-        let livePrimary = preservingBacktickLogicalPrimary ? validatedBacktickLogicalPrimary() : nil
+        // Capture the independently validated BEFORE identity at the shared
+        // undoable-edit boundary, regardless of which ordinary key route won.
+        // An explicit replay or accepted marked edit may supply its own proof;
+        // an unadmitted marked composition must not become selection authority.
+        let livePrimary = (!hasMarkedText() || preservingBacktickLogicalPrimary)
+            ? validatedBacktickLogicalPrimary() : nil
         if let livePrimary {
             // Read the semantic primary BEFORE ordinary text-change lifecycle
             // cleanup erases its occurrence owner. This is not a session proof.

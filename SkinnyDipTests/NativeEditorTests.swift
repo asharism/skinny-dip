@@ -1311,6 +1311,52 @@ struct NativeEditorTests {
         #expect(Data(harness.model.text.utf8) == Data(externalSource.utf8))
     }
 
+    /// Exact UTF-16 boundaries and affinity round-trip through either Unicode
+    /// direction even though canonical String equality is unchanged.
+    @Test(arguments: [false, true])
+    func externalNormalizationReloadRoundTripsNativeSelections(precomposedFirst: Bool) throws {
+        let decomposed = "e\u{301} cat cat"
+        let precomposed = "\u{e9} cat cat"
+        let source = precomposedFirst ? precomposed : decomposed
+        let external = precomposedFirst ? decomposed : precomposed
+        #expect(source == external)
+        #expect(source.data(using: .utf8) != external.data(using: .utf8))
+        let harness = NativeEditorHarness(text: source, debugManagedInputHistory: true)
+        defer { harness.teardown() }
+        let editor = try harness.focus()
+        let prefix = NSRange(location: 3, length: 2)
+        let last = NSRange(location: 7, length: source.utf16.count - 7)
+        let externalLast = NSRange(location: 7, length: precomposedFirst ? 3 : 2)
+        editor.setSelectedRanges([last, prefix].map { NSValue(range: $0) },
+                                 affinity: .upstream, stillSelecting: false)
+        let before = editor.multiSelectionSnapshot
+        #expect(before.logicalPrimaryAfterTextEdit == nil)
+        #expect(before.textEditSource == nil)
+        let registrations = try #require(harness.undoRegistrationCount)
+        harness.coordinator.replaceBindingFromOutside(external)
+        harness.update()
+        func assertForm(_ text: String, last: NSRange) {
+            #expect(Data(editor.string.utf8) == Data(text.utf8))
+            #expect(Data(harness.model.text.utf8) == Data(text.utf8))
+            #expect(editor.selectedRanges.map(\.rangeValue) == [prefix, last])
+            #expect(editor.selectedRange() == prefix)
+            #expect(editor.selectionAffinity == .upstream)
+            #expect(editor.multiExtras.isEmpty)
+            #expect(editor.occurrenceTerm == nil)
+            #expect(editor.occurrenceSelectionOwner == nil)
+        }
+        assertForm(external, last: externalLast)
+        #expect(harness.undoRegistrationCount == registrations + 1)
+        editor.undoManager?.undo()
+        assertForm(source, last: last)
+        #expect(editor.multiSelectionSnapshotsEqual(editor.multiSelectionSnapshot, before))
+        #expect(harness.undoRegistrationCount == registrations + 2)
+        editor.undoManager?.redo()
+        assertForm(external, last: externalLast)
+        #expect(harness.undoRegistrationCount == registrations + 3)
+        #expect(harness.coordinator.flushPendingEdit() == nil)
+    }
+
     @Test func servicesWriteSelectionReturnsSuccessAndPreservesMarkdown() {
         let source = "one **two** three"
         let pasteboard = NSPasteboard(name: .init("SkinnyDipTests.services.\(UUID().uuidString)"))

@@ -57,8 +57,18 @@ struct NativeEditorView: NSViewRepresentable {
 #endif
         /// The text the binding last saw from us, so an update that carries it is no echo.
         private var lastEditorText: String
+        /// SwiftUI may still have a replace-all queued when native Undo already
+        /// changed the source. Debounce delivery must not overwrite that old text.
+        private var pendingExternalBindingText: String?
+        private var pendingExternalBindingTask: Task<Void, Never>?
         private var isApplyingRemoteEdit = false
         private var isBindingSyncPending = false
+        /// The queued replacement still owns the binding while SwiftUI has
+        /// not delivered it to this native view.
+        private var hasPendingNativeUndoExternalBinding: Bool {
+            isBindingSyncPending &&
+                !parent.text.utf16.elementsEqual(lastEditorText.utf16)
+        }
         private var debounceTask: Task<Void, Never>?
         private var viewportScheduled = false
         private var lastTextWidth: CGFloat?
@@ -169,15 +179,19 @@ struct NativeEditorView: NSViewRepresentable {
                 gutter.isVisible = parent.showsLineNumbers
                 applyGutterInsets(to: textView)
             }
-            guard let textView, parent.text != lastEditorText, !isBindingSyncPending, !isApplyingRemoteEdit else { return }
+            guard let textView,
+                  !parent.text.utf16.elementsEqual(lastEditorText.utf16),
+                  !hasPendingNativeUndoExternalBinding,
+                  !isBindingSyncPending, !isApplyingRemoteEdit else { return }
             if ScratchSession.shared.isStaleSaveEcho(parent.text, in: textView.window) {
                 isBindingSyncPending = true
                 DispatchQueue.main.async { [weak self] in
-                    guard let self, let textView = self.textView else { return }
+                    guard let self, let textView = self.textView,
+                          !self.hasPendingNativeUndoExternalBinding else { return }
                     self.isBindingSyncPending = false
                     let current = textView.string
                     self.lastEditorText = current
-                    if self.parent.text != current {
+                    if !self.parent.text.utf16.elementsEqual(current.utf16) {
                         self.parent.text = current
                         ScratchSession.shared.noteCommittedEdit(in: textView.window, text: current)
                     }
@@ -228,7 +242,7 @@ struct NativeEditorView: NSViewRepresentable {
             cancelReflowRestore()
             // Identical reloads are not edits: preserve undo, selection affinity,
             // and the reader's viewport, including an off-screen primary.
-            guard textView.string != text else {
+            guard !textView.string.utf16.elementsEqual(text.utf16) else {
                 lastEditorText = text
                 return
             }
@@ -270,7 +284,12 @@ struct NativeEditorView: NSViewRepresentable {
             defer { if ownsGroup { undoManager?.endUndoGrouping() } }
             textView.undoManager?.registerUndo(withTarget: textView) { [weak self] textView in
                 guard let self else { return }
-                let fromNewText = textView.string == newText
+                let atNewEndpoint = textView.string.utf16.elementsEqual(newText.utf16)
+                let atOldEndpoint = textView.string.utf16.elementsEqual(oldText.utf16)
+                // Canonical equality cannot choose an edit direction. Refuse
+                // ambiguous endpoints rather than overwriting unrelated Source.
+                guard atNewEndpoint != atOldEndpoint else { return }
+                let fromNewText = atNewEndpoint
                 guard self.performReplacement(
                     with: fromNewText ? oldText : newText,
                     attributes: self.theme.baseAttributes,
@@ -321,7 +340,8 @@ struct NativeEditorView: NSViewRepresentable {
             nativeEditorTrace("REPLACEMENT phase:before-save modelSource:\(parent.text.debugDescription) nativeSource:\(textView.string.debugDescription) snapshot:\(snapshot.selections) primary:\(textView.selectedRange()) term:\(textView.occurrenceTerm ?? "nil") added:\(textView.occurrenceAdded) group:\(textView.undoManager?.groupingLevel ?? -1)")
 #endif
             completeAcceptedReplacement(
-                of: textView, snapshot: snapshot, occurrenceRestartSeed: restartSeed
+                of: textView, snapshot: snapshot,
+                occurrenceRestartSeed: restartSeed
             )
             return true
         }
@@ -341,8 +361,8 @@ struct NativeEditorView: NSViewRepresentable {
             cancelReflowRestore()
             textView.multiRestoreAfterExternalReplacement(snapshot)
             // Snapshot restoration has already installed any valid Source-bound
-            // selection declaration. Clear only the old occurrence owner/session;
-            // restoring old text must not erase its independently proven primary.
+            // selection declaration. Clear only the old occurrence session;
+            // the pending seed is search state, not selection authority.
             textView.occurrenceSessionEndedByExternalReplacement(seed: occurrenceRestartSeed)
 #if DEBUG
             nativeEditorTrace("REPLACEMENT phase:end currentSource:\(textView.string.debugDescription) modelSource:\(parent.text.debugDescription) range:\(textView.selectedRange()) term:\(textView.occurrenceTerm ?? "nil") added:\(textView.occurrenceAdded)")
@@ -411,7 +431,7 @@ struct NativeEditorView: NSViewRepresentable {
             lastEditorText = newText
             // An undo that lands before the debounce leaves the binding as it was.
             // Marking that schedules an autosave of a file that did not change.
-            if parent.text != newText {
+            if !parent.text.utf16.elementsEqual(newText.utf16) {
                 parent.text = newText
                 ScratchSession.shared.noteCommittedEdit(in: textView.window, text: newText)
             }
@@ -512,7 +532,7 @@ struct NativeEditorView: NSViewRepresentable {
                 // binding already holding the restored text.
                 let current = textView.string
                 self.lastEditorText = current
-                guard self.parent.text != current else { return }
+                guard !self.parent.text.utf16.elementsEqual(current.utf16) else { return }
                 self.parent.text = current
                 ScratchSession.shared.noteCommittedEdit(in: textView.window, text: current)
             }
@@ -548,17 +568,65 @@ struct NativeEditorView: NSViewRepresentable {
             // Reconcile a real history edit whose delegate notification is late
             // or absent. Exact bytes leave a normalization-only reload alone.
             // This records no edit and adds no Undo/Redo registration.
+            guard let textView else { return }
+            if hasPendingNativeUndoExternalBinding {
+                if pendingExternalBindingText == nil {
+                    pendingExternalBindingText = parent.text
+                }
+                // The editor (not the historical lastEditorText snapshot) is
+                // the authoritative native after-edit value at this boundary.
+                commitPendingNativeUndoText(in: textView)
+                return
+            }
             if notification.name == .NSUndoManagerDidUndoChange || notification.name == .NSUndoManagerDidRedoChange,
-               let textView, !isApplyingRemoteEdit, !isBindingSyncPending,
-               parent.text.utf8.elementsEqual(lastEditorText.utf8), textView.string != lastEditorText {
+               !isApplyingRemoteEdit, !isBindingSyncPending,
+               parent.text.utf16.elementsEqual(lastEditorText.utf16),
+               !textView.string.utf16.elementsEqual(lastEditorText.utf16) {
                 recordLocalChange(in: textView)
+            }
+            if hasPendingNativeUndoExternalBinding {
+                scheduleFlushPendingNativeUndoExternalBinding()
+                return
             }
             // AppKit posts these mid-group; read the state once the edit is done.
             DispatchQueue.main.async { [weak self] in
-                guard let self else { return }
-                if self.parent.canUndo != self.undoManager.canUndo { self.parent.canUndo = self.undoManager.canUndo }
+                guard let self, !self.hasPendingNativeUndoExternalBinding else { return }
                 if self.parent.canRedo != self.undoManager.canRedo { self.parent.canRedo = self.undoManager.canRedo }
             }
+        }
+
+        /// Finish the actual pending binding update before allowing another one.
+        /// A native Undo/Redo is an after-edit notification: reading the view at
+        /// this checkpoint must never publish a pre-Undo snapshot.
+        private func commitPendingNativeUndoText(in textView: NativeEditorTextView) {
+            isBindingSyncPending = false
+            debounceTask?.cancel()
+            pendingExternalBindingTask?.cancel()
+            let current = textView.string
+            lastEditorText = current
+            if !parent.text.utf16.elementsEqual(current.utf16) {
+                parent.text = current
+                ScratchSession.shared.noteCommittedEdit(in: textView.window, text: current)
+            }
+            if parent.canUndo != undoManager.canUndo { parent.canUndo = undoManager.canUndo }
+            if parent.canRedo != undoManager.canRedo { parent.canRedo = undoManager.canRedo }
+        }
+
+        private func scheduleFlushPendingNativeUndoExternalBinding() {
+            guard pendingExternalBindingTask == nil else { return }
+            pendingExternalBindingTask = Task { @MainActor [weak self] in
+                await Task.yield()
+                self?.flushPendingNativeUndoExternalBinding()
+            }
+        }
+
+        private func flushPendingNativeUndoExternalBinding() {
+            guard let pendingText = pendingExternalBindingText,
+                  parent.text.utf16.elementsEqual(pendingText.utf16) else { return }
+            pendingExternalBindingText = nil
+            pendingExternalBindingTask = nil
+            if parent.canUndo != undoManager.canUndo { parent.canUndo = undoManager.canUndo }
+            if parent.canRedo != undoManager.canRedo { parent.canRedo = undoManager.canRedo }
         }
 
         // MARK: Line numbers (#76)
