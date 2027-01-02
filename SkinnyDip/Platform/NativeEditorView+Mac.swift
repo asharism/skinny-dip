@@ -405,6 +405,10 @@ struct NativeEditorView: NSViewRepresentable {
 
         func textDidChange(_ notification: Notification) {
             guard let textView, !isApplyingRemoteEdit else { return }
+            recordLocalChange(in: textView)
+        }
+
+        private func recordLocalChange(in textView: NativeEditorTextView) {
             // A text edit invalidates the occurrence session's term and ranges.
             textView.occurrenceSessionEndedByExternalSelection()
             textView.splitSelectionDidMove()
@@ -465,6 +469,14 @@ struct NativeEditorView: NSViewRepresentable {
         }
 
         @objc private func undoStateChanged(_ notification: Notification) {
+            // Reconcile a real history edit whose delegate notification is late
+            // or absent. Binding equality leaves a moved external Source alone.
+            // This records no edit and adds no Undo/Redo registration.
+            if notification.name == .NSUndoManagerDidUndoChange || notification.name == .NSUndoManagerDidRedoChange,
+               let textView, !isApplyingRemoteEdit, !isBindingSyncPending,
+               parent.text == lastEditorText, textView.string != lastEditorText {
+                recordLocalChange(in: textView)
+            }
             // AppKit posts these mid-group; read the state once the edit is done.
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
