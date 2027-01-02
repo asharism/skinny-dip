@@ -1348,6 +1348,34 @@ struct CanonicallyEquivalentScratchCloseTests {
         }
     }
 
+    @Test func emptyRetirementKeepsTheOpenNativeHostForLaterEdits() async throws {
+        try await withHostedDocumentFixture { fixture in
+            let session = ScratchSession.shared
+            let host = try await fixture.makeHost(text: "A\n")
+            let id = try #require(session.scratchID(for: host.document))
+            let window = host.window
+            host.editor.insertText("", replacementRange: NSRange(location: 0, length: host.editor.string.utf16.count))
+            // Wait for the real 200 ms native + 1 s Scratch debounces. An
+            // empty durable checkpoint must not detach this still-open Source.
+            try await Task.sleep(for: .milliseconds(1_650))
+            #expect(try !session.store.open().contains { $0.id == id })
+            #expect(!session.isUnflushed(window))
+            let later = "later genuine edit\n"
+            host.editor.insertText(later,
+                replacementRange: NSRange(location: 0, length: host.editor.string.utf16.count))
+            let deadline = Date().addingTimeInterval(5)
+            var persisted = ""
+            while persisted != later || session.isUnflushed(window), Date() < deadline {
+                try await Task.sleep(for: .milliseconds(25))
+                persisted = try session.store.open().first { $0.id == id }?.text ?? ""
+            }
+            #expect(Data(persisted.utf8) == Data(later.utf8))
+            #expect(!session.isUnflushed(window))
+            window.performClose(nil)
+            #expect(try Data(contentsOf: session.store.root.appendingPathComponent("Closed/\(id.uuidString).md")) == Data(later.utf8))
+        }
+    }
+
     @Test func decomposedDebounceReachesSessionAndAcceptedClose() async throws {
         try await withHostedDocumentFixture { fixture in
             let composed = "Café"

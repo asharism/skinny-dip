@@ -630,7 +630,11 @@ final class ScratchSession: ObservableObject {
             return false
         }
         presentReopenRecovery(id, resolved: true)
-        if isEmptyRetirement { settleRetiredEmpty(id) }
+        if isEmptyRetirement, lives[id] != nil,
+           let checkpoint = acknowledged[id], sameWrite(checkpoint, checkpoint) {
+            retiredCheckpoints[id] = checkpoint
+            unflushed.remove(id)
+        }
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
             self.refreshClosed()
@@ -724,9 +728,8 @@ final class ScratchSession: ObservableObject {
             attemptedRetries.removeValue(forKey: id)
             acknowledged[id] = bindSaved(snapshot, to: receipt)
             if receipt.disposition == .retired {
-                settleRetiredEmpty(id)
-                publishTabsChange()
-                return
+                retiredCheckpoints[id] = acknowledged[id]
+                unflushed.remove(id)
             }
             // Successful persistence acknowledges this generation; finishReopen
             // removes the transaction only after its guarded disk finalization.
@@ -768,7 +771,10 @@ final class ScratchSession: ObservableObject {
             let admission = snapshot.admission
             let receipt = try store.save(id: id, text: snapshot.text, meta: snapshot.meta) { admission.isCurrent }
             acknowledged[id] = bindSaved(snapshot, to: receipt)
-            if receipt.disposition == .retired { settleRetiredEmpty(id) }
+            if receipt.disposition == .retired {
+                retiredCheckpoints[id] = acknowledged[id]
+                unflushed.remove(id)
+            }
             failedScratchSaves.remove(id)
             ackSnapshot(id: id, snapshot: snapshot)
             return true
