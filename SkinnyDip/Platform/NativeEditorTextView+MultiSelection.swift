@@ -199,8 +199,11 @@ extension NativeEditorTextView {
                 )
             }
         }
-        if snapshot.usesNativeRanges && (merged.allSatisfy({ $0.range.length > 0 })
-            || (snapshot.logicalPrimaryAfterTextEdit != nil && merged.count > 1)) {
+        if snapshot.usesNativeRanges && merged.allSatisfy({ $0.range.length > 0 })
+            // Empty custom selections are restored through their physical
+            // primary and extras; AppKit cannot read them back as native plurals.
+            && !(snapshot.logicalPrimaryAfterTextEdit != nil
+                && merged.contains(where: { $0.range.length == 0 })) {
             let canonical = merged.sorted { $0.range.location < $1.range.location }
             guard Set(merged.map(\.range)).count == merged.count else { return false }
             setSelectedRanges(
@@ -378,10 +381,9 @@ extension NativeEditorTextView {
         preservingBacktickLogicalPrimary: Bool
     ) -> MultiApplyOutcome {
         var before = multiSelectionSnapshot
-        let ranges = selectedRanges.map(\.rangeValue)
-        let livePrimary = validatedOccurrenceLogicalPrimary(ranges: ranges)
-            ?? validatedTextEditLogicalPrimary(ranges: ranges)
-        if preservingBacktickLogicalPrimary, let livePrimary {
+        let livePrimary = preservingBacktickLogicalPrimary
+            ? validatedBacktickLogicalPrimary() : nil
+        if let livePrimary {
             // Read the semantic primary BEFORE ordinary text-change lifecycle
             // cleanup erases its occurrence owner. This is not a session proof.
             before.logicalPrimaryAfterTextEdit = livePrimary
@@ -398,8 +400,8 @@ extension NativeEditorTextView {
         let isMarker = { (span: MultiSpan) in span.range.length == 0 && span.replacement.isEmpty }
         let markersOnly = spans.allSatisfy(isMarker)
         let logical = destination.selections.filter(\.isPrimary)
-        if preservingBacktickLogicalPrimary, let livePrimary, afterSnapshot == nil,
-           !markersOnly, !spans.contains(where: isMarker), logical.count == 1,
+        if let livePrimary, afterSnapshot == nil,
+           !markersOnly, logical.count == 1,
            logical[0].range != destination.selections.map(\.range).min(by: {
                $0.location < $1.location
            }) {
@@ -412,6 +414,7 @@ extension NativeEditorTextView {
             destination.textEditSource = mapped.applied(to: EditorState(
                 text: string, selection: livePrimary.location..<NSMaxRange(livePrimary)
             )).text
+            destination.usesNativeRanges = after.allSatisfy { $0.0.length > 0 }
         }
         // No-op marker spans are never text proposals. Both an explicit
         // afterSnapshot and a literal replacement's old/new TextEdit can
@@ -619,8 +622,15 @@ extension NativeEditorTextView {
         else { return false }
         let selections = multiSanitizedSelections
         let spans = selections.map { MultiSpan(range: $0.range, replacement: text) }
-        let after = selections.map {
-            (NSRange(location: multiOffsetInNewText(NSMaxRange($0.range), spans: spans), length: 0), $0.isPrimary)
+        let after: [(range: NSRange, isPrimary: Bool)] = selections.map { selection in
+            // Replacing a nonempty selection leaves the caret after its new
+            // bytes, including preceding edits' shifts. Mapping its old upper
+            // bound instead can collapse onto the replacement's start. Empty
+            // input keeps the existing insertion mapping.
+            let location = selection.range.length == 0
+                ? multiOffsetInNewText(NSMaxRange(selection.range), spans: spans)
+                : multiOffsetInNewText(selection.range.location, spans: spans) + text.utf16.count
+            return (NSRange(location: location, length: 0), selection.isPrimary)
         }
 
         if let session = multiTypingSession,
@@ -648,15 +658,40 @@ extension NativeEditorTextView {
             }
             multiTypingSession = session
         } else {
-            // The ordinary all-literal Backtick fallback still owns one
-            // text-edit inverse. Preserve its previously proven nonfirst
-            // primary before the ordinary text lifecycle ends the session.
-            // A literal pair's two new carets are a custom Multi-Selection;
-            // its pre-edit nonempty occurrence ranges remain native on Undo.
+            // Only a proven nonphysical semantic primary opts into a
+            // source-bound literal inverse. Physical-first ordinary native
+            // ranges use the same native null projection as insertion commands.
+            let beforeSnapshot = preservingBacktickLogicalPrimary
+                ? validatedBacktickLogicalPrimary().map { _ in multiSelectionSnapshot } : nil
+            var destination: MultiSelectionSnapshot?
+            if var literal = beforeSnapshot {
+                let edit = TextEdit(
+                    spans: selections.map {
+                        TextEdit.Span(range: $0.range.location..<NSMaxRange($0.range), replacement: text)
+                    },
+                    selections: after.map { $0.range.location..<NSMaxRange($0.range) },
+                    primaryIndex: after.firstIndex(where: \.isPrimary) ?? 0
+                )
+                let destinations = edit.selections
+                let primary = edit.primaryIndex
+                let primaryRange = destinations[primary]
+                if primaryRange != destinations.min(by: { $0.lowerBound < $1.lowerBound }) {
+                    // Serialize only a nonphysical identity accepted before the
+                    // literal edit. The collapsed carets need a custom physical
+                    // primary plus extras, never AppKit's plural projection.
+                    literal.selections = zip(destinations, after).map { destination, selection in
+                        (NSRange(location: destination.lowerBound, length: destination.count), selection.isPrimary)
+                    }
+                    literal.logicalPrimaryAfterTextEdit = NSRange(location: primaryRange.lowerBound, length: primaryRange.count)
+                    literal.textEditSource = edit.applied(to: EditorState(text: self.string, selection: 0..<0)).text
+                    literal.usesNativeRanges = false
+                    destination = literal
+                }
+            }
             _ = multiApply(
                 spans, after: after,
-                usesNativeRanges: preservingBacktickLogicalPrimary
-                    && after.count > 1 && after.allSatisfy({ $0.0.length == 0 }) ? false : nil,
+                usesNativeRanges: destination == nil ? nil : false,
+                afterSnapshot: destination,
                 preservingBacktickLogicalPrimary: preservingBacktickLogicalPrimary
             )
         }

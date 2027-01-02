@@ -57,27 +57,20 @@ extension MarkdownEditing {
         if !backtickSkips.isEmpty {
             let skipRanges = backtickSkips.map { spans[$0].range }
             let duplicateClosers = Set(skipRanges).count != skipRanges.count
-            let source = state.text as NSString
+            let literalOffsets = Dictionary(grouping: spans.indices.filter {
+                spans[$0].replacement == "`"
+            }, by: { spans[$0].range.lowerBound })
             changes = spans.enumerated().filter { offset, marker in
-                guard backtickSkips.contains(offset), !duplicateClosers else { return true }
-                let literalCarets = spans.enumerated().filter { candidate, literal in
-                    guard candidate != offset, literal.replacement == "`",
-                          literal.range.lowerBound == marker.range.lowerBound ||
-                            literal.range.lowerBound == marker.range.lowerBound - 1
-                    else { return false }
-                    // A raw selection containing one literal tick produces a
-                    // real, unchanged nonempty replacement. It collides with
-                    // the adjacent closer marker too, but is never discarded:
-                    // unlike the marker it retains its exact inverse and
-                    // native delegate proposal. Changed text remains an
-                    // ordinary overlapping write and declines below.
-                    return literal.range.isEmpty ||
-                        source.substring(with: NSRange(literal.range)) == literal.replacement
-                }
-                // A closer's zero-width marker has no delta, so the literal
-                // collision cannot displace it. Other earlier writes still
-                // rebase both destinations normally below. Ambiguous or
-                // duplicated closers keep the original strict decline.
+                guard backtickSkips.contains(offset), !duplicateClosers,
+                      marker.range.isEmpty, marker.replacement.isEmpty
+                else { return true }
+                let literalCarets = literalOffsets[marker.range.lowerBound, default: []]
+                    .filter { $0 != offset }
+                // The verified Core skip has no text delta. Preserve every
+                // actual literal at its shared offset, including a changed
+                // raw replacement; only the metadata-only marker is removed.
+                // Earlier real writes rebase both destinations normally.
+                // Overlapping or duplicate literal writes keep the strict decline.
                 return literalCarets.count != 1
             }.map(\.element)
         }

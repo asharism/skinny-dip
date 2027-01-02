@@ -169,8 +169,7 @@ extension NativeEditorTextView {
         }
         var destination: MultiSelectionSnapshot?
         if acceptedMarkedBacktick == nil, !edit.isSelectionOnly,
-           let liveSemanticPrimary = validatedOccurrenceLogicalPrimary(ranges: selectedRanges.map(\.rangeValue))
-                ?? validatedTextEditLogicalPrimary(ranges: selectedRanges.map(\.rangeValue)) {
+           let liveSemanticPrimary = validatedBacktickLogicalPrimary() {
             // Opt in only when this exact input already has one validated
             // nonfirst, nonempty semantic primary. Native document-first ranges
             // alone cannot authorize a declaration in its text-Undo history.
@@ -181,14 +180,14 @@ extension NativeEditorTextView {
                 primaryIndex: before.selections.firstIndex(where: \.isPrimary) ?? max(before.selections.count - 1, 0)
             )
             var logical: NSRange?
-            for (range, isPrimary) in after where isPrimary && range.length > 0 {
+            for (range, isPrimary) in after where isPrimary {
                 logical = range
             }
             if let logical,
                logical != after.map(\.0).min(by: { $0.location < $1.location }) {
                 destination = MultiSelectionSnapshot(
                     selections: after.map { (range: $0.0, isPrimary: $0.1) }, affinity: before.affinity,
-                    usesNativeRanges: before.usesNativeRanges,
+                    usesNativeRanges: after.allSatisfy { $0.0.length > 0 },
                     logicalPrimaryAfterTextEdit: logical,
                     textEditSource: edit.applied(to: state).text
                 )

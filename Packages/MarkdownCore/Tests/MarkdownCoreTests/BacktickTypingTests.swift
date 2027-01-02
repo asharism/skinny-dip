@@ -108,7 +108,43 @@ struct BacktickTypingTests {
             ))
             #expect(literal.inverse(from: two).applied(to: literal.applied(to: two)) == two)
         }
+        for primaryIndex in 0..<3 {
+            let source = "``a`b`` y"
+            let state = EditorState(
+                text: source, selections: [3..<3, 4..<5, 8..<9], primaryIndex: primaryIndex
+            )
+            #expect(MarkdownRawCode(source).inline.contains { $0.contains(3) && $0.contains(4) })
+            let edit = try #require(MarkdownEditing.typeBacktick(in: state))
+            #expect(edit.spans == [
+                TextEdit.Span(range: 4..<5, replacement: "`"),
+                TextEdit.Span(range: 8..<8, replacement: "`"),
+                TextEdit.Span(range: 9..<9, replacement: "`"),
+            ])
+            #expect(edit.selections == [4..<4, 5..<5, 9..<10])
+            #expect(edit.primaryIndex == primaryIndex)
+            let after = edit.applied(to: state)
+            #expect(after == EditorState(
+                text: "``a```` `y`", selections: [4..<4, 5..<5, 9..<10], primaryIndex: primaryIndex
+            ))
+            #expect(edit.inverse(from: state).applied(to: after) == state)
+        }
         let two = EditorState(text: source, selections: [3..<3, 4..<5], primaryIndex: 1)
+
+        // The native mixed regressions acquire two cats, not the third. The
+        // unselected third cat remains Source, and both raw delimiters survive
+        // a literal replacement of only the enclosed word.
+        let mixedCases = [
+            ("cat one `cat` cat", [0..<3, 9..<12], "`cat` one ``` cat", [1..<4, 12..<12]),
+            ("`cat` one cat cat", [1..<4, 10..<13], "``` one `cat` cat", [2..<2, 9..<12]),
+            ("cat `one` cat cat", [0..<3, 10..<13], "`cat` `one` `cat` cat", [1..<4, 13..<16]),
+        ]
+        for (text, selections, forward, destinations) in mixedCases {
+            let state = EditorState(text: text, selections: selections, primaryIndex: 1)
+            let edit = try #require(MarkdownEditing.typeBacktick(in: state))
+            let after = edit.applied(to: state)
+            #expect(after == EditorState(text: forward, selections: destinations, primaryIndex: 1))
+            #expect(edit.inverse(from: state).applied(to: after) == state)
+        }
 
         let wrapSource = "`` `` y"
         for primaryIndex in 0..<3 {

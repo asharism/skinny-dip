@@ -826,59 +826,75 @@ struct BacktickEditorTests {
     }
 
     private func rawSkipAndOrdinaryWrapRetainEveryProposalAndInverse(_ primaryIndex: Int) async throws {
-        let original = "`` `` y"
-        let harness = makeHarness(text: original)
-        defer { harness.teardown() }
-        let textView = try harness.focus()
-        let caret = NSRange(location: 3, length: 0)
-        let rawLiteral = NSRange(location: 4, length: 1)
-        let word = NSRange(location: 6, length: 1)
-        let ranges = [caret, rawLiteral, word]
-        textView.setSelectedRange(ranges[primaryIndex])
-        textView.multiExtras = ranges.indices.filter { $0 != primaryIndex }.map { ranges[$0] }
-        let before = textView.multiSelectionSnapshot
-        let core = coreState(textView)
-        #expect(core.selections == [3..<3, 4..<5, 6..<7])
-        #expect(core.primaryIndex == primaryIndex)
-        let edit = try #require(MarkdownEditing.typeBacktick(in: core))
-        #expect(edit.spans == [
-            TextEdit.Span(range: 4..<5, replacement: "`"),
-            TextEdit.Span(range: 6..<6, replacement: "`"),
-            TextEdit.Span(range: 7..<7, replacement: "`"),
-        ])
-        let expected = [NSRange(location: 4, length: 0), NSRange(location: 5, length: 0), NSRange(location: 7, length: 1)]
-        #expect(edit.applied(to: core) == EditorState(
-            text: "`` `` `y`", selections: expected.map { $0.location..<NSMaxRange($0) }, primaryIndex: primaryIndex
-        ))
-        #expect(edit.inverse(from: core).applied(to: edit.applied(to: core)) == core)
-        let proposals = harness.coordinator.nativeLiteralDelegateCallCount
-        let registrations = try #require(harness.undoRegistrationCount)
-        let assertForward = {
-            #expect(textView.string == "`` `` `y`")
-            #expect(textView.selectedRange() == expected[primaryIndex])
-            #expect(textView.multiSelections.map(\.range) == expected)
-            #expect(textView.multiSelections.map(\.isPrimary) == (0..<3).map { $0 == primaryIndex })
-        }
+        // The raw replacement may be an identical delimiter or genuinely
+        // different Source. Both are real proposals beside the zero-delta skip.
+        let fixtures = [
+            (original: "`` `` y", wordOffset: 6, forward: "`` `` `y`", wrappedWord: NSRange(location: 7, length: 1)),
+            (original: "``a`b`` y", wordOffset: 8, forward: "``a```` `y`", wrappedWord: NSRange(location: 9, length: 1)),
+        ]
+        for fixture in fixtures {
+            let original = fixture.original
+            let harness = makeHarness(text: original)
+            defer { harness.teardown() }
+            let textView = try harness.focus()
+            let caret = NSRange(location: 3, length: 0)
+            let rawLiteral = NSRange(location: 4, length: 1)
+            let word = NSRange(location: fixture.wordOffset, length: 1)
+            let ranges = [caret, rawLiteral, word]
+            textView.setSelectedRange(ranges[primaryIndex])
+            textView.multiExtras = ranges.indices.filter { $0 != primaryIndex }.map { ranges[$0] }
+            let before = textView.multiSelectionSnapshot
+            let core = coreState(textView)
+            #expect(core.selections == [3..<3, 4..<5, fixture.wordOffset..<(fixture.wordOffset + 1)])
+            #expect(core.primaryIndex == primaryIndex)
+            let edit = try #require(MarkdownEditing.typeBacktick(in: core))
+            #expect(edit.spans == [
+                TextEdit.Span(range: 4..<5, replacement: "`"),
+                TextEdit.Span(range: fixture.wordOffset..<fixture.wordOffset, replacement: "`"),
+                TextEdit.Span(range: (fixture.wordOffset + 1)..<(fixture.wordOffset + 1), replacement: "`"),
+            ])
+            let expected = [NSRange(location: 4, length: 0), NSRange(location: 5, length: 0), fixture.wrappedWord]
+            #expect(edit.applied(to: core) == EditorState(
+                text: fixture.forward,
+                selections: expected.map { $0.location..<NSMaxRange($0) }, primaryIndex: primaryIndex
+            ))
+            #expect(edit.inverse(from: core).applied(to: edit.applied(to: core)) == core)
+            let proposals = harness.coordinator.nativeLiteralDelegateCallCount
+            let registrations = try #require(harness.undoRegistrationCount)
+            let assertForward = {
+                #expect(textView.string == fixture.forward)
+                #expect(textView.selectedRange() == expected[primaryIndex])
+                #expect(textView.multiSelections.map(\.range) == expected)
+                #expect(textView.multiSelections.map(\.isPrimary) == (0..<3).map { $0 == primaryIndex })
+            }
 
-        // The raw literal really replaces one tick with one tick. It is not
-        // another cursor marker or a swallowed overlapping write.
-        try type("`", harness)
-        assertForward()
-        #expect(harness.coordinator.nativeLiteralDelegateCallCount == proposals + 3)
-        #expect(harness.undoRegistrationCount == registrations + 1)
-        textView.undoManager?.undo()
-        #expect(textView.string == original)
-        #expect(textView.multiSelectionSnapshotsEqual(textView.multiSelectionSnapshot, before))
-        textView.undoManager?.redo()
-        assertForward()
-        if primaryIndex == 2 {
-            let refusedBefore = textView.multiSelectionSnapshot
-            harness.coordinator.acceptsNativeBacktickForTesting = false
+            // Exercise the delegate veto on each original three selections,
+            // before a successful edit can change the raw-code classification.
+            if primaryIndex == 2 {
+                harness.coordinator.acceptsNativeBacktickForTesting = false
+                let vetoProposals = harness.coordinator.nativeLiteralDelegateCallCount
+                let vetoRegistrations = harness.undoRegistrationCount
+                try type("`", harness)
+                #expect(textView.string == original)
+                #expect(textView.multiSelectionSnapshotsEqual(textView.multiSelectionSnapshot, before))
+                #expect(harness.coordinator.nativeLiteralDelegateCallCount == vetoProposals + 3)
+                #expect(harness.undoRegistrationCount == vetoRegistrations)
+                harness.coordinator.acceptsNativeBacktickForTesting = true
+            }
+
+            // The raw literal really replaces its old Source with one tick.
+            // It is not another cursor marker or a swallowed overlapping write.
             try type("`", harness)
-            #expect(textView.string == "`` `` `y`")
-            #expect(textView.multiSelectionSnapshotsEqual(textView.multiSelectionSnapshot, refusedBefore))
-            #expect(harness.coordinator.nativeLiteralDelegateCallCount == proposals + 6)
+            assertForward()
+            #expect(harness.coordinator.nativeLiteralDelegateCallCount == proposals + 3)
             #expect(harness.undoRegistrationCount == registrations + 1)
+            textView.undoManager?.undo()
+            #expect(textView.string == original)
+            #expect(textView.multiSelectionSnapshotsEqual(textView.multiSelectionSnapshot, before))
+            #expect(harness.undoRegistrationCount == registrations + 2)
+            textView.undoManager?.redo()
+            assertForward()
+            #expect(harness.undoRegistrationCount == registrations + 3)
         }
     }
 
