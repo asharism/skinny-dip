@@ -412,7 +412,7 @@ extension NativeEditorTextView {
             // Marker-only movement must not impose the old affinity on its
             // synthetic downstream destinations. Literal edits restore the
             // captured primary/extras/affinity before their Source mutation.
-            guard markedBacktickPreconditionIsCurrent(acceptedMarkedBacktick),
+            guard markedBacktickPreconditionIsCurrent(acceptedMarkedBacktick, unmarked: true),
                   acceptedMarkedBacktick.markerOnly || multiRestoreSelections(acceptedMarkedBacktick.snapshot)
             else { return outcome }
             if !acceptedMarkedBacktick.markerOnly {

@@ -128,6 +128,11 @@ struct CopySplitButton: View {
         .opacity(empty ? 0.45 : 1)
         .accessibilityElement(children: .contain)
         .animation(.easeOut(duration: 0.15), value: confirming)
+        .onReceive(NotificationCenter.default.publisher(for: .skinnyDipCopyFailed)) { note in
+            guard note.object as? UUID == documentID else { return }
+            confirmation = nil
+            clearTask?.cancel()
+        }
         .onReceive(NotificationCenter.default.publisher(for: .skinnyDipDidCopy)) { note in
             guard let message = CopyFeedback.message(in: note, documentID: documentID) else { return }
             confirmation = message

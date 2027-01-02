@@ -128,6 +128,8 @@ struct ContentView: View {
                 } trailing: {
                     if soakHidesPreview { Color.clear } else { previewCard }
                 }
+                // Above both maximizable Cards, not over the recovery banner.
+                .pasteFailureFeedback(documentID: documentID)
                 .padding(.horizontal, metrics.cardPadding)
                 .padding(.bottom, metrics.cardPadding)
                 .padding(.top, metrics.cardPaddingTop)
@@ -309,7 +311,6 @@ struct ContentView: View {
         } footer: {
             editorFooter
         }
-        .pasteFailureFeedback(documentID: documentID)
     }
 
     private var previewCard: some View {

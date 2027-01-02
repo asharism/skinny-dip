@@ -592,24 +592,25 @@ struct BacktickEditorTests {
         let harness = makeHarness(text: "`a``b`")
         defer { harness.teardown() }
         let textView = try harness.focus()
-        textView.setSelectedRange(NSRange(location: 3, length: 0))
+        textView.setSelectedRange(NSRange(location: 4, length: 0))
         harness.event {
             textView.setMarkedText(
-                "`", selectedRange: NSRange(location: 0, length: 0),
+                "`", selectedRange: NSRange(location: 1, length: 0),
                 replacementRange: NSRange(location: 3, length: 0)
             )
         }
         try #require(textView.hasMarkedText())
-        try #require(textView.selectedRange() == NSRange(location: 3, length: 0))
+        try #require(textView.selectedRange() == NSRange(location: 4, length: 0))
         textView.multiExtras = [NSRange(location: 2, length: 0)]
         let coreInput = coreState(textView)
         let edit = try #require(MarkdownEditing.typeBacktick(in: coreInput))
         let expected = edit.applied(to: coreInput)
+        #expect(coreInput.text == "`a```b`")
         #expect(coreInput.selections == [2..<2, 4..<4])
         #expect(coreInput.primaryIndex == 1)
         #expect(edit.spans.count == 2)
         #expect(edit.spans.allSatisfy { $0.range.isEmpty && $0.replacement.isEmpty })
-        #expect(expected.text == "`a``b`")
+        #expect(expected.text == "`a```b`")
         #expect(expected.selections == [3..<3, 5..<5])
         #expect(expected.primaryIndex == 1)
         let registrations = try #require(harness.undoRegistrationCount)
@@ -620,8 +621,8 @@ struct BacktickEditorTests {
         try type("`", harness)
 
         #expect(textView.string == expected.text)
-        #expect(textView.selectedRange() == NSRange(location: 3, length: 0))
-        #expect(textView.multiExtras == [NSRange(location: 5, length: 0)])
+        #expect(textView.selectedRange() == NSRange(location: 5, length: 0))
+        #expect(textView.multiExtras == [NSRange(location: 3, length: 0)])
         #expect(!textView.hasMarkedText())
         #expect(harness.undoRegistrationCount == registrations)
         #expect(harness.coordinator.nativeLiteralDelegateCallCount == proposals)

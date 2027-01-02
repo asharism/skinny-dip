@@ -112,6 +112,63 @@ struct MultiCopyEditorTests {
         #expect(textView.string == "cat one cat")
     }
 
+    @Test func failedMultiSelectionCutReturnsBeforeAnyDeletion() {
+        let original = "cat one cat"
+        let draft = " draft"
+        let source = original + draft
+        let id = UUID()
+        let harness = NativeEditorHarness(text: original, documentID: id)
+        defer { harness.teardown() }
+        let textView = harness.textView!
+        textView.setSelectedRange(NSRange(location: (original as NSString).length, length: 0))
+        harness.event { textView.insertText(draft, replacementRange: textView.selectedRange()) }
+        harness.coordinator.flushPendingEdit()
+        textView.setSelectedRanges([
+            NSValue(range: NSRange(location: 0, length: 3)),
+            NSValue(range: NSRange(location: 8, length: 3)),
+        ], affinity: .downstream, stillSelecting: false)
+        // A range-selection cut does not own a typing session. Its selections and
+        // any pre-existing session must nevertheless survive a refused write.
+        let selectionsBefore = textView.multiSelections.map { (range: $0.range, isPrimary: $0.isPrimary) }
+        let appKitSelectionsBefore = textView.selectedRanges.map(\.rangeValue)
+        let sessionBefore = textView.multiTypingSession
+        let affinityBefore = textView.selectionAffinity
+        let clipboard = RecordingClipboard()
+        clipboard.writeResult = false
+        textView.copyClipboardOverride = clipboard
+        let recorder = CopyFeedbackRecorder(documentID: id)
+
+        // A no-op command stays outside harness.event's explicit Undo group.
+        // groupsByEvent == false makes an unintended registration detectable.
+        textView.cut(nil)
+
+        #expect(clipboard.attempts == 1)
+        #expect(clipboard.plainText == "cat\ncat")
+        #expect(recorder.successKinds.isEmpty)
+        #expect(recorder.failureMessages == [CopyFailureStatus.message])
+        #expect(recorder.failureDocuments == [id])
+        #expect(textView.string == source)
+        #expect(harness.model.text == source)
+        #expect(textView.multiSelections.map(\.range) == selectionsBefore.map(\.range))
+        #expect(textView.multiSelections.map(\.isPrimary) == selectionsBefore.map(\.isPrimary))
+        #expect(textView.selectedRanges.map(\.rangeValue) == appKitSelectionsBefore)
+        #expect(textView.multiTypingSession === sessionBefore)
+        #expect(textView.selectionAffinity == affinityBefore)
+        #expect(textView.undoManager?.canUndo == true)
+        #expect(textView.undoManager?.canRedo == false)
+
+        // As with a single selection, the earlier typing is still the only Undo step.
+        textView.undoManager?.undo()
+        #expect(textView.undoManager?.canUndo == false)
+        #expect(textView.string == original)
+        harness.coordinator.flushPendingEdit()
+        #expect(harness.model.text == original)
+        textView.undoManager?.redo()
+        #expect(textView.string == source)
+        harness.coordinator.flushPendingEdit()
+        #expect(harness.model.text == source)
+    }
+
     @Test func ownCopyPastedBackIntoMatchingCaretsRoundTrips() throws {
         let pasteboard = makePasteboard()
         defer { pasteboard.releaseGlobally() }

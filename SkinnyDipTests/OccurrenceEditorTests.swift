@@ -940,9 +940,11 @@ struct OccurrenceEditorTests {
             // AppKit owns the physical document-first primary. The validated
             // semantic primary remains cat8, with the original flags intact.
             #expect(textView.selectedRange() == cat0)
+            // The pinned acquisition step's predecessor remains the lone
+            // caret. The semantic cat8 belongs to the current logical state.
             #expect(textView.occurrenceSelectionHistory.last?.before.selections.selections.map {
                 [$0.range.location, $0.range.length, $0.isPrimary ? 1 : 0]
-            } == [[0, 3, 0], [8, 3, 1]])
+            } == [[0, 0, 1]])
             #expect(textView.validatedOccurrenceLogicalPrimary(
                 ranges: textView.selectedRanges.map(\.rangeValue)
             ) == cat8)
@@ -992,6 +994,127 @@ struct OccurrenceEditorTests {
         harness.press("u", .command, keyCode: 32)
         assertNativePredecessor()
         #expect(textView.undoManager?.canUndo == false)
+    }
+
+    @Test func splitUndoRestoresOrdinaryNativeRangesWithoutOccurrenceTerm() throws {
+        let harness = NativeEditorHarness(text: "a\nb c", debugManagedInputHistory: true)
+        defer { harness.teardown() }
+        let editor = try harness.focus()
+        let ranges = [NSRange(location: 0, length: 3), NSRange(location: 4, length: 1)]
+        editor.setSelectedRanges(
+            ranges.map { NSValue(range: $0) },
+            affinity: .downstream, stillSelecting: false
+        )
+        let before = editor.multiSelectionSnapshot
+        #expect(editor.occurrenceTerm == nil)
+        #expect(before.usesNativeRanges)
+
+        editor.skinnyDipSplitSelectionIntoLines(nil)
+        #expect(editor.multiSelectionSnapshot.selections.count > before.selections.count)
+        #expect(editor.splitSelectionHistory != nil)
+        let registrations = try #require(harness.undoRegistrationCount)
+
+        harness.press("u", .command, keyCode: 32)
+        #expect(editor.multiSelectionSnapshotsEqual(editor.multiSelectionSnapshot, before))
+        #expect(editor.selectedRanges.map(\.rangeValue) == ranges)
+        #expect(editor.occurrenceTerm == nil)
+        #expect(editor.occurrenceAdded.isEmpty)
+        #expect(editor.occurrenceSearchCursor == nil)
+        #expect(editor.occurrenceSelectionOwner == nil)
+        #expect(editor.splitSelectionHistory == nil)
+        #expect(editor.string == "a\nb c")
+        #expect(harness.undoRegistrationCount == registrations)
+    }
+
+    @Test func retainedOccurrenceStepRejectsSubstitutedSource() throws {
+        let harness = NativeEditorHarness(text: "catcat", debugManagedInputHistory: true)
+        defer { harness.teardown() }
+        let editor = try harness.focus()
+        editor.setSelectedRange(NSRange(location: 0, length: 3))
+        harness.press("d", .command, keyCode: 2)
+        #expect(editor.occurrenceAdded == [
+            NSRange(location: 0, length: 3), NSRange(location: 3, length: 3),
+        ])
+        #expect(ranges(editor) == [NSRange(location: 0, length: 6)])
+        #expect(editor.selectedRange() == NSRange(location: 0, length: 6))
+        #expect(editor.occurrenceSelectionHistory.last?.before.added == [
+            NSRange(location: 0, length: 3),
+        ])
+        let history = editor.occurrenceSelectionHistory
+        let after = try #require(history.last?.after)
+        let owner = editor.occurrenceSelectionOwner
+        let physical = try #require(history.last?.after.selections)
+        #expect(history.last?.source.utf16.elementsEqual("catcat".utf16) == true)
+
+        // Deliberately retain the real step across same-length substituted
+        // Source before normal edit invalidation is allowed to authorize Undo.
+        editor.string = "dogdog"
+        editor.setSelectedRange(NSRange(location: 0, length: 6))
+        editor.occurrenceTerm = after.term
+        editor.occurrenceWholeWord = after.wholeWord
+        editor.occurrenceAdded = after.added
+        editor.occurrenceSearchCursor = after.searchCursor
+        editor.occurrenceSelectionOwner = owner
+        editor.occurrenceSelectionHistory = history
+        let registrations = try #require(harness.undoRegistrationCount)
+        #expect(ranges(editor) == physical.selections.map(\.range))
+
+        harness.press("u", .command, keyCode: 32)
+        #expect(editor.string == "dogdog")
+        #expect(ranges(editor) == physical.selections.map(\.range))
+        #expect(editor.occurrenceSelectionHistory.count == history.count)
+        #expect(editor.occurrenceSelectionHistory.last?.after.added == after.added)
+        #expect(editor.occurrenceSelectionHistory.last?.source.utf16.elementsEqual("catcat".utf16) == true)
+        #expect(editor.occurrenceTerm == after.term)
+        #expect(editor.occurrenceWholeWord == after.wholeWord)
+        #expect(editor.occurrenceAdded == after.added)
+        #expect(editor.occurrenceSearchCursor == after.searchCursor)
+        #expect(editor.occurrenceSelectionOwner == owner)
+        #expect(editor.splitSelectionHistory == nil)
+        #expect(harness.undoRegistrationCount == registrations)
+    }
+
+    @Test func lazySelectAllAnchorRejectsSubstitutedSource() throws {
+        let harness = NativeEditorHarness(text: "cat catcat", debugManagedInputHistory: true)
+        defer { harness.teardown() }
+        let editor = try harness.focus()
+        editor.setSelectedRange(NSRange(location: 0, length: 3))
+        harness.press("l", [.command, .shift], keyCode: 37)
+        #expect(editor.occurrenceAdded.map { [$0.location, $0.length] } == [[0, 3], [4, 3], [7, 3]])
+        #expect(ranges(editor) == [NSRange(location: 0, length: 3), NSRange(location: 4, length: 6)])
+        #expect(editor.occurrenceSelectionHistory.isEmpty)
+        #expect(editor.occurrenceSelectAllHistory?.source.utf16.elementsEqual("cat catcat".utf16) == true)
+        let anchor = editor.occurrenceSelectAllHistory
+        let term = editor.occurrenceTerm
+        let wholeWord = editor.occurrenceWholeWord
+        let added = editor.occurrenceAdded
+        let cursor = editor.occurrenceSearchCursor
+        let physical = editor.multiSelectionSnapshot
+
+        editor.string = "dog dogdog"
+        editor.setSelectedRanges(
+            [NSRange(location: 0, length: 3), NSRange(location: 4, length: 6)].map { NSValue(range: $0) },
+            affinity: physical.affinity, stillSelecting: false
+        )
+        editor.occurrenceTerm = term
+        editor.occurrenceWholeWord = wholeWord
+        editor.occurrenceAdded = added
+        editor.occurrenceSearchCursor = cursor
+        editor.occurrenceSelectAllHistory = anchor
+        let registrations = try #require(harness.undoRegistrationCount)
+        #expect(editor.multiSelectionSnapshotsEqual(editor.multiSelectionSnapshot, physical))
+
+        harness.press("u", .command, keyCode: 32)
+        #expect(editor.string == "dog dogdog")
+        #expect(editor.multiSelectionSnapshotsEqual(editor.multiSelectionSnapshot, physical))
+        #expect(editor.occurrenceSelectionHistory.isEmpty)
+        #expect(editor.occurrenceSelectAllHistory?.source.utf16.elementsEqual("cat catcat".utf16) == true)
+        #expect(editor.occurrenceTerm == term)
+        #expect(editor.occurrenceWholeWord == wholeWord)
+        #expect(editor.occurrenceAdded == added)
+        #expect(editor.occurrenceSearchCursor == cursor)
+        #expect(editor.occurrenceSelectionOwner == nil)
+        #expect(harness.undoRegistrationCount == registrations)
     }
 
     @Test func singleSetterRangeChangeInvalidatesEvenWithAnUnchangedPrimaryAPIValue() throws {

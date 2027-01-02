@@ -796,7 +796,7 @@ struct NativeEditorTests {
         defer { harness.teardown() }
         harness.textView.pasteboard = pasteboard
 
-        MacClipboard(pasteboard: pasteboard).write(CopyAsRichText.payload(for: "# Notes\n\n* starred_item\n"))
+        #expect(MacClipboard(pasteboard: pasteboard).write(CopyAsRichText.payload(for: "# Notes\n\n* starred_item\n")))
         harness.event { harness.textView.insertMarkdownFromPasteboard(plain: false) }
         #expect(harness.textView.string == "# Notes\n\n* starred_item\n")
     }
@@ -1191,7 +1191,7 @@ struct NativeEditorTests {
         let harness = NativeEditorHarness(text: "one **two** three")
         defer { harness.teardown() }
         harness.textView.pasteboard = pasteboard
-        MacClipboard(pasteboard: pasteboard).write(plainText: "before")
+        #expect(MacClipboard(pasteboard: pasteboard).write(plainText: "before"))
 
         harness.textView.setSelectedRange(NSRange(location: 3, length: 0))
         harness.textView.copy(nil)
@@ -1224,6 +1224,113 @@ struct NativeEditorTests {
         #expect(harness.textView.string == "first\nthird")
         harness.textView.undoManager?.undo()
         #expect(harness.textView.string == text)
+    }
+
+    @Test func failedCutPreservesSourceSelectionAndExistingUndoRedo() {
+        let original = "Cafe\u{0301}"
+        let draft = " draft"
+        let id = UUID()
+        let harness = NativeEditorHarness(text: original, documentID: id)
+        defer { harness.teardown() }
+        let textView = harness.textView!
+        textView.setSelectedRange(NSRange(location: (original as NSString).length, length: 0))
+        harness.event { textView.insertText(draft, replacementRange: textView.selectedRange()) }
+        harness.coordinator.flushPendingEdit()
+
+        // The failed command must not replace or destroy this earlier edit's history.
+        #expect(textView.undoManager?.canUndo == true)
+        #expect(textView.undoManager?.canRedo == false)
+        let source = original + draft
+        let selectedRange = (source as NSString).range(of: draft)
+        textView.setSelectedRange(selectedRange)
+        textView.multiBreakTyping()
+        let selectionsBefore = textView.multiSelections.map { (range: $0.range, isPrimary: $0.isPrimary) }
+        let appKitSelectionsBefore = textView.selectedRanges.map(\.rangeValue)
+        let affinityBefore = textView.selectionAffinity
+        let clipboard = RecordingClipboard()
+        clipboard.writeResult = false
+        textView.copyClipboardOverride = clipboard
+        let recorder = CopyFeedbackRecorder(documentID: id)
+
+        // A no-op command stays outside harness.event's explicit Undo group.
+        // groupsByEvent == false makes an unintended registration detectable.
+        textView.cut(nil)
+
+        #expect(clipboard.attempts == 1)
+        #expect(clipboard.plainText == draft)
+        #expect(recorder.successKinds.isEmpty)
+        #expect(recorder.failureMessages == [CopyFailureStatus.message])
+        #expect(recorder.failureDocuments == [id])
+        #expect(Data(textView.string.utf8) == Data(source.utf8))
+        #expect(Data(harness.model.text.utf8) == Data(source.utf8))
+        #expect(textView.multiSelections.map(\.range) == selectionsBefore.map(\.range))
+        #expect(textView.multiSelections.map(\.isPrimary) == selectionsBefore.map(\.isPrimary))
+        #expect(textView.selectedRanges.map(\.rangeValue) == appKitSelectionsBefore)
+        #expect(textView.selectionAffinity == affinityBefore)
+        #expect(textView.undoManager?.canUndo == true)
+        #expect(textView.undoManager?.canRedo == false)
+
+        // These are the prior typing operation, not a deletion or phantom failed-cut step.
+        textView.undoManager?.undo()
+        #expect(textView.undoManager?.canUndo == false)
+        #expect(Data(textView.string.utf8) == Data(original.utf8))
+        harness.coordinator.flushPendingEdit()
+        #expect(Data(harness.model.text.utf8) == Data(original.utf8))
+        textView.undoManager?.redo()
+        #expect(Data(textView.string.utf8) == Data(source.utf8))
+        harness.coordinator.flushPendingEdit()
+        #expect(Data(harness.model.text.utf8) == Data(source.utf8))
+    }
+
+    /// ADR-0002: canonical Unicode equality must not hide a normalization-only reload.
+    @Test func undoPreservesANormalizationOnlyExternalSource() throws {
+        let original = "Cafe\u{0301}"
+        let draft = " draft"
+        let committedSource = original + draft
+        let externalSource = "Caf\u{00E9}" + draft
+        try #require(committedSource == externalSource)
+        try #require(Data(committedSource.utf8) != Data(externalSource.utf8))
+
+        let harness = NativeEditorHarness(text: original)
+        defer { harness.teardown() }
+        let textView = harness.textView!
+        let undoManager = try #require(textView.undoManager)
+        textView.setSelectedRange(NSRange(location: (original as NSString).length, length: 0))
+        harness.event { textView.insertText(draft, replacementRange: textView.selectedRange()) }
+        harness.coordinator.flushPendingEdit()
+        try #require(Data(harness.model.text.utf8) == Data(committedSource.utf8))
+        try #require(undoManager.canUndo)
+
+        // Leave the reload pending in the native view when its Undo notification arrives.
+        harness.coordinator.replaceBindingFromOutside(externalSource)
+        try #require(Data(harness.model.text.utf8) == Data(externalSource.utf8))
+        undoManager.undo()
+        try #require(Data(textView.string.utf8) == Data(original.utf8))
+
+        harness.coordinator.flushPendingEdit()
+        #expect(Data(harness.model.text.utf8) == Data(externalSource.utf8))
+    }
+
+    @Test func servicesWriteSelectionReturnsSuccessAndPreservesMarkdown() {
+        let source = "one **two** three"
+        let pasteboard = NSPasteboard(name: .init("SkinnyDipTests.services.\(UUID().uuidString)"))
+        defer { pasteboard.releaseGlobally() }
+        let harness = NativeEditorHarness(text: source)
+        defer { harness.teardown() }
+        harness.textView.setSelectedRange(NSRange(location: 4, length: 7))
+        let selectionBefore = harness.textView.selectedRange()
+        let recorder = CopyFeedbackRecorder(documentID: harness.documentID)
+
+        // This is AppKit's real destination-backed override, not native Services UI.
+        #expect(harness.textView.writeSelection(to: pasteboard, types: [.string]))
+        #expect(pasteboard.onlyFlavors == [.string])
+        #expect(pasteboard.string(forType: .string) == "**two**")
+        #expect(harness.textView.string == source)
+        #expect(harness.model.text == source)
+        #expect(harness.textView.selectedRange() == selectionBefore)
+        #expect(harness.textView.undoManager?.canUndo == false)
+        #expect(recorder.successKinds.isEmpty)
+        #expect(recorder.failureMessages.isEmpty)
     }
 
     /// The context menu's Copy is the plain Copy, followed by Copy as Rich Text and Copy as HTML.

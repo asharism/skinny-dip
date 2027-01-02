@@ -13,7 +13,7 @@ struct NativeEditorLinkTests {
         let (harness, pasteboard) = makeEditor("See the docs now")
         defer { teardown(harness, pasteboard) }
         harness.textView.setSelectedRange(NSRange(location: 4, length: 8))
-        MacClipboard(pasteboard: pasteboard).write(plainText: "https://example.com/a?b=1")
+        #expect(MacClipboard(pasteboard: pasteboard).write(plainText: "https://example.com/a?b=1"))
 
         harness.event { press("v", .command, in: harness) }
         #expect(harness.textView.string == "See [the docs](https://example.com/a?b=1) now")
@@ -29,7 +29,7 @@ struct NativeEditorLinkTests {
         let (harness, pasteboard) = makeEditor("See docs")
         defer { teardown(harness, pasteboard) }
         harness.textView.setSelectedRange(NSRange(location: 4, length: 4))
-        MacClipboard(pasteboard: pasteboard).write(plainText: "https://example.com")
+        #expect(MacClipboard(pasteboard: pasteboard).write(plainText: "https://example.com"))
 
         harness.event { press("v", [.command, .option, .shift], in: harness) }
         #expect(harness.textView.string == "See https://example.com")
@@ -39,7 +39,7 @@ struct NativeEditorLinkTests {
         let (harness, pasteboard) = makeEditor("See ")
         defer { teardown(harness, pasteboard) }
         harness.textView.setSelectedRange(NSRange(location: 4, length: 0))
-        MacClipboard(pasteboard: pasteboard).write(plainText: "https://example.com")
+        #expect(MacClipboard(pasteboard: pasteboard).write(plainText: "https://example.com"))
 
         harness.event { press("v", .command, in: harness) }
         #expect(harness.textView.string == "See https://example.com")
@@ -49,7 +49,7 @@ struct NativeEditorLinkTests {
         let (harness, pasteboard) = makeEditor("a word b")
         defer { teardown(harness, pasteboard) }
         harness.textView.setSelectedRange(NSRange(location: 2, length: 4))
-        MacClipboard(pasteboard: pasteboard).write(plainText: "https://x.y/(z)")
+        #expect(MacClipboard(pasteboard: pasteboard).write(plainText: "https://x.y/(z)"))
 
         harness.event { press("k", .command, in: harness) }
         #expect(harness.textView.string == "a [word](<https://x.y/(z)>) b")
@@ -59,7 +59,7 @@ struct NativeEditorLinkTests {
         #expect(harness.textView.selectedRange() == NSRange(location: 2, length: 4))
 
         // No URL on the clipboard: the caret waits in the parens.
-        MacClipboard(pasteboard: pasteboard).write(plainText: "not a url")
+        #expect(MacClipboard(pasteboard: pasteboard).write(plainText: "not a url"))
         harness.event { press("k", .command, in: harness) }
         #expect(harness.textView.string == "a [word]() b")
         #expect(harness.textView.selectedRange() == NSRange(location: 9, length: 0))
