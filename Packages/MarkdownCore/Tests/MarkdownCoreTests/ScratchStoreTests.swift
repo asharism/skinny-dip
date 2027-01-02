@@ -2056,6 +2056,91 @@ struct ScratchTransitionRootTests {
         return result
     }
 
+    @Test(arguments: ["missing", "malformed", "mismatched"])
+    func missingActiveSidecarCannotLaunderPendingClosedDigest(defect: String) throws {
+        let id = UUID()
+        let (store, root) = try makeStore()
+        let original = meta(Date(timeIntervalSince1970: 91))
+        _ = try store.save(id: id, text: "Accepted A\n", meta: original)
+        let accepted = try #require(store.open().first)
+        try store.markArchivePending(id: id)
+        try FileManager.default.removeItem(at: root.appendingPathComponent("\(id.uuidString).json"))
+        let closedSidecar = root.appendingPathComponent("Closed/\(id.uuidString).json")
+        var pending = try #require(try readMeta(closedSidecar))
+        switch defect {
+        case "missing": pending.archiveContentSHA256 = nil
+        case "malformed": pending.archiveContentSHA256 = "not-a-SHA-256"
+        default: pending.archiveContentSHA256 = String(repeating: "0", count: 64)
+        }
+        try JSONEncoder.scratch.encode(pending).write(to: closedSidecar)
+        let before = try scratchTreeSnapshot(root)
+        #expect(throws: ScratchStoreError.staleWrite) { try ScratchStore(root: root).recoverAcceptedArchives() }
+        // Session accepted in memory must not erase a corrupt pending witness.
+        #expect(throws: ScratchStoreError.staleWrite) {
+            try ScratchStore(root: root).recoverAcceptedArchive(id: id, acceptedText: accepted.text, acceptedMeta: accepted.meta)
+        }
+        #expect(try scratchTreeSnapshot(root) == before)
+        #expect(try ScratchStore(root: root).recentlyClosed().isEmpty)
+    }
+
+    @Test func rawActiveDuplicateWithAnAuthenticatedPendingClosedCanRecover() throws {
+        let id = UUID()
+        let (store, root) = try makeStore()
+        _ = try store.save(id: id, text: "Accepted A\n", meta: meta(Date(timeIntervalSince1970: 91)))
+        try store.markArchivePending(id: id)
+        try FileManager.default.removeItem(at: root.appendingPathComponent("\(id.uuidString).json"))
+        let relaunched = ScratchStore(root: root)
+        try relaunched.recoverAcceptedArchives()
+        #expect(try relaunched.open().isEmpty)
+        #expect(try relaunched.recentlyClosed().map(\.title) == ["Accepted A"])
+        #expect(try Data(contentsOf: root.appendingPathComponent("Closed/\(id.uuidString).md")) == Data("Accepted A\n".utf8))
+    }
+
+    @Test func predecessorDualPendingWithoutDigestRecoversOnlyExactSource() throws {
+        let id = UUID()
+        let (store, root) = try makeStore()
+        _ = try store.save(id: id, text: "Legacy A\n", meta: meta(Date(timeIntervalSince1970: 91)))
+        try store.markArchivePending(id: id)
+        for url in [root.appendingPathComponent("\(id.uuidString).json"),
+                    root.appendingPathComponent("Closed/\(id.uuidString).json")] {
+            var predecessor = try #require(try readMeta(url))
+            predecessor.archiveContentSHA256 = nil
+            #expect(predecessor.archivePending == true)
+            try JSONEncoder.scratch.encode(predecessor).write(to: url)
+        }
+        let relaunched = ScratchStore(root: root)
+        try relaunched.recoverAcceptedArchives()
+        #expect(try relaunched.open().isEmpty)
+        #expect(try relaunched.recentlyClosed().map(\.title) == ["Legacy A"])
+        #expect(try Data(contentsOf: root.appendingPathComponent("Closed/\(id.uuidString).md")) == Data("Legacy A\n".utf8))
+        #expect(!FileManager.default.fileExists(atPath: root.appendingPathComponent("Closed/\(id.uuidString).md.pending").path))
+    }
+
+    @Test(arguments: ["source", "identity"])
+    func predecessorDualPendingRejectsAReplacement(defect: String) throws {
+        let id = UUID()
+        let (store, root) = try makeStore()
+        _ = try store.save(id: id, text: "Legacy A\n", meta: meta(Date(timeIntervalSince1970: 91)))
+        try store.markArchivePending(id: id)
+        let activeSidecar = root.appendingPathComponent("\(id.uuidString).json")
+        for url in [activeSidecar, root.appendingPathComponent("Closed/\(id.uuidString).json")] {
+            var predecessor = try #require(try readMeta(url))
+            predecessor.archiveContentSHA256 = nil
+            try JSONEncoder.scratch.encode(predecessor).write(to: url)
+        }
+        if defect == "source" {
+            try Data("Replacement B\n".utf8).write(to: root.appendingPathComponent("\(id.uuidString).md"))
+        } else {
+            var replacement = try #require(try readMeta(activeSidecar))
+            replacement.tabIndex += 1
+            try JSONEncoder.scratch.encode(replacement).write(to: activeSidecar)
+        }
+        let before = try scratchTreeSnapshot(root)
+        #expect(throws: ScratchStoreError.staleWrite) { try ScratchStore(root: root).recoverAcceptedArchives() }
+        #expect(try scratchTreeSnapshot(root) == before)
+        #expect(try ScratchStore(root: root).recentlyClosed().isEmpty)
+    }
+
     @Test(arguments: ["active", "closed"])
     func pairedReplacementRelaunchRefusesAPartialDigestBearingMarker(marker: String) throws {
         let id = UUID()

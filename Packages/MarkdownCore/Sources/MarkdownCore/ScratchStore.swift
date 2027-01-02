@@ -1266,10 +1266,15 @@ public final class ScratchStore: @unchecked Sendable {
             // Exact Accepted bytes are ordinary duplicate cleanup. Differing bytes
             // require a final Closed receipt and retained exact staging; preserve
             // those raw bytes as B instead of treating their Sidecar absence as A.
-            try rejectUnless(closed != nil &&
-                (activeBytes == acceptedBytes || (closed!.archivePending != true && stagedBytes != nil)))
+            try rejectUnless(closed != nil && stagedBytes != nil &&
+                (activeBytes == acceptedBytes || closed!.archivePending != true))
             paired = activeBytes != acceptedBytes
-            if closed!.archivePending != true, paired {
+            if closed!.archivePending == true {
+                // A raw Active copy has no Sidecar to authenticate a legacy
+                // pair. Its pending Closed witness must be present, well formed
+                // and equal to the exact staged bytes before any move or cleanup.
+                try rejectUnless(closed!.archiveContentSHA256 == validDigest(acceptedBytes))
+            } else if paired {
                 if let digest = closed!.archiveContentSHA256 {
                     try rejectUnless(digest == validDigest(acceptedBytes))
                 }
@@ -1286,16 +1291,26 @@ public final class ScratchStore: @unchecked Sendable {
                 // transaction. A sole Active marker authenticates synthesis of
                 // its missing Closed marker, but only from its exact staging.
                 let stagingWitness = (stagedBytes ?? closedBytes ?? activeBytes).map(validDigest)
-                try rejectUnless(stagingWitness != nil &&
-                    active!.archiveContentSHA256 == stagingWitness)
-                if let closed, closed.archivePending == true {
-                    try rejectUnless(closed.archiveContentSHA256 == stagingWitness)
-                } else if closed != nil {
-                    // A final Closed Sidecar after the Markdown move is its
-                    // receipt; the still-pending Active witness authenticates
-                    // post-final cleanup. Never restore its cleared digest.
-                    try rejectUnless(closed!.closedAt != nil &&
-                        closed!.archiveContentSHA256 == nil && closedBytes == acceptedBytes)
+                if let witness = active!.archiveContentSHA256 {
+                    try rejectUnless(stagingWitness != nil && witness == stagingWitness)
+                    if let closed, closed.archivePending == true {
+                        try rejectUnless(closed.archiveContentSHA256 == stagingWitness)
+                    } else if let closed {
+                        // A final Closed Sidecar after the Markdown move is its
+                        // receipt; the still-pending Active witness authenticates
+                        // post-final cleanup. Never restore its cleared digest.
+                        try rejectUnless(closed.closedAt != nil &&
+                            closed.archiveContentSHA256 == nil && closedBytes == acceptedBytes)
+                    }
+                } else {
+                    // ff7ad4e did not yet have witness fields. Both pending
+                    // markers must be genuinely legacy, identity-matched (above)
+                    // and byte-identical to the staged accepted Source. Neither
+                    // one nil field nor a replacement can opt into this upgrade.
+                    try rejectUnless(closed?.archivePending == true &&
+                        closed?.archiveContentSHA256 == nil &&
+                        stagedBytes != nil && activeBytes == stagedBytes &&
+                        (closedBytes == nil || closedBytes == activeBytes))
                 }
             } else if let closed, closed.archivePending == true {
                 // Exact same-source legacy recovery may have nil digests, but a
