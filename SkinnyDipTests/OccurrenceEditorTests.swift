@@ -249,6 +249,168 @@ struct OccurrenceEditorTests {
         #expect(textView.undoManager?.canUndo == false)
     }
 
+    @Test func noncurrentOccurrenceSnapshotCannotBeRestoredAfterAffinityChange() throws {
+        let harness = NativeEditorHarness(text: "catcat", debugManagedInputHistory: true)
+        defer { harness.teardown() }
+        let textView = try harness.focus()
+        textView.setSelectedRange(NSRange(location: 3, length: 0))
+        harness.press("d", .command, keyCode: 2)
+        #expect(textView.occurrenceTerm == "cat")
+        #expect(textView.occurrenceSelectionHistory.count == 1)
+        #expect(textView.selectedRange() == NSRange(location: 3, length: 3))
+        let staleCount = try #require(harness.undoRegistrationCount)
+        // A snapshot that no longer matches must not restore this addition.
+        // Affinity alone changes; this is a real external selection restatement.
+        textView.setSelectedRanges([NSValue(range: NSRange(location: 3, length: 3))], affinity: .upstream, stillSelecting: false)
+        #expect(textView.multiSelectionSnapshot.affinity == .upstream)
+        #expect(textView.occurrenceTerm == "cat")
+        #expect(textView.occurrenceSelectionHistory.isEmpty)
+        harness.press("u", .command, keyCode: 32)
+        #expect(textView.string == "catcat")
+        #expect(textView.occurrenceTerm == nil)
+        #expect(textView.occurrenceAdded.isEmpty)
+        #expect(textView.selectedRange() == NSRange(location: 3, length: 0))
+        #expect(textView.occurrenceSelectionHistory.isEmpty)
+        #expect(harness.undoRegistrationCount == staleCount)
+        #expect(textView.undoManager?.canUndo == false)
+    }
+
+    @Test func mergedOccurrenceUndoRestoresDogAndASurvivingCat() throws {
+        try assertMergedOccurrenceUndoRestoresDog(
+            original: "cat   cat", replacement: "dogcatcat", survivingCat: 6
+        )
+    }
+
+    @Test func mergedOccurrenceUndoRestoresDogWhenTheOnlySurvivingCatIsOutsideTheRange() throws {
+        let harness = NativeEditorHarness(text: "cat123456789cat", debugManagedInputHistory: true)
+        defer { harness.teardown() }
+        let textView = try harness.focus()
+        // A genuine nonempty substring session adds cat12, not a fabricated caret.
+        textView.setSelectedRange(NSRange(location: 0, length: 3))
+        harness.press("d", .command, keyCode: 2)
+        #expect(textView.occurrenceWholeWord == false)
+        #expect(textView.occurrenceAdded == [NSRange(location: 12, length: 3)])
+        // Equal-width replacement preserves these exact ranges. The retained
+        // cat12 survives outside the future merged cat0/dog/cat3 range.
+        harness.model.text = "dogcatdogxxxcat"
+        harness.update()
+        let count = try #require(harness.undoRegistrationCount)
+        #expect(textView.string == "dogcatdogxxxcat")
+        #expect(textView.occurrenceTerm == nil)
+        #expect(textView.occurrenceAdded.isEmpty)
+        #expect(textView.occurrenceRestartSeed?.term == "cat")
+        #expect(textView.occurrenceSelectionHistory.isEmpty)
+        #expect(textView.selectedRanges.map(\.rangeValue) == [
+            NSRange(location: 0, length: 3), NSRange(location: 12, length: 3),
+        ])
+        harness.press("d", .command, keyCode: 2)
+        #expect(textView.occurrenceAdded == [
+            NSRange(location: 12, length: 3), NSRange(location: 3, length: 3),
+        ])
+        #expect(textView.selectedRanges.map(\.rangeValue) == [
+            NSRange(location: 0, length: 6), NSRange(location: 12, length: 3),
+        ])
+        #expect(harness.undoRegistrationCount == count)
+        harness.press("u", .command, keyCode: 32)
+        #expect(textView.string == "dogcatdogxxxcat")
+        #expect(textView.occurrenceAdded == [NSRange(location: 12, length: 3)])
+        #expect(textView.occurrenceAdded.last == NSRange(location: 12, length: 3))
+        #expect(textView.occurrenceTerm == "cat")
+        #expect(textView.occurrenceRestartSeed == nil)
+        #expect(textView.occurrenceSelectionHistory.isEmpty)
+        #expect(textView.selectedRanges.map(\.rangeValue) == [
+            NSRange(location: 0, length: 3), NSRange(location: 12, length: 3),
+        ])
+        #expect(textView.selectedRange() == NSRange(location: 0, length: 3))
+        #expect(textView.multiSelectionSnapshot.selections.map(\.range) == [
+            NSRange(location: 0, length: 3), NSRange(location: 12, length: 3),
+        ])
+        #expect(textView.multiSelectionSnapshot.selections.map(\.isPrimary) == [true, false])
+        #expect(textView.multiSelectionSnapshot.usesNativeRanges)
+        #expect(textView.multiSelectionSnapshot.affinity == .downstream)
+        #expect(textView.multiExtras.isEmpty)
+        #expect(harness.undoRegistrationCount == count)
+    }
+
+    private func assertMergedOccurrenceUndoRestoresDog(
+        original: String, replacement: String, survivingCat: Int
+    ) throws {
+        let harness = NativeEditorHarness(text: original, debugManagedInputHistory: true)
+        defer { harness.teardown() }
+        let textView = try harness.focus()
+        // Acquire cat0, then Add Next: genuine substring occurrence history.
+        textView.setSelectedRange(NSRange(location: 0, length: 0))
+        harness.press("d", .command, keyCode: 2)
+        harness.press("d", .command, keyCode: 2)
+        harness.model.text = replacement
+        harness.update()
+        let count = try #require(harness.undoRegistrationCount)
+        #expect(textView.occurrenceTerm == nil)
+        #expect(textView.occurrenceAdded.isEmpty)
+        #expect(textView.occurrenceRestartSeed?.term == "cat")
+        #expect(textView.selectedRanges.map(\.rangeValue) == [
+            NSRange(location: 0, length: 3), NSRange(location: survivingCat, length: 3),
+        ])
+        harness.press("d", .command, keyCode: 2)
+        #expect(textView.occurrenceAdded == [
+            NSRange(location: survivingCat, length: 3), NSRange(location: 3, length: 3),
+        ])
+        #expect(textView.selectedRanges.map(\.rangeValue) == [NSRange(location: 0, length: 9)])
+        #expect(harness.undoRegistrationCount == count)
+        harness.press("u", .command, keyCode: 32)
+        #expect(textView.string == replacement)
+        #expect(textView.occurrenceAdded == [NSRange(location: survivingCat, length: 3)])
+        #expect(textView.occurrenceAdded.last == NSRange(location: survivingCat, length: 3))
+        #expect(textView.selectedRanges.map(\.rangeValue) == [
+            NSRange(location: 0, length: 3), NSRange(location: survivingCat, length: 3),
+        ])
+        #expect(textView.selectedRange() == NSRange(location: 0, length: 3))
+        #expect(textView.multiSelectionSnapshot.selections.map(\.range) == [
+            NSRange(location: 0, length: 3), NSRange(location: survivingCat, length: 3),
+        ])
+        #expect(textView.multiSelectionSnapshot.selections.map(\.isPrimary) == [true, false])
+        #expect(textView.multiSelectionSnapshot.usesNativeRanges)
+        #expect(textView.multiSelectionSnapshot.affinity == .downstream)
+        #expect(textView.multiExtras.isEmpty)
+        #expect(textView.occurrenceTerm == "cat")
+        #expect(textView.occurrenceSelectionHistory.isEmpty)
+        #expect(harness.undoRegistrationCount == count)
+    }
+
+    @Test func mergedOccurrenceUndoRestoresTheCustomEmptyExtra() throws {
+        let harness = NativeEditorHarness(text: "x catcat", debugManagedInputHistory: true)
+        defer { harness.teardown() }
+        let textView = try harness.focus()
+        textView.multiSetSelections([
+            (range: NSRange(location: 0, length: 0), isPrimary: false),
+            (range: NSRange(location: 2, length: 3), isPrimary: true),
+        ])
+        let before = textView.multiSelectionSnapshot
+        #expect(!before.usesNativeRanges)
+        #expect(before.affinity == .upstream)
+        #expect(before.selections.map(\.isPrimary) == [false, true])
+        harness.press("d", .command, keyCode: 2)
+        #expect(textView.occurrenceAdded == [
+            NSRange(location: 2, length: 3), NSRange(location: 5, length: 3),
+        ])
+        #expect(textView.selectedRanges.map(\.rangeValue) == [NSRange(location: 2, length: 6)])
+        #expect(textView.multiExtras == [NSRange(location: 0, length: 0)])
+        #expect(textView.multiSelectionSnapshot.selections.map(\.isPrimary) == [false, true])
+        #expect(harness.undoRegistrationCount == 0)
+        harness.press("u", .command, keyCode: 32)
+        #expect(textView.string == "x catcat")
+        #expect(textView.occurrenceAdded == [NSRange(location: 2, length: 3)])
+        #expect(textView.occurrenceTerm == "cat")
+        #expect(!textView.multiSelectionSnapshot.usesNativeRanges)
+        #expect(textView.multiSelectionSnapshot.affinity == .upstream)
+        #expect(textView.multiSelectionSnapshot.selections.map(\.range) == before.selections.map(\.range))
+        #expect(textView.multiSelectionSnapshot.selections.map(\.isPrimary) == before.selections.map(\.isPrimary))
+        #expect(textView.selectedRanges.map(\.rangeValue) == [NSRange(location: 2, length: 3)])
+        #expect(textView.multiExtras == [NSRange(location: 0, length: 0)])
+        #expect(textView.occurrenceSelectionHistory.isEmpty)
+        #expect(harness.undoRegistrationCount == 0)
+    }
+
     @Test func selectAllStartsAFreshSessionAndClearsTheRestartSeed() throws {
         let harness = NativeEditorHarness(text: "cat one cat", debugManagedInputHistory: true)
         defer { harness.teardown() }

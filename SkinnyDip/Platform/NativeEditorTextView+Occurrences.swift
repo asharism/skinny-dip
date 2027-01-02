@@ -35,15 +35,31 @@ extension NativeEditorTextView {
         let additionCursor: NSRange
     }
 
+    /// One occurrence command's exact before/after state. AppKit can merge
+    /// nonempty ranges, so Undo must never invent a predecessor from the
+    /// currently visible merged span.
+    struct OccurrenceSelectionStep {
+        struct State {
+            let selections: MultiSelectionSnapshot
+            let term: String?
+            let wholeWord: Bool
+            let added: [NSRange]
+        }
+        let before: State
+        let after: State
+    }
+
     /// ⌘D: from an empty caret, first select the word under it (whole-word
     /// mode); from a selection, match substrings. Each press adds the next
     /// match after the primary, wrapping at the end; the new match is primary.
     @objc func skinnyDipAddNextOccurrence(_ sender: Any?) {
+        var before = occurrenceSelectionState()
         let selections = multiSanitizedSelections
         guard let currentPrimary = selections.first(where: { $0.isPrimary })?.range ?? selections.last?.range else { return }
         let continuingSession = occurrenceTerm != nil
         var restartCursor: NSRange?
         if occurrenceTerm == nil {
+            occurrenceSelectionHistory = []
             occurrenceAdded = []
             if let seed = occurrenceRestartSeed,
                let current = validatedOccurrenceRestart(seed, selections: selections) {
@@ -75,6 +91,7 @@ extension NativeEditorTextView {
                     occurrenceApplying = true
                     setSelectedRanges([NSValue(range: occurrenceAdded[0])], affinity: .downstream, stillSelecting: false)
                     occurrenceApplying = false
+                    recordOccurrenceSelectionStep(from: before)
                     scrollRangeToVisible(occurrenceAdded[0])
                     return
                 }
@@ -87,6 +104,13 @@ extension NativeEditorTextView {
                 ).map { NSRange(location: $0.lowerBound, length: $0.count) })
                 occurrenceAdded = selections.map(\.range).filter { matches.contains($0) }
             }
+        }
+        if !continuingSession {
+            // Restart validation or fresh-session acquisition has changed the
+            // logical state, not the physical selection. Undo this ordinary
+            // addition must return to that initialized session. Lone-caret
+            // expansion above deliberately retains its command-entry state.
+            before = occurrenceSelectionState()
         }
         let primary = restartCursor ?? (continuingSession ? occurrenceAdded.last ?? currentPrimary : currentPrimary)
         guard let term = occurrenceTerm,
@@ -108,12 +132,14 @@ extension NativeEditorTextView {
         occurrenceApplying = true
         multiSetSelections(selections.map { ($0.range, false) } + [(added, true)])
         occurrenceApplying = false
+        recordOccurrenceSelectionStep(from: before)
         scrollRangeToVisible(added)
     }
 
     /// ⇧⌘L: every match at once, with the session's matching rule (or the
     /// start rule when no session is open). The last match is primary.
     @objc func skinnyDipSelectAllOccurrences(_ sender: Any?) {
+        let before = occurrenceSelectionState()
         // A fresh all-occurrences command establishes its own logical session.
         // It must not leave a consumed-by-Add-Next restart seed behind.
         occurrenceRestartSeed = nil
@@ -122,6 +148,7 @@ extension NativeEditorTextView {
             guard let primary = selections.first(where: { $0.isPrimary })?.range ?? selections.last?.range,
                   let start = MarkdownEditing.occurrenceTerm(in: editorStateForOccurrences(primary))
             else { return }
+            occurrenceSelectionHistory = []
             occurrenceTerm = start.term
             occurrenceWholeWord = start.wholeWord
         }
@@ -132,6 +159,7 @@ extension NativeEditorTextView {
         occurrenceApplying = true
         setSelectedRanges(occurrenceAdded.map { NSValue(range: $0) }, affinity: .downstream, stillSelecting: false)
         occurrenceApplying = false
+        recordOccurrenceSelectionStep(from: before)
         scrollRangeToVisible(NSRange(location: last.lowerBound, length: last.count))
     }
 
@@ -140,6 +168,25 @@ extension NativeEditorTextView {
     @objc func skinnyDipUndoSelection(_ sender: Any?) {
         if skinnyDipUndoSplitSelectionIfPossible() { return }
         guard !occurrenceAdded.isEmpty else { return }
+        if let step = occurrenceSelectionHistory.last,
+           step.after.added.last != nil,
+           occurrenceSelectionStatesEqual(occurrenceSelectionState(), step.after) {
+            // AppKit's merged representation cannot reconstruct a retained
+            // non-occurrence. Restore only an exact known predecessor through
+            // the existing snapshot owner, with its logical session as well.
+            occurrenceSelectionHistory.removeLast()
+            occurrenceApplying = true
+            occurrenceTerm = step.before.term
+            occurrenceWholeWord = step.before.wholeWord
+            occurrenceAdded = step.before.added
+            multiRestoreAfterExternalReplacement(step.before.selections)
+            occurrenceApplying = false
+            if let primary = occurrenceAdded.last { scrollRangeToVisible(primary) }
+            return
+        }
+        // A command history whose post-state no longer matches is never a
+        // predecessor. Retain only the established non-snapshot Undo fallback.
+        occurrenceSelectionHistory = []
         let removed = occurrenceAdded.removeLast()
         occurrenceApplying = true
         if occurrenceAdded.isEmpty {
@@ -147,36 +194,13 @@ extension NativeEditorTextView {
             setSelectedRange(NSRange(location: removed.location, length: 0))
         } else if multiExtras.isEmpty {
             let before = selectedRanges.map(\.rangeValue)
-            // If AppKit merged the removed match with another occurrence, an
-            // exact-range filter would leave the joined selection untouched.
-            // Rebuild only that affected range from surviving logical matches;
-            // every unrelated native range is retained and generic merging,
-            // snapshots and usesNativeRanges remain the existing owners.
-            if let merged = before.first(where: {
-                $0 != removed && $0.location <= removed.location &&
-                    NSMaxRange($0) >= NSMaxRange(removed)
-            }) {
-                let restored = occurrenceAdded.filter {
-                    $0.location >= merged.location && NSMaxRange($0) <= NSMaxRange(merged)
-                }
-                if !restored.isEmpty {
-                    let unrelated = before.filter { $0 != merged }.map { ($0, false) }
-                    let logical = restored.map { ($0, $0 == occurrenceAdded.last) }
-                    multiSetSelections(unrelated + logical)
-                } else {
-                    // Exact removal is the established non-merged path (also
-                    // handles a removed final match within an unrelated range).
-                    setSelectedRanges(
-                        before.filter { $0 != removed }.map { NSValue(range: $0) },
-                        affinity: .downstream, stillSelecting: false
-                    )
-                }
-            } else {
-                setSelectedRanges(
-                    before.filter { $0 != removed }.map { NSValue(range: $0) },
-                    affinity: .downstream, stillSelecting: false
-                )
-            }
+            // A current, successful Add Next was restored from its exact
+            // predecessor above, including all retained non-occurrences.
+            // Keep the established nonmerged fallback otherwise.
+            setSelectedRanges(
+                before.filter { $0 != removed }.map { NSValue(range: $0) },
+                affinity: .downstream, stillSelecting: false
+            )
             if let primary = occurrenceAdded.last { scrollRangeToVisible(primary) }
         } else {
             // An exact Split restore can hold a historical primary plus other
@@ -193,6 +217,37 @@ extension NativeEditorTextView {
         occurrenceApplying = false
     }
 
+    /// Record the actual post-command selection, after native range merging.
+    /// Repeating a command with no selection/session change creates no step.
+    private func recordOccurrenceSelectionStep(from before: OccurrenceSelectionStep.State) {
+        let after = occurrenceSelectionState()
+        guard !occurrenceSelectionStatesEqual(before, after) else { return }
+        occurrenceSelectionHistory.append(OccurrenceSelectionStep(before: before, after: after))
+    }
+
+    private func occurrenceSelectionState() -> OccurrenceSelectionStep.State {
+        OccurrenceSelectionStep.State(
+            selections: multiSelectionSnapshot,
+            term: occurrenceTerm,
+            wholeWord: occurrenceWholeWord,
+            added: occurrenceAdded
+        )
+    }
+
+    private func occurrenceSelectionStatesEqual(
+        _ lhs: OccurrenceSelectionStep.State,
+        _ rhs: OccurrenceSelectionStep.State
+    ) -> Bool {
+        lhs.term == rhs.term &&
+            lhs.wholeWord == rhs.wholeWord &&
+            lhs.added == rhs.added &&
+            lhs.selections.affinity == rhs.selections.affinity &&
+            lhs.selections.usesNativeRanges == rhs.selections.usesNativeRanges &&
+            lhs.selections.selections.elementsEqual(rhs.selections.selections) {
+                $0.range == $1.range && $0.isPrimary == $1.isPrimary
+            }
+    }
+
     /// Esc with several selections: keep the primary, drop the rest.
     func collapseOccurrencesToPrimary() {
         guard selectedRanges.count > 1 else { return }
@@ -200,6 +255,7 @@ extension NativeEditorTextView {
         occurrenceApplying = true
         occurrenceTerm = nil
         occurrenceAdded = []
+        occurrenceSelectionHistory = []
         setSelectedRange(primary)
         occurrenceApplying = false
     }
@@ -236,6 +292,11 @@ extension NativeEditorTextView {
                     affinity: affinity
                 )
         }
+        if !occurrenceApplying, !unchanged, affinity != selectionAffinity {
+            // Even an unchanged-range restatement invalidates the exact
+            // predecessor if its affinity no longer matches the recorded post-state.
+            occurrenceSelectionHistory = []
+        }
         if !occurrenceApplying, !unchanged {
             occurrenceSessionEndedByExternalSelection()
 #if DEBUG
@@ -257,6 +318,11 @@ extension NativeEditorTextView {
 
     override func setSelectedRange(_ charRange: NSRange, affinity: NSSelectionAffinity, stillSelecting: Bool) {
         let unchanged = occurrenceSelectionsAreUnchanged([(charRange, true)], affinity: affinity)
+        if !occurrenceApplying, !unchanged, affinity != selectionAffinity {
+            // Even an unchanged-range restatement invalidates the exact
+            // predecessor if its affinity no longer matches the recorded post-state.
+            occurrenceSelectionHistory = []
+        }
         if !occurrenceApplying, !unchanged { occurrenceSessionEndedByExternalSelection() }
         if !multiApplying { multiBreakTyping() }
         let wasOccurrenceApplying = occurrenceApplying
@@ -293,6 +359,7 @@ extension NativeEditorTextView {
         occurrenceRestartSeed = seed
         occurrenceTerm = nil
         occurrenceAdded = []
+        occurrenceSelectionHistory = []
     }
 
     /// Any selection change the user makes outside the session ends it and
@@ -302,6 +369,7 @@ extension NativeEditorTextView {
         occurrenceRestartSeed = nil
         occurrenceTerm = nil
         occurrenceAdded = []
+        occurrenceSelectionHistory = []
     }
 
     /// At least one retained nonempty range must match the old term in the

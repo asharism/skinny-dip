@@ -373,6 +373,49 @@ struct NativeEditorTests {
         #expect(harness.undoRegistrationCount == retainedDogUndoCount)
     }
 
+    @Test func occurrenceUndoRetainsADisjointDogInANativeMergedRange() throws {
+        let harness = NativeEditorHarness(text: "cat123cat", debugManagedInputHistory: true)
+        defer { harness.teardown() }
+        let textView = try harness.focus()
+        textView.setSelectedRange(NSRange(location: 0, length: 6))
+        harness.press("d", .command, keyCode: 2)
+        #expect(textView.occurrenceWholeWord == false)
+        #expect(textView.occurrenceAdded == [NSRange(location: 6, length: 3)])
+        harness.model.text = "catcatdog"
+        harness.update()
+        let count = try #require(harness.undoRegistrationCount)
+        #expect(textView.occurrenceTerm == nil)
+        #expect(textView.occurrenceAdded.isEmpty)
+        #expect(textView.occurrenceRestartSeed?.term == "cat")
+        #expect(textView.selectedRanges.map(\.rangeValue) == [
+            NSRange(location: 0, length: 3), NSRange(location: 6, length: 3),
+        ])
+        harness.press("d", .command, keyCode: 2)
+        #expect(textView.occurrenceAdded == [
+            NSRange(location: 0, length: 3), NSRange(location: 3, length: 3),
+        ])
+        #expect(textView.selectedRanges.map(\.rangeValue) == [NSRange(location: 0, length: 9)])
+        #expect(harness.undoRegistrationCount == count)
+        harness.press("u", .command, keyCode: 32)
+        #expect(textView.string == "catcatdog")
+        #expect(textView.occurrenceAdded == [NSRange(location: 0, length: 3)])
+        #expect(textView.selectedRanges.map(\.rangeValue) == [
+            NSRange(location: 0, length: 3), NSRange(location: 6, length: 3),
+        ])
+        // This restored native selection's actual primary is the first range.
+        #expect(textView.selectedRange() == NSRange(location: 0, length: 3))
+        #expect(textView.multiSelectionSnapshot.selections.map(\.range) == [
+            NSRange(location: 0, length: 3), NSRange(location: 6, length: 3),
+        ])
+        #expect(textView.multiSelectionSnapshot.selections.map(\.isPrimary) == [true, false])
+        #expect(textView.multiSelectionSnapshot.usesNativeRanges)
+        #expect(textView.multiSelectionSnapshot.affinity == .downstream)
+        #expect(textView.multiExtras.isEmpty)
+        #expect(textView.occurrenceTerm == "cat")
+        #expect(textView.occurrenceSelectionHistory.isEmpty)
+        #expect(harness.undoRegistrationCount == count)
+    }
+
     @Test func occurrenceRestartRejectsAnExternalSelectionAndUnvalidatedTerm() throws {
         let harness = NativeEditorHarness(text: "cat cat", debugManagedInputHistory: true)
         defer { harness.teardown() }

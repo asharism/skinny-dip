@@ -42,6 +42,9 @@ final class NativeEditorTextView: NSTextView, EditorResponder {
     /// logical start and cursor to its next Add Next. These are not matches:
     /// retained selections are revalidated against the new Source first.
     var occurrenceRestartSeed: OccurrenceRestartSeed?
+    /// Exact selection predecessors owned by occurrence commands, not a
+    /// general checkpoint or text-history system.
+    var occurrenceSelectionHistory: [NativeEditorTextView.OccurrenceSelectionStep] = []
     /// True while the session sets selections itself: no session reset.
     var occurrenceApplying = false
 
