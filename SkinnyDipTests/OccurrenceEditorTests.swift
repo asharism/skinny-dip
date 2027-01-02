@@ -2016,10 +2016,10 @@ struct OccurrenceEditorTests {
         }
     }
 
-    /// Both a declared exhausted Add and a successfully restored custom Add use
-    /// this fallback. Its sole member is one flagged range, never a physical owner.
+    /// A real Add/Undo restores an ownerless custom predecessor. Both direct
+    /// Undo and external-removal/exhausted-Add Undo then keep one sole survivor.
     @Test(arguments: [false, true])
-    func customOccurrenceUndoKeepsOneUniqueSurvivor(successfulAddFirst: Bool) throws {
+    func customOccurrenceUndoKeepsOneUniqueSurvivor(externalReplacementFirst: Bool) throws {
         let source = "`cat` one `cat` cat"
         let allCats = MarkdownEditing.occurrences(of: "cat", wholeWord: true, in: source).map {
             NSRange(location: $0.lowerBound, length: $0.count)
@@ -2031,82 +2031,160 @@ struct OccurrenceEditorTests {
         ])
         let cats = Array(allCats.prefix(2))
         let third = try #require(allCats.last)
-        let target = (source as NSString).replacingCharacters(in: third, with: "!")
+        let thirdWithSeparator = NSRange(location: third.location - 1, length: third.length + 1)
+        let target = (source as NSString).replacingCharacters(in: thirdWithSeparator, with: "!")
         #expect(target == "`cat` one `cat`!")
+        #expect(source.utf16.count == 19 && target.utf16.count == 16)
         let harness = NativeEditorHarness(text: source, debugManagedInputHistory: true)
         defer { harness.teardown() }
         let editor = try harness.focus()
-        if successfulAddFirst {
-            // Start a real session at the literal cat1, then restate the complete
-            // cat1/cat11 selection. AppKit makes cat1 the physical primary, but
-            // this exact custom predecessor independently preserves cat11.
-            editor.setSelectedRange(NSRange(location: 1, length: 0))
-            harness.press("d", .command, keyCode: 2)
-            #expect(editor.occurrenceTerm == "cat")
-            #expect(editor.multiRestoreSelections(NativeEditorTextView.MultiSelectionSnapshot(
-                selections: [(cats[0], false), (cats[1], true)], affinity: .upstream
-            )))
-            editor.setSelectedRanges(
-                [cats[1], cats[0]].map { NSValue(range: $0) },
-                affinity: .upstream, stillSelecting: false
+
+        // This complete declaration establishes semantic cat11 and custom cat1,
+        // not an occurrence session. A real Add acquires all three literal cats.
+        #expect(editor.multiRestoreAfterExternalReplacement(
+            NativeEditorTextView.MultiSelectionSnapshot(
+                selections: [(cats[0], false), (cats[1], true)],
+                affinity: .upstream,
+                logicalPrimaryAfterTextEdit: cats[1],
+                textEditSource: source
             )
-            #expect(editor.validatedBacktickLogicalPrimary(ranges: cats) == cats[1])
+        ))
+        #expect(editor.validatedBacktickLogicalPrimary(ranges: [cats[1]]) == cats[1])
+        #expect(editor.occurrenceSelectionOwner == nil)
+        harness.press("d", .command, keyCode: 2)
+        #expect(editor.occurrenceAdded == cats + [third])
+        #expect(editor.occurrenceSearchCursor == third)
+        #expect(editor.occurrenceSelectionHistory.count == 1)
+        #expect(editor.string == source)
+
+        // The exact historical predecessor is custom, ownerless, and has no
+        // lingering text declaration that could promote it on the next Add.
+        harness.press("u", .command, keyCode: 32)
+        assertCustomPredecessor(editor, cats: cats, source: source)
+        #expect(editor.occurrenceRestartSeed == nil)
+
+        if externalReplacementFirst {
+            // Remove the third cat and its separator, preserving the custom pair.
+            harness.coordinator.replaceBindingFromOutside(target)
+            harness.update()
+            assertCustomSelection(editor, cats: cats, source: target)
+            #expect(editor.occurrenceTerm == nil)
+            #expect(editor.occurrenceAdded.isEmpty)
+            #expect(editor.occurrenceSearchCursor == nil)
+            #expect(editor.occurrenceRestartSeed?.additionCursor == cats[1])
+
+            // Exhaustion validates the retained pair and restores the custom
+            // session. No declaration or owner can promote its physical first.
             harness.press("d", .command, keyCode: 2)
-            #expect(editor.occurrenceAdded == [cats[0], third])
-            harness.press("u", .command, keyCode: 32)
-            #expect(editor.occurrenceSelectionOwner != nil)
-            #expect(editor.validatedBacktickLogicalPrimary(ranges: cats) == cats[1])
-            #expect(editor.occurrenceAdded == [cats[0]])
-        } else {
-            // A complete, exact text declaration establishes the same custom
-            // primary/extra projection without inventing an occurrence owner.
-            #expect(editor.multiRestoreAfterExternalReplacement(
-                NativeEditorTextView.MultiSelectionSnapshot(
-                    selections: [(cats[0], false), (cats[1], true)],
-                    affinity: .upstream,
-                    logicalPrimaryAfterTextEdit: cats[1],
-                    textEditSource: source
-                )
-            ))
-            #expect(editor.occurrenceSelectionOwner == nil)
-            #expect(editor.validatedTextEditLogicalPrimary(
-                ranges: editor.selectedRanges.map(\.rangeValue)
-            ) == cats[1])
+            assertCustomPredecessor(editor, cats: cats, source: target)
+            #expect(editor.occurrenceRestartSeed == nil)
         }
-        if successfulAddFirst {
-            #expect(editor.selectedRanges.map(\.rangeValue) == cats)
-            #expect(editor.multiExtras.isEmpty)
-        } else {
-            #expect(editor.selectedRanges.map(\.rangeValue) == [cats[1]])
-            #expect(editor.multiExtras == [cats[0]])
-        }
-        // Remove only the third, literal cat. The surviving pair's declaration
-        // is rebased by the actual coordinator to this exact new Source.
-        harness.coordinator.replaceBindingFromOutside(target)
-        harness.update()
-        assertCustomPredecessor(editor, cats: cats, source: target)
-        #expect(editor.occurrenceRestartSeed?.additionCursor == (successfulAddFirst ? cats[0] : nil))
-        #expect(editor.validatedTextEditLogicalPrimary(
-            ranges: editor.selectedRanges.map(\.rangeValue)
-        ) == cats[1])
-        #expect(editor.occurrenceSelectionHistory.isEmpty)
-        #expect(editor.occurrenceSelectAllHistory == nil)
+
         let registrations = try #require(harness.undoRegistrationCount)
         let proposals = harness.coordinator.debugTextProposalHistory.count
-        harness.press("d", .command, keyCode: 2)
-        #expect(editor.occurrenceAdded == cats)
-        #expect(editor.occurrenceSearchCursor == (successfulAddFirst ? cats[0] : cats[1]))
-        #expect(editor.occurrenceSelectionHistory.isEmpty)
-        #expect(editor.occurrenceSelectAllHistory == nil)
         harness.press("u", .command, keyCode: 32)
         assertCustomSoleSurvivor(
-            editor, range: cats[0], source: target,
-            registrations: registrations, proposals: proposals,
-            harness: harness
+            editor, range: cats[0], source: externalReplacementFirst ? target : source,
+            registrations: registrations, proposals: proposals, harness: harness
         )
     }
 
+    @Test func mergedAdjacentCustomFallbackKeepsOneUniqueSurvivor() throws {
+        let source = "catcat cat"
+        let harness = NativeEditorHarness(text: source, debugManagedInputHistory: true)
+        defer { harness.teardown() }
+        let editor = try harness.focus()
+        let cats = [
+            NSRange(location: 0, length: 3),
+            NSRange(location: 3, length: 3),
+            NSRange(location: 7, length: 3),
+        ]
+        let merged = NSRange(location: 0, length: 6)
+        editor.setSelectedRange(cats[0])
+        harness.press("l", [.command, .shift], keyCode: 37)
+        #expect(editor.occurrenceAdded == cats)
+        #expect(editor.selectedRanges.map(\.rangeValue) == [merged, cats[2]])
+        #expect(editor.occurrenceSelectAllHistory?.matches == cats)
+
+        // A genuine custom projection of the Select All result has the third
+        // cat as primary and the merged adjacent pair as a nonempty extra. Its
+        // mismatch with lazy native history drives the survivor fallback.
+        #expect(editor.multiRestoreAfterExternalReplacement(
+            NativeEditorTextView.MultiSelectionSnapshot(
+                selections: [(merged, false), (cats[2], true)], affinity: .upstream
+            )
+        ))
+        #expect(editor.selectedRange() == cats[2])
+        #expect(editor.multiExtras == [merged])
+        #expect(editor.occurrenceSelectionOwner == nil)
+        let registrations = try #require(harness.undoRegistrationCount)
+        let proposals = harness.coordinator.debugTextProposalHistory.count
+
+        harness.press("u", .command, keyCode: 32)
+        // occurrenceAdded.last is cat3, absent from the merged physical survivor.
+        // The sole survivor must be promoted once by index, never primary+extra.
+        #expect(editor.string == source)
+        #expect(editor.selectedRange() == merged)
+        #expect(editor.selectedRanges.map(\.rangeValue) == [merged])
+        #expect(editor.multiSelections.map(\.range) == [merged])
+        #expect(editor.multiSelections.map(\.isPrimary) == [true])
+        #expect(editor.multiExtras.isEmpty)
+        #expect(editor.multiActive == false)
+        #expect(editor.selectionAffinity == .upstream)
+        #expect(editor.occurrenceTerm == "cat")
+        #expect(editor.occurrenceAdded == Array(cats.prefix(2)))
+        #expect(editor.occurrenceSearchCursor == cats[1])
+        #expect(editor.occurrenceSelectionOwner == nil)
+        #expect(editor.occurrenceSelectionHistory.isEmpty)
+        #expect(editor.occurrenceSelectAllHistory == nil)
+        #expect(editor.multiSelectionSnapshot.textEditSource == nil)
+        #expect(editor.multiSelectionSnapshot.logicalPrimaryAfterTextEdit == nil)
+        #expect(harness.model.text.data(using: .utf8) == source.data(using: .utf8))
+        #expect(harness.undoRegistrationCount == registrations)
+        #expect(harness.coordinator.debugTextProposalHistory.count == proposals)
+    }
+
+    @Test func customRestoreWithoutAnExplicitPrimaryNeverDuplicatesTheLastRange() throws {
+        let harness = NativeEditorHarness(text: "catcat cat", debugManagedInputHistory: true)
+        defer { harness.teardown() }
+        let editor = try harness.focus()
+        let registrations = try #require(harness.undoRegistrationCount)
+        let proposals = harness.coordinator.debugTextProposalHistory.count
+        let merged = NSRange(location: 0, length: 6)
+
+        // Existing snapshot restoration may receive merged spans with no explicit
+        // flag. Its deterministic last-range fallback must not mint an owner,
+        // manufacture text history, or install that range as both primary/extra.
+        #expect(editor.multiRestoreAfterExternalReplacement(
+            NativeEditorTextView.MultiSelectionSnapshot(
+                selections: [(range: merged, isPrimary: false)], affinity: .upstream
+            )
+        ))
+        #expect(editor.selectedRange() == merged)
+        #expect(editor.multiSelections.map(\.range) == [merged])
+        #expect(editor.multiSelections.map(\.isPrimary) == [true])
+        #expect(editor.multiExtras.isEmpty)
+        #expect(editor.occurrenceSelectionOwner == nil)
+        #expect(editor.occurrenceTerm == nil)
+        #expect(editor.occurrenceSelectionHistory.isEmpty)
+        #expect(editor.validatedTextEditLogicalPrimary(ranges: [merged]) == nil)
+        #expect(editor.selectionAffinity == .upstream)
+        #expect(editor.string == "catcat cat")
+        #expect(harness.model.text == "catcat cat")
+        #expect(harness.undoRegistrationCount == registrations)
+        #expect(harness.coordinator.debugTextProposalHistory.count == proposals)
+    }
+
     private func assertCustomPredecessor(
+        _ editor: NativeEditorTextView, cats: [NSRange], source: String
+    ) {
+        assertCustomSelection(editor, cats: cats, source: source)
+        #expect(editor.occurrenceTerm == "cat")
+        #expect(editor.occurrenceAdded == cats)
+        #expect(editor.occurrenceSearchCursor == cats[1])
+    }
+
+    private func assertCustomSelection(
         _ editor: NativeEditorTextView, cats: [NSRange], source: String
     ) {
         #expect(editor.string == source)
@@ -2117,7 +2195,13 @@ struct OccurrenceEditorTests {
         #expect(Set(editor.multiSelections.map(\.range)) == Set(cats))
         #expect(editor.multiSelections.filter { $0.range == cats[1] }.map(\.isPrimary) == [true])
         #expect(editor.multiSelections.filter { $0.range == cats[0] }.map(\.isPrimary) == [false])
-        #expect(editor.multiSelectionSnapshot.textEditSource == source)
+        #expect(editor.multiSelectionSnapshot.textEditSource == nil)
+        #expect(editor.multiSelectionSnapshot.logicalPrimaryAfterTextEdit == nil)
+        #expect(editor.selectionAffinity == .upstream)
+        #expect(editor.occurrenceSelectionOwner == nil)
+        #expect(editor.validatedTextEditLogicalPrimary(ranges: [cats[1]]) == nil)
+        #expect(editor.occurrenceSelectionHistory.isEmpty)
+        #expect(editor.occurrenceSelectAllHistory == nil)
     }
 
     private func assertCustomSoleSurvivor(

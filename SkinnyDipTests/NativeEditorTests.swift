@@ -1326,7 +1326,7 @@ struct NativeEditorTests {
         let editor = try harness.focus()
         let prefix = NSRange(location: 3, length: 2)
         let last = NSRange(location: 7, length: source.utf16.count - 7)
-        let externalLast = NSRange(location: 7, length: precomposedFirst ? 3 : 2)
+        let externalLast = NSRange(location: 7, length: 2)
         editor.setSelectedRanges([last, prefix].map { NSValue(range: $0) },
                                  affinity: .upstream, stillSelecting: false)
         let before = editor.multiSelectionSnapshot

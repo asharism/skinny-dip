@@ -359,10 +359,14 @@ extension NativeEditorTextView {
                     isPrimary: selection.isPrimary && !removedWasPrimary
                 ))
             }
-            if !remaining.contains(where: { $0.isPrimary }),
-               let primary = occurrenceAdded.last,
-               let index = remaining.firstIndex(where: { $0.range == primary }) {
-                remaining[index].isPrimary = true
+            if !remaining.contains(where: { $0.isPrimary }) {
+                // Prefer the remaining occurrence addition, but merged native
+                // readback can erase that exact range. Its final live range is
+                // still one primary, never both a primary and an extra.
+                let index = occurrenceAdded.last.flatMap { primary in
+                    remaining.firstIndex(where: { $0.range == primary })
+                } ?? remaining.indices.last
+                if let index { remaining[index].isPrimary = true }
             }
             if let index = remaining.firstIndex(where: { $0.isPrimary }) {
                 for other in remaining.indices where other != index {

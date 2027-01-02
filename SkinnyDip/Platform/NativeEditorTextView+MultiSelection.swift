@@ -179,7 +179,12 @@ extension NativeEditorTextView {
         restoringOccurrencePrimary proof: OccurrenceLogicalPrimaryProof? = nil
     ) -> Bool {
         let merged = multiClampedSelections(snapshot.selections)
-        let primary = merged.first(where: { $0.isPrimary }) ?? merged.last ?? (range: NSRange(location: 0, length: 0), isPrimary: true)
+        let primaryIndex = merged.firstIndex(where: { $0.isPrimary }) ?? merged.indices.last
+        let primary = primaryIndex.map { merged[$0] }
+            ?? (range: NSRange(location: 0, length: 0), isPrimary: true)
+        // An unflagged snapshot falls back to its last range as primary. Exclude
+        // that exact index from extras instead of duplicating its false flag.
+        let extras = merged.indices.filter { $0 != primaryIndex }.map { merged[$0].range }
         textEditLogicalPrimary = nil
         if let proof {
             guard !skipPrimaryAffinity, !hasMarkedText(), !isWritingToolsActive,
@@ -227,13 +232,13 @@ extension NativeEditorTextView {
                   // marked exception applies only to a Core-proved destination.
                   (pendingMarkedBacktick == nil || markedBacktickSkipsAffinity(for: primary.range)) {
             setSelectedRange(primary.range)
-            multiExtras = merged.filter { !$0.isPrimary }.map(\.range)
+            multiExtras = extras
             guard selectedRange() == primary.range,
-                  multiExtras == merged.filter({ !$0.isPrimary }).map(\.range)
+                  multiExtras == extras
             else { return false }
         } else {
             setSelectedRange(primary.range, affinity: snapshot.affinity, stillSelecting: false)
-            multiExtras = merged.filter { !$0.isPrimary }.map(\.range)
+            multiExtras = extras
             if snapshot.affinity == .upstream && primary.range.length == 0,
                (selectedRange() != primary.range || selectionAffinity != .upstream) {
                 // A matching range and affinity are already correct, even
@@ -244,7 +249,7 @@ extension NativeEditorTextView {
                 ) == .retained else { return false }
             }
             guard selectedRange() == primary.range,
-                  multiExtras == merged.filter({ !$0.isPrimary }).map(\.range),
+                  multiExtras == extras,
                   selectionAffinity == snapshot.affinity
             else { return false }
         }
