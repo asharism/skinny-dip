@@ -479,6 +479,7 @@ struct PinnedDocumentsTests {
     @discardableResult
     private func activateAndFocus(_ window: NSWindow) async throws -> NSResponder? {
         let group = try #require(window.tabGroup)
+        let runningApplication = NSRunningApplication.current
         var focusedEditor: NativeEditorTextView?
         var previousState: String?
         var observations: [String] = []
@@ -494,7 +495,7 @@ struct PinnedDocumentsTests {
         }
         let focused = await Self.until {
             iteration += 1
-            NSApp.activate(ignoringOtherApps: true)
+            let activationRequested = runningApplication.activate(options: [.activateAllWindows])
             group.selectedWindow = window
             window.makeKeyAndOrderFront(nil)
             focusedEditor = firstHostedView(in: window)
@@ -503,6 +504,11 @@ struct PinnedDocumentsTests {
             let frontTab = DocumentTabs.frontDocumentTab()
             observe([
                 "active=\(NSApp.isActive)",
+                "activationRequested=\(activationRequested)",
+                "runningActive=\(runningApplication.isActive)",
+                "finishedLaunching=\(runningApplication.isFinishedLaunching)",
+                "runningHidden=\(runningApplication.isHidden)",
+                "frontmost=\(identity(NSWorkspace.shared.frontmostApplication))",
                 "policy=\(NSApp.activationPolicy().rawValue)",
                 "selected=\(group.selectedWindow === window)",
                 "visible=\(window.isVisible)",
@@ -526,7 +532,8 @@ struct PinnedDocumentsTests {
                 "editor=\(identity(focusedEditor))",
             ].joined(separator: ";"))
             guard let focusedEditor else { return false }
-            return frontTab === window
+            return NSApp.isActive
+                && frontTab === window
                 && NSApp.keyWindow === window
                 && window.firstResponder === focusedEditor
         }
