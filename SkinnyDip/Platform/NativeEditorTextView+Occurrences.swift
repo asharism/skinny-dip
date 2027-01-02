@@ -102,7 +102,13 @@ extension NativeEditorTextView {
                 let matches = Set(MarkdownEditing.occurrences(
                     of: start.term, wholeWord: start.wholeWord, in: string
                 ).map { NSRange(location: $0.lowerBound, length: $0.count) })
-                occurrenceAdded = selections.map(\.range).filter { matches.contains($0) }
+                let current = selections.map(\.range).filter { matches.contains($0) }
+                // The native primary is this fresh session's effective search
+                // cursor, even when AppKit orders it before another match.
+                // Preserve that logical position through Undo and Add Next.
+                occurrenceAdded = current.contains(currentPrimary)
+                    ? current.filter { $0 != currentPrimary } + [currentPrimary]
+                    : current
             }
         }
         if !continuingSession {
@@ -113,19 +119,29 @@ extension NativeEditorTextView {
             before = occurrenceSelectionState()
         }
         let primary = restartCursor ?? (continuingSession ? occurrenceAdded.last ?? currentPrimary : currentPrimary)
-        guard let term = occurrenceTerm,
-              let next = MarkdownEditing.nextOccurrence(
-                  of: term,
-                  wholeWord: occurrenceWholeWord,
-                  after: primary.location..<NSMaxRange(primary),
-                  existing: selections.map { $0.range.location..<NSMaxRange($0.range) } +
-                      // Native range merging may hide an already-added logical
-                      // match (adjacent cats become one selected span). Keep
-                      // that logical match out of the search without flattening
-                      // the occurrence history or changing generic merge rules.
-                      occurrenceAdded.map { $0.location..<NSMaxRange($0) },
-                  in: string
-              )
+        guard let term = occurrenceTerm else { return }
+        let existing = selections.map { $0.range.location..<NSMaxRange($0.range) } +
+            // Native range merging may hide an already-added logical match
+            // (adjacent cats become one selected span). Keep that logical
+            // match out of the search without flattening occurrence history.
+            occurrenceAdded.map { $0.location..<NSMaxRange($0) }
+        // Core excludes exact selected ranges. At this native boundary a
+        // merged physical range can cover several current matches, so exclude
+        // each covered occurrence too; none is a new one-match addition.
+        let coveredMatches = MarkdownEditing.occurrences(
+            of: term, wholeWord: occurrenceWholeWord, in: string
+        ).filter { match in
+            existing.contains { selected in
+                selected.lowerBound <= match.lowerBound && selected.upperBound >= match.upperBound
+            }
+        }
+        guard let next = MarkdownEditing.nextOccurrence(
+            of: term,
+            wholeWord: occurrenceWholeWord,
+            after: primary.location..<NSMaxRange(primary),
+            existing: existing + coveredMatches,
+            in: string
+        )
         else { return }
         let added = NSRange(location: next.lowerBound, length: next.count)
         occurrenceAdded.append(added)
@@ -139,7 +155,6 @@ extension NativeEditorTextView {
     /// ⇧⌘L: every match at once, with the session's matching rule (or the
     /// start rule when no session is open). The last match is primary.
     @objc func skinnyDipSelectAllOccurrences(_ sender: Any?) {
-        let before = occurrenceSelectionState()
         // A fresh all-occurrences command establishes its own logical session.
         // It must not leave a consumed-by-Add-Next restart seed behind.
         occurrenceRestartSeed = nil
@@ -157,9 +172,16 @@ extension NativeEditorTextView {
         guard let last = matches.last else { return }
         occurrenceAdded = matches.map { NSRange(location: $0.lowerBound, length: $0.count) }
         occurrenceApplying = true
-        setSelectedRanges(occurrenceAdded.map { NSValue(range: $0) }, affinity: .downstream, stillSelecting: false)
+        // Replace the complete Multi-Selection, including custom extras when
+        // only one match exists. Select All retains its established
+        // one-occurrence-at-a-time Undo, not a whole-command predecessor.
+        multiSetSelections(occurrenceAdded.enumerated().map {
+            ($0.element, $0.offset == occurrenceAdded.count - 1)
+        })
+        // Multi-Selection suppresses its nested native setter. Apply the same
+        // exact Split-output invalidation as the former direct setter.
+        splitSelectionDidMove()
         occurrenceApplying = false
-        recordOccurrenceSelectionStep(from: before)
         scrollRangeToVisible(NSRange(location: last.lowerBound, length: last.count))
     }
 

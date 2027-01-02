@@ -93,6 +93,14 @@ struct OccurrenceEditorTests {
         #expect(ranges(textView) == [
             NSRange(location: 0, length: 3), NSRange(location: 4, length: 3), NSRange(location: 8, length: 3),
         ])
+        #expect(textView.occurrenceSelectionHistory.isEmpty)
+        harness.press("u", .command, keyCode: 32)
+        #expect(textView.occurrenceAdded == [
+            NSRange(location: 0, length: 3), NSRange(location: 4, length: 3),
+        ])
+        #expect(ranges(textView) == [
+            NSRange(location: 0, length: 3), NSRange(location: 4, length: 3),
+        ])
     }
 
     @Test func cmdURemovesTheLastAddedSelection() throws {
@@ -286,6 +294,55 @@ struct OccurrenceEditorTests {
         #expect(textView.undoManager?.canUndo == false)
     }
 
+    @Test func occurrenceRestartSkipsMatchesCoveredByARetainedMergedRange() throws {
+        let harness = NativeEditorHarness(text: "catcat dog cat", debugManagedInputHistory: true)
+        defer { harness.teardown() }
+        let textView = try harness.focus()
+        textView.setSelectedRange(NSRange(location: 0, length: 3))
+        harness.press("d", .command, keyCode: 2)
+        harness.press("d", .command, keyCode: 2)
+        #expect(textView.occurrenceAdded == [
+            NSRange(location: 0, length: 3), NSRange(location: 3, length: 3),
+            NSRange(location: 11, length: 3),
+        ])
+        #expect(textView.selectedRanges.map(\.rangeValue) == [
+            NSRange(location: 0, length: 6), NSRange(location: 11, length: 3),
+        ])
+
+        // Only cat11 is an exact retained match. The merged native span 0..<6
+        // still physically selects cats0/3, so wrapping from cat11 must add
+        // cat7, never re-add either covered match as a new logical occurrence.
+        harness.model.text = "catcat cat cat"
+        harness.update()
+        let count = try #require(harness.undoRegistrationCount)
+        #expect(textView.occurrenceRestartSeed?.additionCursor == NSRange(location: 11, length: 3))
+        #expect(textView.selectedRanges.map(\.rangeValue) == [
+            NSRange(location: 0, length: 6), NSRange(location: 11, length: 3),
+        ])
+        harness.press("d", .command, keyCode: 2)
+        #expect(textView.occurrenceAdded == [
+            NSRange(location: 11, length: 3), NSRange(location: 7, length: 3),
+        ])
+        #expect(textView.selectedRanges.map(\.rangeValue) == [
+            NSRange(location: 0, length: 6), NSRange(location: 7, length: 3),
+            NSRange(location: 11, length: 3),
+        ])
+        harness.press("u", .command, keyCode: 32)
+        #expect(textView.occurrenceAdded == [NSRange(location: 11, length: 3)])
+        #expect(textView.selectedRanges.map(\.rangeValue) == [
+            NSRange(location: 0, length: 6), NSRange(location: 11, length: 3),
+        ])
+        #expect(textView.selectedRange() == NSRange(location: 0, length: 6))
+        #expect(textView.occurrenceSelectionHistory.isEmpty)
+        harness.press("d", .command, keyCode: 2)
+        #expect(textView.occurrenceAdded == [
+            NSRange(location: 11, length: 3), NSRange(location: 7, length: 3),
+        ])
+        #expect(textView.string == "catcat cat cat")
+        #expect(textView.occurrenceSelectionHistory.count == 1)
+        #expect(harness.undoRegistrationCount == count)
+    }
+
     @Test func mergedOccurrenceUndoRestoresDogAndASurvivingCat() throws {
         try assertMergedOccurrenceUndoRestoresDog(
             original: "cat   cat", replacement: "dogcatcat", survivingCat: 6
@@ -447,6 +504,52 @@ struct OccurrenceEditorTests {
         #expect(textView.selectedRanges.map(\.rangeValue) == [NSRange(location: 0, length: 3)])
         #expect(textView.string == "dog one cat")
         #expect(harness.undoRegistrationCount == replacementUndoCount)
+    }
+
+    @Test func singleMatchSelectAllReplacesCustomExtrasAndUsesOccurrenceUndo() throws {
+        let harness = NativeEditorHarness(text: "x cat cat", debugManagedInputHistory: true)
+        defer { harness.teardown() }
+        let textView = try harness.focus()
+        textView.multiSetSelections([
+            (NSRange(location: 0, length: 0), false),
+            (NSRange(location: 2, length: 3), true),
+        ])
+        harness.press("d", .command, keyCode: 2)
+        #expect(textView.occurrenceAdded == [
+            NSRange(location: 2, length: 3), NSRange(location: 6, length: 3),
+        ])
+        #expect(textView.multiExtras == [
+            NSRange(location: 0, length: 0), NSRange(location: 2, length: 3),
+        ])
+        harness.model.text = "x cat dog"
+        harness.update()
+        let count = try #require(harness.undoRegistrationCount)
+        #expect(textView.occurrenceRestartSeed?.term == "cat")
+        #expect(textView.multiExtras == [
+            NSRange(location: 0, length: 0), NSRange(location: 2, length: 3),
+        ])
+        #expect(textView.selectedRange() == NSRange(location: 6, length: 3))
+
+        // Dog is the genuine new native primary, not the consumed cat seed.
+        // Selecting its sole match must drop every unrelated custom selection.
+        textView.skinnyDipSelectAllOccurrences(nil)
+        #expect(textView.occurrenceTerm == "dog")
+        #expect(textView.occurrenceRestartSeed == nil)
+        #expect(textView.occurrenceAdded == [NSRange(location: 6, length: 3)])
+        #expect(textView.multiExtras.isEmpty)
+        #expect(textView.multiSanitizedSelections.map { [$0.range.location, $0.range.length, $0.isPrimary ? 1 : 0] } == [
+            [6, 3, 1],
+        ])
+        #expect(textView.occurrenceSelectionHistory.isEmpty)
+        #expect(textView.string == "x cat dog")
+        #expect(harness.undoRegistrationCount == count)
+        textView.skinnyDipUndoSelection(nil)
+        #expect(textView.occurrenceTerm == nil)
+        #expect(textView.occurrenceAdded.isEmpty)
+        #expect(textView.multiExtras.isEmpty)
+        #expect(textView.selectedRange() == NSRange(location: 6, length: 0))
+        #expect(textView.string == "x cat dog")
+        #expect(harness.undoRegistrationCount == count)
     }
 
     @Test func pluralRestatementComparesTheFullPrimaryAndExtrasSelection() throws {

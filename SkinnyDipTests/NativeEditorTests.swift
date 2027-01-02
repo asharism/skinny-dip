@@ -476,6 +476,59 @@ struct NativeEditorTests {
         #expect(harness.undoRegistrationCount == count)
     }
 
+    @Test func occurrenceFallbackUndoRetainsTheEffectiveFreshSessionCursor() throws {
+        let harness = NativeEditorHarness(text: "dog one dog", debugManagedInputHistory: true)
+        defer { harness.teardown() }
+        let textView = try harness.focus()
+        textView.setSelectedRange(NSRange(location: 0, length: 3))
+        harness.press("d", .command, keyCode: 2)
+        #expect(textView.occurrenceAdded == [
+            NSRange(location: 0, length: 3), NSRange(location: 8, length: 3),
+        ])
+
+        // No retained range matches the old dog seed. AppKit's actual primary
+        // is fox0, so it—not document-ordered occurrenceAdded.last fox8—is the
+        // fresh search cursor that exact Undo must preserve.
+        harness.model.text = "fox fox fox fox"
+        harness.update()
+        #expect(textView.occurrenceRestartSeed?.term == "dog")
+        #expect(textView.selectedRanges.map(\.rangeValue) == [
+            NSRange(location: 0, length: 3), NSRange(location: 8, length: 3),
+        ])
+        #expect(textView.selectedRange() == NSRange(location: 0, length: 3))
+        let count = try #require(harness.undoRegistrationCount)
+        harness.press("d", .command, keyCode: 2)
+        #expect(textView.occurrenceTerm == "fox")
+        #expect(textView.occurrenceRestartSeed == nil)
+        #expect(textView.occurrenceAdded == [
+            NSRange(location: 8, length: 3), NSRange(location: 0, length: 3),
+            NSRange(location: 4, length: 3),
+        ])
+        #expect(textView.selectedRanges.map(\.rangeValue) == [
+            NSRange(location: 0, length: 3), NSRange(location: 4, length: 3),
+            NSRange(location: 8, length: 3),
+        ])
+        harness.press("u", .command, keyCode: 32)
+        #expect(textView.occurrenceAdded == [
+            NSRange(location: 8, length: 3), NSRange(location: 0, length: 3),
+        ])
+        #expect(textView.occurrenceAdded.last == NSRange(location: 0, length: 3))
+        #expect(textView.selectedRanges.map(\.rangeValue) == [
+            NSRange(location: 0, length: 3), NSRange(location: 8, length: 3),
+        ])
+        #expect(textView.selectedRange() == NSRange(location: 0, length: 3))
+        #expect(textView.occurrenceSelectionHistory.isEmpty)
+        harness.press("d", .command, keyCode: 2)
+        #expect(textView.occurrenceAdded.last == NSRange(location: 4, length: 3))
+        #expect(textView.occurrenceAdded == [
+            NSRange(location: 8, length: 3), NSRange(location: 0, length: 3),
+            NSRange(location: 4, length: 3),
+        ])
+        #expect(textView.string == "fox fox fox fox")
+        #expect(textView.occurrenceSelectionHistory.count == 1)
+        #expect(harness.undoRegistrationCount == count)
+    }
+
     @Test func occurrenceRestartRejectsAnExternalSelectionAndUnvalidatedTerm() throws {
         let harness = NativeEditorHarness(text: "cat cat", debugManagedInputHistory: true)
         defer { harness.teardown() }
@@ -519,8 +572,10 @@ struct NativeEditorTests {
         harness.press("d", .command, keyCode: 2)
         #expect(textView.occurrenceTerm == "fox")
         #expect(textView.occurrenceRestartSeed == nil)
+        // Fox0 was the actual native primary used for this fresh search;
+        // initialized fox4 precedes it only in physical document order.
         #expect(textView.occurrenceAdded == [
-            NSRange(location: 0, length: 3), NSRange(location: 4, length: 3),
+            NSRange(location: 4, length: 3), NSRange(location: 0, length: 3),
             NSRange(location: 8, length: 3),
         ])
         #expect(textView.occurrenceAdded.last == NSRange(location: 8, length: 3))
