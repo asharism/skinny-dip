@@ -473,21 +473,66 @@ struct PinnedDocumentsTests {
 
     /// Establishes both native Tab selection and the File command's foreground target.
     /// A failed prerequisite throws instead of sending a Pin command to another Tab.
+    /// The bounded changing-state trace separates an app/document activation failure
+    /// from an absent/unready/refusing native Editor or attached Sheet; it never
+    /// waives a prerequisite.
     @discardableResult
     private func activateAndFocus(_ window: NSWindow) async throws -> NSResponder? {
         let group = try #require(window.tabGroup)
         var focusedEditor: NativeEditorTextView?
-        try #require(await Self.until {
+        var previousState: String?
+        var observations: [String] = []
+        var iteration = 0
+        func identity(_ object: AnyObject?) -> String {
+            object.map { String(describing: ObjectIdentifier($0)) + ":" + String(describing: type(of: $0)) } ?? "nil"
+        }
+        func observe(_ state: String) {
+            guard state != previousState else { return }
+            previousState = state
+            observations.append(["iteration=", String(iteration), " ", state].joined())
+            if observations.count > 12 { observations.removeFirst() }
+        }
+        let focused = await Self.until {
+            iteration += 1
             NSApp.activate(ignoringOtherApps: true)
             group.selectedWindow = window
             window.makeKeyAndOrderFront(nil)
             focusedEditor = firstHostedView(in: window)
-            guard let focusedEditor else { return false }
-            _ = window.makeFirstResponder(focusedEditor)
-            return DocumentTabs.frontDocumentTab() === window
+            let responderAccepted = focusedEditor.map { window.makeFirstResponder($0) } ?? false
+            let frontWindow = DocumentTabs.frontDocumentWindow()
+            let frontTab = DocumentTabs.frontDocumentTab()
+            observe([
+                "active=\(NSApp.isActive)",
+                "policy=\(NSApp.activationPolicy().rawValue)",
+                "selected=\(group.selectedWindow === window)",
+                "visible=\(window.isVisible)",
+                "canBecomeKey=\(window.canBecomeKey)",
+                "correctFront=\(frontTab === window)",
+                "correctKey=\(NSApp.keyWindow === window)",
+                "correctResponder=\(window.firstResponder === focusedEditor)",
+                "responderAccepted=\(responderAccepted)",
+                "editorAccepts=\(focusedEditor?.acceptsFirstResponder == true)",
+                "editorAttached=\(focusedEditor?.window === window)",
+                "editorCoordinatorPresent=\(focusedEditor?.editorCoordinator != nil)",
+                "editorInGroup=\(focusedEditor?.window?.tabGroup === group)",
+                "attachedSheet=\(identity(window.attachedSheet))",
+                "attachedSheetVisible=\(window.attachedSheet?.isVisible == true)",
+                "target=\(identity(window))",
+                "key=\(identity(NSApp.keyWindow))",
+                "main=\(identity(NSApp.mainWindow))",
+                "frontWindow=\(identity(frontWindow))",
+                "frontTab=\(identity(frontTab))",
+                "firstResponder=\(identity(window.firstResponder))",
+                "editor=\(identity(focusedEditor))",
+            ].joined(separator: ";"))
+            return frontTab === window
                 && NSApp.keyWindow === window
                 && window.firstResponder === focusedEditor
-        }, "the target Tab or editor could not become the foreground focus")
+        }
+        try #require(
+            focused,
+            "the target Tab or editor could not become the foreground focus; last changing states: \(observations.joined(separator: " | "))"
+        )
         return focusedEditor
     }
 
