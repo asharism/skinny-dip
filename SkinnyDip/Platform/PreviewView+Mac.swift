@@ -384,7 +384,7 @@ final class PreviewWebView: WKWebView {
     /// Reads the selection from the page, then writes with the Markdown and document
     /// captured now, so a render landing in between can't change what is copied.
     @discardableResult
-    func copySelection(_ command: CopyCommand) -> Task<Void, Never> {
+    func copySelection(_ command: CopyCommand) -> Task<Bool, Never> {
         let documentID = documentID, pasteboard = pasteboard
         return Task { @MainActor in
             // This covers Preview menu/keyboard responders as well as the header.
@@ -392,7 +392,7 @@ final class PreviewWebView: WKWebView {
             // copy result or make the HTML describe different Markdown.
             let markdown = self.prepareCopy?() ?? markdown
             let selection = await selectedSourceRange(in: markdown)
-            CopyWriter.write(
+            return CopyWriter.write(
                 command,
                 markdown: markdown,
                 selection: selection,

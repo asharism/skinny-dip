@@ -406,7 +406,7 @@ final class DriveExecutor {
             window.makeFirstResponder(preview)
             // A previous copy must not satisfy this probe if the new copy is incomplete.
             NSPasteboard.general.clearContents()
-            await preview.copySelection(item == "rich" ? .richText : .html).value
+            _ = await preview.copySelection(item == "rich" ? .richText : .html).value
             guard NSPasteboard.general.string(forType: .string) != nil else { throw Failure("Preview copy did not write the pasteboard") }
         case "assertEditorHitTesting":
             let window = try editor().window

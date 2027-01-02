@@ -199,6 +199,35 @@ struct CopyFeedbackTests {
         #expect(!status.omissionsExpanded)
     }
 
+    @Test func copyFailureClearsStalePositiveFeedbackOnlyForItsDocument() async throws {
+        let id = UUID()
+        let other = UUID()
+        let status = EditorOnlyCopyStatusModel(documentID: { id })
+        let omissions = [CopyOmission(kind: .localImage, sourceLine: 3)]
+        CopyFeedback.post(.richText, documentID: id, omissions: omissions)
+        for _ in 0..<20 where status.confirmation == nil {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(status.confirmation == CopyKind.richText.confirmation)
+        #expect(status.omissions == omissions)
+        status.toggleOmissionDetails()
+        #expect(status.omissionsExpanded)
+
+        CopyFailureStatus.post(documentID: other)
+        PasteFailureStatus.post(documentID: id)
+        try await Task.sleep(for: .milliseconds(50))
+        #expect(status.confirmation == CopyKind.richText.confirmation)
+        #expect(status.omissions == omissions)
+
+        CopyFailureStatus.post(documentID: id)
+        for _ in 0..<20 where status.confirmation != nil || status.omissions != nil {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(status.confirmation == nil)
+        #expect(status.omissions == nil)
+        #expect(!status.omissionsExpanded)
+    }
+
     @Test func previewNoticesFollowCopiedResultsIncludingSelections() async throws {
         let id = UUID()
         let status = EditorOnlyCopyStatusModel(documentID: { id }, acceptsHTML: true)

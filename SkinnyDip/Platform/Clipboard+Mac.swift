@@ -6,20 +6,32 @@ struct MacClipboard: Clipboard {
     /// Tests pass a private named pasteboard so they never touch the user's clipboard.
     var pasteboard: NSPasteboard = .general
 
-    func write(_ payload: CopyPayload) {
+    func write(_ payload: CopyPayload) -> Bool {
         // One item with several flavors: each destination picks the richest one it
         // understands. No RTF, because NSAttributedString(html:) bakes in fonts.
         let item = NSPasteboardItem()
-        item.setData(Data(payload.html.utf8), forType: .html)
-        item.setString(payload.plainText, forType: .string)
-        item.setString(payload.plainText, forType: .skinnyDipMarkdown)
-        pasteboard.clearContents()
-        pasteboard.writeObjects([item])
+        let flavorResults = [
+            item.setData(Data(payload.html.utf8), forType: .html),
+            item.setString(payload.plainText, forType: .string),
+            item.setString(payload.plainText, forType: .skinnyDipMarkdown),
+        ]
+        return Self.finishRichTextWrite(flavorResults: flavorResults) {
+            pasteboard.clearContents()
+            return pasteboard.writeObjects([item])
+        }
     }
 
-    func write(plainText: String) {
+    /// Never publish a partial rich payload. The write itself can still fail after
+    /// clearing the pasteboard, so callers must use the returned result, not assume
+    /// either that the copy succeeded or that the previous contents survived.
+    static func finishRichTextWrite(flavorResults: [Bool], writeObjects: () -> Bool) -> Bool {
+        guard flavorResults.allSatisfy({ $0 }) else { return false }
+        return writeObjects()
+    }
+
+    func write(plainText: String) -> Bool {
         pasteboard.clearContents()
-        pasteboard.setString(plainText, forType: .string)
+        return pasteboard.setString(plainText, forType: .string)
     }
 }
 
