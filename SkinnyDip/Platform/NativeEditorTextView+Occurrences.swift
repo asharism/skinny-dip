@@ -44,6 +44,7 @@ extension NativeEditorTextView {
             let term: String?
             let wholeWord: Bool
             let added: [NSRange]
+            let searchCursor: NSRange?
         }
         let before: State
         let after: State
@@ -57,7 +58,6 @@ extension NativeEditorTextView {
         let selections = multiSanitizedSelections
         guard let currentPrimary = selections.first(where: { $0.isPrimary })?.range ?? selections.last?.range else { return }
         let continuingSession = occurrenceTerm != nil
-        var restartCursor: NSRange?
         if occurrenceTerm == nil {
             occurrenceSelectionHistory = []
             occurrenceAdded = []
@@ -69,7 +69,7 @@ extension NativeEditorTextView {
                 occurrenceTerm = seed.term
                 occurrenceWholeWord = seed.wholeWord
                 occurrenceAdded = current
-                restartCursor = seed.additionCursor
+                occurrenceSearchCursor = seed.additionCursor
             }
             // A pending restart belongs to this one Add Next. If no retained
             // range still matches, fall through to the actual primary instead.
@@ -83,6 +83,7 @@ extension NativeEditorTextView {
             else { return }
             occurrenceTerm = start.term
             occurrenceWholeWord = start.wholeWord
+            occurrenceSearchCursor = currentPrimary
             if selections.count == 1 {
                 occurrenceAdded = [NSRange(location: start.range.lowerBound, length: start.range.count)]
                 if start.range.isEmpty { return }
@@ -118,7 +119,7 @@ extension NativeEditorTextView {
             // expansion above deliberately retains its command-entry state.
             before = occurrenceSelectionState()
         }
-        let primary = restartCursor ?? (continuingSession ? occurrenceAdded.last ?? currentPrimary : currentPrimary)
+        let primary = occurrenceSearchCursor ?? (continuingSession ? occurrenceAdded.last ?? currentPrimary : currentPrimary)
         guard let term = occurrenceTerm else { return }
         let existing = selections.map { $0.range.location..<NSMaxRange($0.range) } +
             // Native range merging may hide an already-added logical match
@@ -145,6 +146,7 @@ extension NativeEditorTextView {
         else { return }
         let added = NSRange(location: next.lowerBound, length: next.count)
         occurrenceAdded.append(added)
+        occurrenceSearchCursor = added
         occurrenceApplying = true
         multiSetSelections(selections.map { ($0.range, false) } + [(added, true)])
         occurrenceApplying = false
@@ -171,16 +173,24 @@ extension NativeEditorTextView {
         let matches = MarkdownEditing.occurrences(of: term, wholeWord: occurrenceWholeWord, in: string)
         guard let last = matches.last else { return }
         occurrenceAdded = matches.map { NSRange(location: $0.lowerBound, length: $0.count) }
+        occurrenceSearchCursor = occurrenceAdded.last
+        let allSelections = occurrenceAdded.enumerated().map {
+            ($0.element, $0.offset == occurrenceAdded.count - 1)
+        }
+        // Disjoint matches retain the established fallback Undo. Touching
+        // matches need exact per-occurrence predecessors because AppKit merges
+        // them into a single physical span.
+        let needsExactHistory = multiClampedSelections(allSelections).count < allSelections.count
         occurrenceApplying = true
         // Replace the complete Multi-Selection, including custom extras when
-        // only one match exists. Select All retains its established
-        // one-occurrence-at-a-time Undo, not a whole-command predecessor.
-        multiSetSelections(occurrenceAdded.enumerated().map {
-            ($0.element, $0.offset == occurrenceAdded.count - 1)
-        })
+        // only one match exists. Select All has no whole-command predecessor:
+        // adjacent matches instead record one exact predecessor per addition.
+        multiSetSelections(allSelections)
         // Multi-Selection suppresses its nested native setter. Apply the same
         // exact Split-output invalidation as the former direct setter.
         splitSelectionDidMove()
+        occurrenceSelectionHistory = []
+        if needsExactHistory { recordSelectAllOccurrenceSteps(matches: occurrenceAdded) }
         occurrenceApplying = false
         scrollRangeToVisible(NSRange(location: last.lowerBound, length: last.count))
     }
@@ -201,6 +211,7 @@ extension NativeEditorTextView {
             occurrenceTerm = step.before.term
             occurrenceWholeWord = step.before.wholeWord
             occurrenceAdded = step.before.added
+            occurrenceSearchCursor = step.before.searchCursor
             multiRestoreAfterExternalReplacement(step.before.selections)
             occurrenceApplying = false
             if let primary = occurrenceAdded.last { scrollRangeToVisible(primary) }
@@ -210,6 +221,7 @@ extension NativeEditorTextView {
         // predecessor. Retain only the established non-snapshot Undo fallback.
         occurrenceSelectionHistory = []
         let removed = occurrenceAdded.removeLast()
+        occurrenceSearchCursor = occurrenceAdded.last
         occurrenceApplying = true
         if occurrenceAdded.isEmpty {
             occurrenceTerm = nil
@@ -252,7 +264,8 @@ extension NativeEditorTextView {
             selections: multiSelectionSnapshot,
             term: occurrenceTerm,
             wholeWord: occurrenceWholeWord,
-            added: occurrenceAdded
+            added: occurrenceAdded,
+            searchCursor: occurrenceSearchCursor
         )
     }
 
@@ -263,11 +276,46 @@ extension NativeEditorTextView {
         lhs.term == rhs.term &&
             lhs.wholeWord == rhs.wholeWord &&
             lhs.added == rhs.added &&
+            lhs.searchCursor == rhs.searchCursor &&
             lhs.selections.affinity == rhs.selections.affinity &&
             lhs.selections.usesNativeRanges == rhs.selections.usesNativeRanges &&
             lhs.selections.selections.elementsEqual(rhs.selections.selections) {
                 $0.range == $1.range && $0.isPrimary == $1.isPrimary
             }
+    }
+
+    /// Exact per-match steps for Select All's merged physical selections.
+    /// Use the existing Multi-Selection normalizer; never split a merged span
+    /// or reconstruct a predecessor from its current visible representation.
+    private func recordSelectAllOccurrenceSteps(matches: [NSRange]) {
+        var predecessor: OccurrenceSelectionStep.State?
+        for index in matches.indices {
+            let added = Array(matches.prefix(index + 1))
+            let selections = multiClampedSelections(added.enumerated().map {
+                ($0.element, $0.offset == added.count - 1)
+            })
+            let state = OccurrenceSelectionStep.State(
+                selections: MultiSelectionSnapshot(
+                    selections: selections,
+                    affinity: .downstream,
+                    usesNativeRanges: selections.count > 1
+                ),
+                term: occurrenceTerm,
+                wholeWord: occurrenceWholeWord,
+                added: added,
+                searchCursor: added.last
+            )
+            if let predecessor {
+                occurrenceSelectionHistory.append(OccurrenceSelectionStep(before: predecessor, after: state))
+            }
+            predecessor = state
+        }
+        // The last synthesized state must be the one AppKit actually applied;
+        // otherwise none of these steps has a verified post-state to undo.
+        if let after = predecessor,
+           !occurrenceSelectionStatesEqual(occurrenceSelectionState(), after) {
+            occurrenceSelectionHistory = []
+        }
     }
 
     /// Esc with several selections: keep the primary, drop the rest.
@@ -277,6 +325,7 @@ extension NativeEditorTextView {
         occurrenceApplying = true
         occurrenceTerm = nil
         occurrenceAdded = []
+        occurrenceSearchCursor = nil
         occurrenceSelectionHistory = []
         setSelectedRange(primary)
         occurrenceApplying = false
@@ -368,9 +417,11 @@ extension NativeEditorTextView {
     /// Capture only the open logical session. The cursor is not translated
     /// through an edit and is never a stale match for the replacement Source.
     var occurrenceSeedForExternalReplacement: OccurrenceRestartSeed? {
-        guard let occurrenceTerm, let last = occurrenceAdded.last else { return nil }
+        guard let occurrenceTerm,
+              let cursor = occurrenceSearchCursor ?? occurrenceAdded.last
+        else { return nil }
         return OccurrenceRestartSeed(
-            term: occurrenceTerm, wholeWord: occurrenceWholeWord, additionCursor: last
+            term: occurrenceTerm, wholeWord: occurrenceWholeWord, additionCursor: cursor
         )
     }
 
@@ -381,6 +432,7 @@ extension NativeEditorTextView {
         occurrenceRestartSeed = seed
         occurrenceTerm = nil
         occurrenceAdded = []
+        occurrenceSearchCursor = nil
         occurrenceSelectionHistory = []
     }
 
@@ -391,6 +443,7 @@ extension NativeEditorTextView {
         occurrenceRestartSeed = nil
         occurrenceTerm = nil
         occurrenceAdded = []
+        occurrenceSearchCursor = nil
         occurrenceSelectionHistory = []
     }
 

@@ -38,6 +38,10 @@ final class NativeEditorTextView: NSTextView, EditorResponder {
     var occurrenceTerm: String?
     var occurrenceWholeWord = false
     var occurrenceAdded: [NSRange] = []
+    /// Where Add Next searches next, independently of removable logical
+    /// matches. A retained non-occurrence may occupy this old search position
+    /// after replacement and exact Undo without becoming an occurrence.
+    var occurrenceSearchCursor: NSRange?
     /// An accepted external Source replacement may hand the open session's
     /// logical start and cursor to its next Add Next. These are not matches:
     /// retained selections are revalidated against the new Source first.

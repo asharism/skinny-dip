@@ -257,6 +257,52 @@ struct OccurrenceEditorTests {
         #expect(textView.undoManager?.canUndo == false)
     }
 
+    @Test func selectAllUndoSeparatesAdjacentMatchesOneAtATime() throws {
+        let harness = NativeEditorHarness(text: "catcat", debugManagedInputHistory: true)
+        defer { harness.teardown() }
+        let textView = try harness.focus()
+        textView.setSelectedRange(NSRange(location: 0, length: 3))
+        harness.press("l", [.command, .shift], keyCode: 37)
+        #expect(textView.selectedRanges.map(\.rangeValue) == [NSRange(location: 0, length: 6)])
+        #expect(textView.occurrenceAdded == [
+            NSRange(location: 0, length: 3), NSRange(location: 3, length: 3),
+        ])
+        #expect(textView.occurrenceSearchCursor == NSRange(location: 3, length: 3))
+        #expect(textView.occurrenceSelectionHistory.count == 1)
+        let count = try #require(harness.undoRegistrationCount)
+
+        harness.press("u", .command, keyCode: 32)
+        // Remove the second logical cat from the merged physical span. Do not
+        // restore a whole Select All predecessor or resurrect custom extras.
+        #expect(textView.selectedRanges.map(\.rangeValue) == [NSRange(location: 0, length: 3)])
+        #expect(textView.selectedRange() == NSRange(location: 0, length: 3))
+        #expect(textView.occurrenceAdded == [NSRange(location: 0, length: 3)])
+        #expect(textView.occurrenceSearchCursor == NSRange(location: 0, length: 3))
+        #expect(textView.occurrenceTerm == "cat")
+        #expect(textView.occurrenceSelectionHistory.isEmpty)
+        #expect(textView.multiSelectionSnapshot.selections.map(\.isPrimary) == [true])
+        #expect(textView.multiSelectionSnapshot.affinity == .downstream)
+        #expect(textView.multiSelectionSnapshot.usesNativeRanges == false)
+        #expect(harness.undoRegistrationCount == count)
+
+        // Repeating the command can add the second cat again, and Undo does
+        // not get stuck in the merged physical range on the next cycle.
+        harness.press("d", .command, keyCode: 2)
+        #expect(textView.occurrenceAdded == [
+            NSRange(location: 0, length: 3), NSRange(location: 3, length: 3),
+        ])
+        #expect(textView.selectedRanges.map(\.rangeValue) == [NSRange(location: 0, length: 6)])
+        harness.press("u", .command, keyCode: 32)
+        harness.press("u", .command, keyCode: 32)
+        #expect(textView.selectedRanges.map(\.rangeValue) == [NSRange(location: 0, length: 0)])
+        #expect(textView.occurrenceAdded.isEmpty)
+        #expect(textView.occurrenceSearchCursor == nil)
+        #expect(textView.occurrenceTerm == nil)
+        #expect(textView.string == "catcat")
+        #expect(textView.undoManager?.canUndo == false)
+        #expect(harness.undoRegistrationCount == count)
+    }
+
     @Test func noncurrentOccurrenceSnapshotCannotBeRestoredAfterAffinityChange() throws {
         let harness = NativeEditorHarness(text: "catcat", debugManagedInputHistory: true)
         defer { harness.teardown() }

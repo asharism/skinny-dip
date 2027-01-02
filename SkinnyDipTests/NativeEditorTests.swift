@@ -418,6 +418,69 @@ struct NativeEditorTests {
         #expect(harness.undoRegistrationCount == count)
     }
 
+    @Test func occurrenceRestartUndoRetainsTheCursorPastANonOccurrence() throws {
+        let harness = NativeEditorHarness(text: "cat one cat", debugManagedInputHistory: true)
+        defer { harness.teardown() }
+        let textView = try harness.focus()
+        textView.setSelectedRange(NSRange(location: 0, length: 3))
+        harness.press("d", .command, keyCode: 2)
+        #expect(textView.occurrenceAdded == [
+            NSRange(location: 0, length: 3), NSRange(location: 8, length: 3),
+        ])
+        #expect(textView.occurrenceSearchCursor == NSRange(location: 8, length: 3))
+
+        // Cat0 validates the logical term, but old cursor8 now addresses dog.
+        // That physical dog stays selected without becoming a logical match.
+        harness.model.text = "cat cat dog cat"
+        harness.update()
+        let count = try #require(harness.undoRegistrationCount)
+        #expect(textView.occurrenceRestartSeed?.additionCursor == NSRange(location: 8, length: 3))
+        #expect(textView.occurrenceSearchCursor == nil)
+        #expect(textView.selectedRanges.map(\.rangeValue) == [
+            NSRange(location: 0, length: 3), NSRange(location: 8, length: 3),
+        ])
+        harness.press("d", .command, keyCode: 2)
+        #expect(textView.occurrenceAdded == [
+            NSRange(location: 0, length: 3), NSRange(location: 12, length: 3),
+        ])
+        #expect(textView.occurrenceAdded.allSatisfy {
+            (textView.string as NSString).substring(with: $0) == "cat"
+        })
+        #expect(textView.occurrenceSearchCursor == NSRange(location: 12, length: 3))
+        #expect(textView.selectedRanges.map(\.rangeValue) == [
+            NSRange(location: 0, length: 3), NSRange(location: 8, length: 3),
+            NSRange(location: 12, length: 3),
+        ])
+        #expect(textView.occurrenceRestartSeed == nil)
+        #expect(harness.undoRegistrationCount == count)
+
+        harness.press("u", .command, keyCode: 32)
+        // Exact Undo restores the surviving cat0 and retained physical dog8,
+        // plus the independent search cursor8, not an inferred cursor cat0.
+        #expect(textView.occurrenceAdded == [NSRange(location: 0, length: 3)])
+        #expect(textView.occurrenceSearchCursor == NSRange(location: 8, length: 3))
+        #expect(textView.selectedRanges.map(\.rangeValue) == [
+            NSRange(location: 0, length: 3), NSRange(location: 8, length: 3),
+        ])
+        #expect(textView.selectedRange() == NSRange(location: 0, length: 3))
+        #expect(textView.multiSelectionSnapshot.selections.map(\.isPrimary) == [true, false])
+        #expect(textView.multiSelectionSnapshot.affinity == .downstream)
+        #expect(textView.multiSelectionSnapshot.usesNativeRanges)
+        #expect(textView.occurrenceSelectionHistory.isEmpty)
+        #expect(harness.undoRegistrationCount == count)
+
+        harness.press("d", .command, keyCode: 2)
+        #expect(textView.occurrenceAdded == [
+            NSRange(location: 0, length: 3), NSRange(location: 12, length: 3),
+        ])
+        #expect(textView.occurrenceSearchCursor == NSRange(location: 12, length: 3))
+        #expect(textView.occurrenceAdded.allSatisfy {
+            (textView.string as NSString).substring(with: $0) == "cat"
+        })
+        #expect(textView.string == "cat cat dog cat")
+        #expect(harness.undoRegistrationCount == count)
+    }
+
     @Test func occurrenceRestartUndoRetainsAWrappedLogicalCursor() throws {
         let harness = NativeEditorHarness(text: "cat one cat", debugManagedInputHistory: true)
         defer { harness.teardown() }
