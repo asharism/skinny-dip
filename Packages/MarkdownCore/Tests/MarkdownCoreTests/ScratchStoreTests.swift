@@ -1234,7 +1234,8 @@ struct ScratchStoreTests {
         #expect(try Data(contentsOf: root.appendingPathComponent("\(id.uuidString).reopened")) == Data("Original Source".utf8))
     }
 
-    @Test func committedEmptyReopenResumesAfterActiveSidecarCleanup() throws {
+    @Test(arguments: ["activeSidecar", "heldOriginal"])
+    func committedEmptyReopenResumesAfterCleanup(boundary: String) throws {
         let id = UUID()
         let (store, root) = try makeStore()
         try store.save(id: id, text: "Original", meta: meta(Date(timeIntervalSince1970: 10), window: 0, tab: 0))
@@ -1242,10 +1243,12 @@ struct ScratchStoreTests {
         let staged = try store.reopen(id: id)
         try store.save(id: id, text: "", meta: staged.meta)
         let activeSidecar = root.appendingPathComponent("\(id.uuidString).json")
+        let heldOriginal = root.appendingPathComponent("\(id.uuidString).reopened")
         let reached = TestFlag()
         let interrupted = ScratchStore(root: root, now: Date.init,
             move: moveReplacing, cleanup: { url in
-                if url == activeSidecar {
+                if (boundary == "activeSidecar" && url == activeSidecar) ||
+                    (boundary == "heldOriginal" && url == heldOriginal) {
                     try FileManager.default.removeItem(at: url)
                     reached.value = true
                     throw CocoaError(.fileWriteUnknown)
@@ -1260,9 +1263,24 @@ struct ScratchStoreTests {
         let restored = try #require(relaunched.open().first)
         #expect(restored.text.isEmpty && restored.reopening)
         #expect(restored.meta.reopeningToken == staged.meta.reopeningToken)
-        try relaunched.finishReopen(id: id, text: "", committedMeta: restored.meta)
+        if boundary == "heldOriginal" {
+            #expect(!FileManager.default.fileExists(atPath: heldOriginal.path))
+            #expect(!FileManager.default.fileExists(atPath: root.appendingPathComponent("Closed/\(id.uuidString).json").path))
+        }
+        let retry = try relaunched.reopen(id: id)
+        #expect(retry.text.isEmpty && retry.meta == restored.meta)
+        try relaunched.finishReopen(id: id, text: "", committedMeta: retry.meta)
         #expect(try relaunched.open().isEmpty)
         #expect(!FileManager.default.fileExists(atPath: root.appendingPathComponent("Closed/\(id.uuidString).json.reopening").path))
+
+        // Retirement belongs only to this exact finalized Reopen: this same
+        // placement admits later Source instead of suppressing its save or close.
+        let next = UUID()
+        try relaunched.save(id: next, text: "Later genuine edit\n", meta: meta(Date(timeIntervalSince1970: 20), window: 0, tab: 0))
+        try relaunched.close(id: next)
+        #expect(try relaunched.recentlyClosed().first?.id == next)
+        try relaunched.discard(id: next)
+        #expect(try relaunched.recentlyClosed().isEmpty)
     }
 
     @Test func purgeClosedRemovesOnlyOldEntries() throws {

@@ -396,28 +396,48 @@ public final class ScratchStore: @unchecked Sendable {
                     return (String(decoding: expected, as: UTF8.self), retry)
                 }
                 // Sidecar and Markdown were both removed. Restore identity from
-                // the intact original, or (after final commit) its exact receipt.
-                if let previous = recovery.previousSidecar {
-                    guard (try? Data(contentsOf: closedSidecar)) == previous else { throw ScratchStoreError.staleWrite }
-                } else if FileManager.default.fileExists(atPath: closedSidecar.path) {
-                    throw ScratchStoreError.staleWrite
-                }
-                guard let original = sourceURLForRecovery(id: id, recovery: recovery),
-                      let bytes = try? Data(contentsOf: original), bytes == recovery.originalSource
-                else { throw ScratchStoreError.staleWrite }
+                // the intact original, unless the durable committed-empty final
+                // and original-cleanup receipt have already superseded it.
                 var retry = recovery.meta
-                var restored = bytes
-                if recovery.activeFinalSidecarCommitted,
-                   let encoded = recovery.finalSidecar,
+                var restored: Data
+                var omitCommittedEmptyMarkdown = false
+                if let encoded = recovery.finalSidecar,
                    let committed = try? decoder.decode(ScratchMeta.self, from: encoded),
-                   let final = recovery.finalSource {
-                    restored = final
+                   recovery.closedSidecarCleanupCommitted, recovery.emptyCheckpoint,
+                   recovery.finalSource == Data(),
+                   isFinalMeta(committed, recovery: recovery, id: id),
+                   hasOriginalMetadata(recovery: recovery, id: id) {
+                    // Every field was committed and journaled before either
+                    // redundant Active Sidecar was removed. Missing originals
+                    // alone cannot reach this acknowledgement.
+                    restored = Data()
                     retry = committed
                     retry.reopeningToken = token
+                    omitCommittedEmptyMarkdown = true
+                } else {
+                    if let previous = recovery.previousSidecar {
+                        guard (try? Data(contentsOf: closedSidecar)) == previous else { throw ScratchStoreError.staleWrite }
+                    } else if FileManager.default.fileExists(atPath: closedSidecar.path) {
+                        throw ScratchStoreError.staleWrite
+                    }
+                    guard let original = sourceURLForRecovery(id: id, recovery: recovery),
+                          let bytes = try? Data(contentsOf: original), bytes == recovery.originalSource
+                    else { throw ScratchStoreError.staleWrite }
+                    restored = bytes
+                    if recovery.activeFinalSidecarCommitted,
+                       let encoded = recovery.finalSidecar,
+                       let committed = try? decoder.decode(ScratchMeta.self, from: encoded),
+                       let final = recovery.finalSource {
+                        restored = final
+                        retry = committed
+                        retry.reopeningToken = token
+                    }
                 }
                 guard !restored.isEmpty || recovery.emptyCheckpoint else { throw ScratchStoreError.staleWrite }
                 try atomicWrite(try encoder.encode(retry), to: activeSidecar)
-                try atomicWrite(restored, to: activeMarkdown)
+                if !omitCommittedEmptyMarkdown {
+                    try atomicWrite(restored, to: activeMarkdown)
+                }
                 return (String(decoding: restored, as: UTF8.self), retry)
             }
             guard FileManager.default.fileExists(atPath: source.path) else { throw ScratchStoreError.notFound }
