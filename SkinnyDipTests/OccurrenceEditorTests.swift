@@ -376,6 +376,56 @@ struct OccurrenceEditorTests {
         #expect(harness.undoRegistrationCount == count)
     }
 
+    @Test func lazyUndoRejectsCustomSplitSnapshotAndKeepsExistingFallback() throws {
+        let harness = NativeEditorHarness(
+            text: "catcat one\ncat two\ncat three\ncat four",
+            debugManagedInputHistory: true
+        )
+        defer { harness.teardown() }
+        let editor = try harness.focus()
+        editor.setSelectedRange(NSRange(location: 0, length: 0))
+        harness.press("l", [.command, .shift], keyCode: 37)
+        #expect(editor.occurrenceAdded.map { [$0.location, $0.length] }
+            == [[0, 3], [3, 3], [11, 3], [19, 3], [29, 3]])
+        #expect(editor.occurrenceSelectAllHistory?.matches.count == 5)
+
+        // Keep the session term/matches, but put an unrelated primary,
+        // nonempty extra and upstream affinity in front of the lazy history.
+        // This is the same snapshot adapter used by an exact Split handoff.
+        editor.multiRestoreAfterExternalReplacement(NativeEditorTextView.MultiSelectionSnapshot(
+            selections: [
+                (NSRange(location: 0, length: 6), false),
+                (NSRange(location: 11, length: 16), true),
+            ],
+            affinity: .upstream
+        ))
+        editor.skinnyDipSplitSelectionIntoLines(nil)
+        #expect(editor.multiSanitizedSelections.map { [$0.range.location, $0.range.length, $0.isPrimary ? 1 : 0] }
+            == [[0, 6, 0], [11, 7, 0], [19, 8, 1]])
+        let registrationCount = try #require(harness.undoRegistrationCount)
+
+        harness.press("u", .command, keyCode: 32)
+        #expect(editor.occurrenceSelectAllHistory?.matches.count == 5)
+        #expect(editor.occurrenceAdded.count == 5)
+        #expect(editor.splitSelectionHistory == nil)
+
+        // It must not mint normalized downstream native cat ranges merely
+        // because the live logical additions still form the anchored prefix.
+        // Invalidated lazy history falls back to removing only logical cat29;
+        // that retained custom Split primary and extra contain cat11 and cat19.
+        harness.press("u", .command, keyCode: 32)
+        #expect(editor.occurrenceAdded.map { [$0.location, $0.length] }
+            == [[0, 3], [3, 3], [11, 3], [19, 3]])
+        #expect(editor.occurrenceSearchCursor == NSRange(location: 19, length: 3))
+        #expect(editor.occurrenceSelectAllHistory == nil)
+        #expect(editor.multiSanitizedSelections.map { [$0.range.location, $0.range.length, $0.isPrimary ? 1 : 0] }
+            == [[0, 6, 0], [11, 16, 1]])
+        #expect(editor.multiSelectionSnapshot.affinity == .upstream)
+        #expect(editor.multiSelectionSnapshot.usesNativeRanges == false)
+        #expect(editor.string == "catcat one\ncat two\ncat three\ncat four")
+        #expect(harness.undoRegistrationCount == registrationCount)
+    }
+
     @Test func exactSplitRestoreHandsBackMergedOccurrenceHistory() throws {
         let harness = NativeEditorHarness(text: "a\na\n", debugManagedInputHistory: true)
         // Two real LF terminators, not the literal backslash+n characters below.
@@ -398,7 +448,7 @@ struct OccurrenceEditorTests {
         #expect(editor.occurrenceSelectionHistory.isEmpty)
         #expect(editor.occurrenceTerm == nil)
         #expect(editor.multiSanitizedSelections.map { [$0.range.location, $0.range.length, $0.isPrimary ? 1 : 0] } == [
-            [0, 1, 0], [2, 1, 0], [4, 0, 1],
+            [0, 1, 0], [2, 1, 1],
         ])
 
         harness.press("u", .command, keyCode: 32)
@@ -473,20 +523,20 @@ struct OccurrenceEditorTests {
         let harness = NativeEditorHarness(text: "a\\nba\\nb", debugManagedInputHistory: true)
         defer { harness.teardown() }
         let editor = try harness.focus()
-        editor.setSelectedRange(NSRange(location: 0, length: 3))
+        editor.setSelectedRange(NSRange(location: 0, length: 4))
         harness.press("d", .command, keyCode: 2)
         #expect(editor.occurrenceAdded == [
-            NSRange(location: 0, length: 3), NSRange(location: 3, length: 3),
+            NSRange(location: 0, length: 4), NSRange(location: 4, length: 4),
         ])
-        #expect(ranges(editor) == [NSRange(location: 0, length: 6)])
+        #expect(ranges(editor) == [NSRange(location: 0, length: 8)])
         let count = try #require(harness.undoRegistrationCount)
         editor.skinnyDipSplitSelectionIntoLines(nil)
         #expect(editor.splitSelectionHistory == nil)
         #expect(editor.occurrenceSelectionHistory.count == 1)
         harness.press("u", .command, keyCode: 32)
-        #expect(editor.occurrenceAdded == [NSRange(location: 0, length: 3)])
-        #expect(ranges(editor) == [NSRange(location: 0, length: 3)])
-        #expect(editor.occurrenceSearchCursor == NSRange(location: 0, length: 3))
+        #expect(editor.occurrenceAdded == [NSRange(location: 0, length: 4)])
+        #expect(ranges(editor) == [NSRange(location: 0, length: 4)])
+        #expect(editor.occurrenceSearchCursor == NSRange(location: 0, length: 4))
         harness.press("u", .command, keyCode: 32)
         #expect(editor.occurrenceAdded.isEmpty)
         #expect(editor.occurrenceTerm == nil)

@@ -319,7 +319,10 @@ extension NativeEditorTextView {
         let before = Array(history.matches.prefix(occurrenceAdded.count - 1))
         return OccurrenceSelectionStep(
             before: selectAllOccurrenceState(added: before, term: history.term, wholeWord: history.wholeWord),
-            after: occurrenceSelectionState()
+            // Independently derive the expected native result of this exact
+            // prefix. Constructing `after` from the live snapshot would compare
+            // custom extras, primary, affinity and ownership with themselves.
+            after: selectAllOccurrenceState(added: occurrenceAdded, term: history.term, wholeWord: history.wholeWord)
         )
     }
 
