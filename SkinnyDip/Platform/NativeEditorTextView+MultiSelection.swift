@@ -470,6 +470,11 @@ extension NativeEditorTextView {
             .sorted { ($0.element.range.location, $0.offset) > ($1.element.range.location, $1.offset) }
             .map(\.element)
         if !markersOnly, !coalesce { breakUndoCoalescing() }
+#if DEBUG
+        if let acceptedMarkedBacktick {
+            nativeEditorTrace("MARKED phase:preflight markerOnly:\(acceptedMarkedBacktick.markerOnly) expected:\(acceptedMarkedBacktick.snapshot.selections) live:\(multiSelections) frameCurrent:\(markedBacktickPreconditionIsCurrent(acceptedMarkedBacktick)) spans:\(spans)")
+        }
+#endif
         // Core skip destinations are selection data, never delegate proposals.
         let proposals = (acceptedMarkedBacktick == nil ? ordered : ordered.filter { !isMarker($0) })
             .filter { $0.range.length > 0 || !$0.replacement.isEmpty }
@@ -501,8 +506,16 @@ extension NativeEditorTextView {
 #if DEBUG
         editorCoordinator?.debugEndTextProposalBatch()
 #endif
-        guard accepted.allSatisfy({ $0 }) else { return outcome }
+        guard accepted.allSatisfy({ $0 }) else {
+#if DEBUG
+            nativeEditorTrace("MARKED phase:delegate-refused accepted:\(accepted) marked:\(markedRange()) selected:\(selectedRanges.map(\.rangeValue)) extras:\(multiExtras)")
+#endif
+            return outcome
+        }
         if let acceptedMarkedBacktick {
+#if DEBUG
+            nativeEditorTrace("MARKED phase:before-unmark current:\(markedBacktickPreconditionIsCurrent(acceptedMarkedBacktick)) handling:\(isHandlingKeyDown) owned:\(markedKeyboardBacktickEvent == .owned)")
+#endif
             guard markedBacktickPreconditionIsCurrent(acceptedMarkedBacktick),
                   isHandlingKeyDown, markedKeyboardBacktickEvent == .owned
             else { return outcome }
@@ -513,13 +526,30 @@ extension NativeEditorTextView {
             // Marker-only movement must not impose the old affinity on its
             // synthetic downstream destinations. Literal edits restore the
             // captured primary/extras/affinity before their Source mutation.
-            guard markedBacktickPreconditionIsCurrent(acceptedMarkedBacktick, unmarked: true),
+            let unmarkedCurrent = markedBacktickPreconditionIsCurrent(acceptedMarkedBacktick, unmarked: true)
+#if DEBUG
+            nativeEditorTrace("MARKED phase:unmarked sourceCurrent:\(unmarkedCurrent) marked:\(markedRange()) selected:\(selectedRanges.map(\.rangeValue)) extras:\(multiExtras) affinity:\(selectionAffinity.rawValue)")
+#endif
+            guard unmarkedCurrent,
                   acceptedMarkedBacktick.markerOnly || multiRestoreSelections(acceptedMarkedBacktick.snapshot)
-            else { return outcome }
+            else {
+#if DEBUG
+                nativeEditorTrace("MARKED phase:restore-refused validSource:\(unmarkedCurrent) marked:\(markedRange()) expected:\(acceptedMarkedBacktick.snapshot.selections) live:\(multiSelections) native:\(selectedRanges.map(\.rangeValue)) extras:\(multiExtras) affinity:\(selectionAffinity.rawValue) text:\(string.debugDescription)")
+#endif
+                return outcome
+            }
+#if DEBUG
+            nativeEditorTrace("MARKED phase:restored snapshotEqual:\(multiSelectionSnapshotsEqual(multiSelectionSnapshot, acceptedMarkedBacktick.snapshot)) validSource:\(markedBacktickPreconditionIsCurrent(acceptedMarkedBacktick, unmarked: true)) live:\(multiSelections) native:\(selectedRanges.map(\.rangeValue)) extras:\(multiExtras)")
+#endif
             if !acceptedMarkedBacktick.markerOnly {
                 guard multiSelectionSnapshotsEqual(multiSelectionSnapshot, acceptedMarkedBacktick.snapshot),
                       markedBacktickPreconditionIsCurrent(acceptedMarkedBacktick, unmarked: true)
-                else { return outcome }
+                else {
+#if DEBUG
+                    nativeEditorTrace("MARKED phase:readback-refused expected:\(acceptedMarkedBacktick.snapshot) live:\(multiSelectionSnapshot) marked:\(markedRange()) affinity:\(selectionAffinity.rawValue) text:\(string.debugDescription)")
+#endif
+                    return outcome
+                }
             }
         }
         if markersOnly {

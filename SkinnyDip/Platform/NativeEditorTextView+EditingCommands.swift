@@ -100,7 +100,12 @@ extension NativeEditorTextView {
               hasMarkedText(), !isWritingToolsActive,
               selectedRanges.count == 1, !multiExtras.isEmpty, !multiApplying,
               occurrenceTerm == nil, occurrenceAdded.isEmpty, occurrenceSearchCursor == nil
-        else { return nil }
+        else {
+#if DEBUG
+            nativeEditorTrace("MARKED phase:key-not-admitted handling:\(isHandlingKeyDown) typing:\(isTypingFromKeyboard) marked:\(hasMarkedText()) selected:\(selectedRanges.map(\.rangeValue)) extras:\(multiExtras) applying:\(multiApplying) tools:\(isWritingToolsActive) occurrences:\(occurrenceTerm.debugDescription)")
+#endif
+            return nil
+        }
         let marked = markedRange()
         let primary = selectedRange()
         guard marked.location != NSNotFound, marked.length > 0,
@@ -118,10 +123,21 @@ extension NativeEditorTextView {
               multiExtras.allSatisfy({
                   $0.location >= 0 && NSMaxRange($0) <= end &&
                       (NSMaxRange($0) <= marked.location || NSMaxRange(marked) <= $0.location)
-              }),
-              let edit = backtickEdit(command, snapshot: snapshot),
+              })
+        else {
+#if DEBUG
+            nativeEditorTrace("MARKED phase:admission identities affinity:\(snapshot.affinity.rawValue) liveAffinity:\(selectionAffinity.rawValue) ranges:\(snapshot.selections) extras:\(multiExtras) marked:\(marked) nativePrimary:\(primary)")
+#endif
+            return nil
+        }
+        guard let edit = backtickEdit(command, snapshot: snapshot),
               !edit.spans.isEmpty, !edit.selections.isEmpty
-        else { return nil }
+        else {
+#if DEBUG
+            nativeEditorTrace("MARKED phase:core-declined text:\(string.debugDescription) ranges:\(snapshot.selections)")
+#endif
+            return nil
+        }
         let markerDestinations = markedBacktickDestinations(edit)
         return AcceptedMarkedBacktick(
             edit: edit, source: string, snapshot: snapshot, markedRange: marked,
@@ -202,6 +218,11 @@ extension NativeEditorTextView {
             afterSnapshot: destination, acceptedMarkedBacktick: acceptedMarkedBacktick,
             preservingBacktickLogicalPrimary: acceptedMarkedBacktick == nil
         )
+#if DEBUG
+        if let acceptedMarkedBacktick {
+            nativeEditorTrace("MARKED phase:apply-return markerOnly:\(acceptedMarkedBacktick.markerOnly) marked:\(markedRange()) selected:\(selectedRanges.map(\.rangeValue)) extras:\(multiExtras) affinity:\(selectionAffinity.rawValue) text:\(string.debugDescription)")
+        }
+#endif
 #if DEBUG
         nativeEditorTrace("BACKTICK performed selection-only:\(edit.isSelectionOnly) spans:\(spans.count) text:\(string.debugDescription) selections:\(multiSelections) group:\(undoManager?.groupingLevel ?? -1)")
 #endif
