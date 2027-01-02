@@ -128,14 +128,13 @@ struct ContentView: View {
                 } trailing: {
                     if soakHidesPreview { Color.clear } else { previewCard }
                 }
+                // Above both maximizable Cards, not over the recovery banner.
+                .pasteFailureFeedback(documentID: documentID)
                 .padding(.horizontal, metrics.cardPadding)
                 .padding(.bottom, metrics.cardPadding)
                 .padding(.top, metrics.cardPaddingTop)
                 closeRecoveryContent
             }
-            // The document shell outlives either zero-size maximized Card, so
-            // Editor and Preview copies share one visible failure host.
-            .pasteFailureFeedback(documentID: documentID)
             .overlay(alignment: .bottomTrailing) {
                 // With Preview visible, put its disclosure beside the copy confirmation,
                 // not in a separate window-level overlay competing with WKWebView.

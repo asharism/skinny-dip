@@ -339,27 +339,32 @@ private final class CopyFeedbackRecorder {
                     ? note.userInfo?["documentID"] as? String == documentID.uuidString
                     : note.object as? UUID == documentID
                 guard matches else { return }
-                MainActor.assumeIsolated { self?.record(note) }
+                let isSuccess = note.name == .skinnyDipDidCopy
+                let kind = note.userInfo?["kind"] as? String
+                let message = note.userInfo?["message"] as? String
+                let document = note.object as? UUID
+                // Copy commands post synchronously on the main actor; bridge
+                // only these value types, not the non-Sendable Notification.
+                MainActor.assumeIsolated { self?.record(isSuccess: isSuccess, kind: kind, document: document, message: message) }
             }
             observers.append(observer)
         }
     }
 
-    deinit {
+    isolated deinit {
         observers.forEach(NotificationCenter.default.removeObserver)
     }
 
-    private func record(_ note: Notification) {
-        if note.name == .skinnyDipDidCopy {
-            if let kind = note.userInfo?["kind"] as? String { successKinds.append(kind) }
+    private func record(isSuccess: Bool, kind: String?, document: UUID?, message: String?) {
+        if isSuccess {
+            if let kind { successKinds.append(kind) }
         } else {
-            failureDocuments.append(note.object as? UUID)
-            failureMessages.append(note.userInfo?["message"] as? String)
+            failureDocuments.append(document)
+            failureMessages.append(message)
         }
     }
 }
 
-@MainActor
 private final class RecordingClipboard: Clipboard {
     var payload: CopyPayload?
     var plainText: String?
