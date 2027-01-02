@@ -584,7 +584,6 @@ struct ContentView: View {
             fileName: isUserFile(fileURL) ? fileURL?.lastPathComponent : nil
         )
         guard let id = scratchID else { return }
-        clearEdited()
         scratchTask?.cancel()
         scratchTask = Task { @MainActor in
             try? await Task.sleep(nanoseconds: 1_000_000_000)
@@ -619,6 +618,9 @@ struct ContentView: View {
             scratchID: document.scratchID,
             text: document.source,
             createdAt: document.createdAt,
+            storedMeta: document.storedMeta,
+            storedText: document.storedText,
+            reopenedFromClosed: document.reopenedFromClosed,
             controller: editor,
             window: window,
             fileName: isUserFile(fileURL) ? fileURL?.lastPathComponent : nil,

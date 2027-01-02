@@ -1,6 +1,7 @@
 import Foundation
 import SwiftUI
 import UniformTypeIdentifiers
+import MarkdownCore
 
 extension UTType {
     static let markdown = UTType(importedAs: "net.daringfireball.markdown")
@@ -16,17 +17,28 @@ struct MarkdownDocument: FileDocument {
     var scratchID: UUID?
     var pinnedTitle: String?
     var createdAt: Date
+    /// Only set for a Source that was actually read from the Scratch store.
+    /// A later SwiftUI update can change `source`; these remain the disk bytes.
+    var storedMeta: ScratchMeta?
+    var storedText: String?
+    var reopenedFromClosed: Bool
 
     init(
         source: String = "",
         scratchID: UUID? = nil,
         pinnedTitle: String? = nil,
-        createdAt: Date = Date()
+        createdAt: Date = Date(),
+        storedMeta: ScratchMeta? = nil,
+        storedText: String? = nil,
+        reopenedFromClosed: Bool = false
     ) {
         self.source = source
         self.scratchID = scratchID
         self.pinnedTitle = pinnedTitle
         self.createdAt = createdAt
+        self.storedMeta = storedMeta
+        self.storedText = storedText
+        self.reopenedFromClosed = reopenedFromClosed
     }
 
     init(configuration: ReadConfiguration) throws {
@@ -37,6 +49,9 @@ struct MarkdownDocument: FileDocument {
         self.scratchID = nil
         self.pinnedTitle = nil
         self.createdAt = Date()
+        self.storedMeta = nil
+        self.storedText = nil
+        self.reopenedFromClosed = false
     }
 
     func fileWrapper(configuration: WriteConfiguration) throws -> FileWrapper {
