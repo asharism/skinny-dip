@@ -25,6 +25,12 @@ struct NativeEditorView: NSViewRepresentable {
         Coordinator(parent: self)
     }
 
+#if DEBUG
+    /// Hosted native-input tests count actual registrations at the one manager
+    /// the Coordinator gives NSTextView. Production retains this nil default.
+    @MainActor static var testUndoManagerFactory: (() -> UndoManager)?
+#endif
+
     func makeNSView(context: Context) -> NSScrollView {
         context.coordinator.makeScrollView()
     }
@@ -44,7 +50,11 @@ struct NativeEditorView: NSViewRepresentable {
         private weak var scrollView: NSScrollView?
         private var highlighter: NativeHighlighter?
         private var theme: NativeEditorTheme
+#if DEBUG
+        private let undoManager = NativeEditorView.testUndoManagerFactory?() ?? UndoManager()
+#else
         private let undoManager = UndoManager()
+#endif
         /// The text the binding last saw from us, so an update that carries it is no echo.
         private var lastEditorText: String
         private var isApplyingRemoteEdit = false
@@ -159,7 +169,9 @@ struct NativeEditorView: NSViewRepresentable {
                 gutter.isVisible = parent.showsLineNumbers
                 applyGutterInsets(to: textView)
             }
-            guard let textView, parent.text != lastEditorText, !isBindingSyncPending, !isApplyingRemoteEdit else { return }
+            guard let textView,
+                  !parent.text.utf16.elementsEqual(lastEditorText.utf16),
+                  !isBindingSyncPending, !isApplyingRemoteEdit else { return }
             if ScratchSession.shared.isStaleSaveEcho(parent.text, in: textView.window) {
                 isBindingSyncPending = true
                 DispatchQueue.main.async { [weak self] in
@@ -167,7 +179,7 @@ struct NativeEditorView: NSViewRepresentable {
                     self.isBindingSyncPending = false
                     let current = textView.string
                     self.lastEditorText = current
-                    if self.parent.text != current {
+                    if !self.parent.text.utf16.elementsEqual(current.utf16) {
                         self.parent.text = current
                         ScratchSession.shared.noteCommittedEdit(in: textView.window, text: current)
                     }
@@ -218,16 +230,22 @@ struct NativeEditorView: NSViewRepresentable {
             cancelReflowRestore()
             // Identical reloads are not edits: preserve undo, selection affinity,
             // and the reader's viewport, including an off-screen primary.
-            guard textView.string != text else {
+            guard !textView.string.utf16.elementsEqual(text.utf16) else {
                 lastEditorText = text
                 return
             }
             isApplyingRemoteEdit = true
             defer { isApplyingRemoteEdit = false }
-            let before = textView.multiSelectionSnapshot
             let oldText = textView.string
+            let primary = textView.validatedBacktickLogicalPrimary()
+            var before = textView.multiSelectionSnapshot
+            // Give each exact Source its own declaration. The changed Source
+            // uses primary-plus-extras; its exact inverse may restore the old
+            // native plural representation without reviving occurrence ownership.
+            before.logicalPrimaryAfterTextEdit = primary
+            before.textEditSource = primary == nil ? nil : oldText
             let attributes = theme.baseAttributes
-            let after = before.mapped(toUTF16Length: (text as NSString).length)
+            let after = before.mapped(to: text, primary: primary)
             let origin = textView.enclosingScrollView?.contentView.bounds.origin
             guard performReplacement(with: text, attributes: attributes, snapshot: after, in: textView) else { return }
             restoreViewport(origin, in: textView)
@@ -254,7 +272,12 @@ struct NativeEditorView: NSViewRepresentable {
             defer { if ownsGroup { undoManager?.endUndoGrouping() } }
             textView.undoManager?.registerUndo(withTarget: textView) { [weak self] textView in
                 guard let self else { return }
-                let fromNewText = textView.string == newText
+                let atNewEndpoint = textView.string.utf16.elementsEqual(newText.utf16)
+                let atOldEndpoint = textView.string.utf16.elementsEqual(oldText.utf16)
+                // Canonical equality cannot choose an edit direction. Refuse
+                // ambiguous endpoints rather than overwriting unrelated Source.
+                guard atNewEndpoint != atOldEndpoint else { return }
+                let fromNewText = atNewEndpoint
                 guard self.performReplacement(
                     with: fromNewText ? oldText : newText,
                     attributes: self.theme.baseAttributes,
@@ -293,28 +316,45 @@ struct NativeEditorView: NSViewRepresentable {
 #if DEBUG
             guard acceptsExternalReplacement else { return false }
 #endif
+            // Capture the logical session before the Source changes, while
+            // its term and last-added cursor refer to the current text.
+            let restartSeed = textView.occurrenceSeedForExternalReplacement
             textView.textStorage?.replaceCharacters(in: whole, with: NSAttributedString(string: text, attributes: attributes))
             textView.didChangeText()
             // Centralize both the initial acceptance and explicit undo/redo:
             // the model must never remain at the opposite undo state while the
             // delegate suppresses the local-edit feedback path.
-            completeAcceptedReplacement(of: textView, snapshot: snapshot)
+#if DEBUG
+            nativeEditorTrace("REPLACEMENT phase:before-save modelSource:\(parent.text.debugDescription) nativeSource:\(textView.string.debugDescription) snapshot:\(snapshot.selections) primary:\(textView.selectedRange()) term:\(textView.occurrenceTerm ?? "nil") added:\(textView.occurrenceAdded) group:\(textView.undoManager?.groupingLevel ?? -1)")
+#endif
+            completeAcceptedReplacement(
+                of: textView, snapshot: snapshot,
+                occurrenceRestartSeed: restartSeed
+            )
             return true
         }
 
         private func completeAcceptedReplacement(
             of textView: NativeEditorTextView,
-            snapshot: NativeEditorTextView.MultiSelectionSnapshot
+            snapshot: NativeEditorTextView.MultiSelectionSnapshot,
+            occurrenceRestartSeed: NativeEditorTextView.OccurrenceRestartSeed?
         ) {
+#if DEBUG
+            nativeEditorTrace("REPLACEMENT phase:begin currentSource:\(textView.string.debugDescription) modelSource:\(parent.text.debugDescription) snapshot:\(snapshot.selections) group:\(textView.undoManager?.groupingLevel ?? -1)")
+#endif
             parent.text = textView.string
             lastEditorText = textView.string
             // Reflow belongs to the document version before either the initial
             // external edit or its undo/redo. Never apply that stale viewport.
             cancelReflowRestore()
             textView.multiRestoreAfterExternalReplacement(snapshot)
-            // Saved term/offsets from a prior occurrence cannot survive a
-            // replacement or an undo that changes the restored selection text.
-            textView.occurrenceSessionEndedByExternalSelection()
+            // Snapshot restoration has already installed any valid Source-bound
+            // selection declaration. Clear only the old occurrence session;
+            // the pending seed is search state, not selection authority.
+            textView.occurrenceSessionEndedByExternalReplacement(seed: occurrenceRestartSeed)
+#if DEBUG
+            nativeEditorTrace("REPLACEMENT phase:end currentSource:\(textView.string.debugDescription) modelSource:\(parent.text.debugDescription) range:\(textView.selectedRange()) term:\(textView.occurrenceTerm ?? "nil") added:\(textView.occurrenceAdded)")
+#endif
             linesDidChange()
             highlighter?.highlightNow()
         }
@@ -379,7 +419,7 @@ struct NativeEditorView: NSViewRepresentable {
             lastEditorText = newText
             // An undo that lands before the debounce leaves the binding as it was.
             // Marking that schedules an autosave of a file that did not change.
-            if parent.text != newText {
+            if !parent.text.utf16.elementsEqual(newText.utf16) {
                 parent.text = newText
                 ScratchSession.shared.noteCommittedEdit(in: textView.window, text: newText)
             }
@@ -401,6 +441,50 @@ struct NativeEditorView: NSViewRepresentable {
         /// A file write is not permission to bypass AppKit's change veto.
         /// Tests install a refusal here without replacing the real delegate.
         var acceptsExternalReplacement = true
+        private(set) var nativeLiteralDelegateCallCount = 0
+        private var debugTextProposalBatchDepth = 0
+        private(set) var debugTextProposalHistory: [[DebugTextProposal]] = []
+        struct DebugTextProposal: Equatable {
+            let range: NSRange
+            let replacement: String
+        }
+        func debugBeginTextProposalBatch() {
+            if debugTextProposalBatchDepth == 0 { debugTextProposalHistory.append([]) }
+            debugTextProposalBatchDepth += 1
+        }
+        func debugEndTextProposalBatch() {
+            debugTextProposalBatchDepth -= 1
+            if debugTextProposalBatchDepth == 0, debugTextProposalHistory.last?.isEmpty == true {
+                debugTextProposalHistory.removeLast()
+            }
+        }
+        var acceptsNativeBacktickForTesting = true
+
+        /// The editor already owns this delegate; test-only refusal and counting
+        /// makes the native input's one should-change decision directly observable.
+        func textView(
+            _ textView: NSTextView,
+            shouldChangeTextIn affectedCharRange: NSRange,
+            replacementString: String?
+        ) -> Bool {
+            // Record at the same real observation point that admits the edit:
+            // one batch per actual delegate proposal, with its exact range and
+            // replacement, rather than an inferred native or tick counter.
+            let proposal = DebugTextProposal(
+                range: affectedCharRange, replacement: replacementString ?? ""
+            )
+            if debugTextProposalBatchDepth > 0 {
+                debugTextProposalHistory[debugTextProposalHistory.count - 1].append(proposal)
+            } else {
+                // Other real delegate calls remain observable as their own batches.
+                debugTextProposalHistory.append([proposal])
+            }
+            if replacementString == "`" {
+                nativeLiteralDelegateCallCount += 1
+                return acceptsNativeBacktickForTesting
+            }
+            return true
+        }
 #endif
 
         func textDidChange(_ notification: Notification) {
@@ -436,7 +520,7 @@ struct NativeEditorView: NSViewRepresentable {
                 // binding already holding the restored text.
                 let current = textView.string
                 self.lastEditorText = current
-                guard self.parent.text != current else { return }
+                guard !self.parent.text.utf16.elementsEqual(current.utf16) else { return }
                 self.parent.text = current
                 ScratchSession.shared.noteCommittedEdit(in: textView.window, text: current)
             }
@@ -474,7 +558,8 @@ struct NativeEditorView: NSViewRepresentable {
             // This records no edit and adds no Undo/Redo registration.
             if notification.name == .NSUndoManagerDidUndoChange || notification.name == .NSUndoManagerDidRedoChange,
                let textView, !isApplyingRemoteEdit, !isBindingSyncPending,
-               parent.text.utf8.elementsEqual(lastEditorText.utf8), textView.string != lastEditorText {
+               parent.text.utf16.elementsEqual(lastEditorText.utf16),
+               !textView.string.utf16.elementsEqual(lastEditorText.utf16) {
                 recordLocalChange(in: textView)
             }
             // AppKit posts these mid-group; read the state once the edit is done.

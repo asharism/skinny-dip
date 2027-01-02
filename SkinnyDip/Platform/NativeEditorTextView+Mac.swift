@@ -1,4 +1,8 @@
 #if os(macOS)
+enum MarkedKeyboardBacktickEvent {
+    case declined
+    case owned
+}
 import AppKit
 import MarkdownCore
 
@@ -48,7 +52,40 @@ final class NativeEditorTextView: NSTextView, EditorResponder {
     /// in AppKit's `selectedRanges`.
     var occurrenceTerm: String?
     var occurrenceWholeWord = false
+    struct OccurrenceSelectionOwner: Equatable {
+        let primary: NSRange
+        let ranges: Set<NSRange>
+        let source: String
+        let affinity: NSSelectionAffinity
+        let term: String
+        let wholeWord: Bool
+    }
+    var occurrenceSelectionOwner: OccurrenceSelectionOwner?
+    /// Selection identity from a committed Core text edit, never a session.
+    var textEditLogicalPrimary: TextEditLogicalPrimaryDeclaration?
+    /// The exact marked-key transaction accepted at the native boundary.
+    var isHandlingKeyDown = false
+    @MainActor var markedKeyboardBacktickEvent: MarkedKeyboardBacktickEvent?
+    /// Core admission and the retained edit live for this native event only.
+    var pendingMarkedBacktick: AcceptedMarkedBacktick?
+    var correctingHardLFUpstreamAffinity = false
+    #if DEBUG
+    var debugBacktickOneTickLiteralProposalCount = 0
+    var debugBacktickOneTickNoOpMarkerCount = 0
+    #endif
     var occurrenceAdded: [NSRange] = []
+    /// Where Add Next searches next, independently of removable logical
+    /// matches. A retained non-occurrence may occupy this old search position
+    /// after replacement and exact Undo without becoming an occurrence.
+    var occurrenceSearchCursor: NSRange?
+    /// An accepted external Source replacement may hand the open session's
+    /// logical start and cursor to its next Add Next. These are not matches:
+    /// retained selections are revalidated against the new Source first.
+    var occurrenceRestartSeed: OccurrenceRestartSeed?
+    /// Exact selection predecessors and this one linear Select All anchor are
+    /// owned by occurrence commands, not a generic checkpoint/history system.
+    var occurrenceSelectionHistory: [NativeEditorTextView.OccurrenceSelectionStep] = []
+    var occurrenceSelectAllHistory: NativeEditorTextView.OccurrenceSelectAllHistory?
     /// True while the session sets selections itself: no session reset.
     var occurrenceApplying = false
 

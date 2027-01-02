@@ -14,6 +14,12 @@ struct SplitSelectionHistory {
     let occurrenceTerm: String?
     let occurrenceWholeWord: Bool
     let occurrenceAdded: [NSRange]
+    // Borrow the occurrence-owned exact predecessors and independent cursor
+    // only for this one valid Split handoff. They are not Split's policy or a
+    // generic checkpoint; the next ordinary command/external move still clears.
+    let occurrenceSearchCursor: NSRange?
+    let occurrenceSelectionHistory: [NativeEditorTextView.OccurrenceSelectionStep]
+    let occurrenceSelectAllHistory: NativeEditorTextView.OccurrenceSelectAllHistory?
 }
 
 extension NativeEditorTextView {
@@ -28,6 +34,9 @@ extension NativeEditorTextView {
         let term = occurrenceTerm
         let wholeWord = occurrenceWholeWord
         let added = occurrenceAdded
+        let searchCursor = occurrenceSearchCursor
+        let occurrenceHistory = occurrenceSelectionHistory
+        let selectAllHistory = occurrenceSelectAllHistory
         // Match the session-ending behavior of other multi-selection commands.
         // The values above are used only if this exact Split is undone.
         occurrenceSessionEndedByExternalSelection()
@@ -49,7 +58,10 @@ extension NativeEditorTextView {
             after: multiSelectionSnapshot,
             occurrenceTerm: term,
             occurrenceWholeWord: wholeWord,
-            occurrenceAdded: added
+            occurrenceAdded: added,
+            occurrenceSearchCursor: searchCursor,
+            occurrenceSelectionHistory: occurrenceHistory,
+            occurrenceSelectAllHistory: selectAllHistory
         )
         editorCoordinator?.textViewDidChangeSelection(
             Notification(name: NSTextView.didChangeSelectionNotification, object: self)
@@ -77,12 +89,10 @@ extension NativeEditorTextView {
             splitSelectionHistory = nil
             return false
         }
+        // Consume the exact Split step only after its physical restoration
+        // and saved session restoration both succeed.
+        guard performExactSplitUndo(history) else { return false }
         splitSelectionHistory = nil
-        occurrenceTerm = history.occurrenceTerm
-        occurrenceWholeWord = history.occurrenceWholeWord
-        occurrenceAdded = history.occurrenceAdded
-        multiBreakTyping()
-        applySplitSelection(history.before)
         editorCoordinator?.textViewDidChangeSelection(
             Notification(name: NSTextView.didChangeSelectionNotification, object: self)
         )
@@ -95,7 +105,7 @@ extension NativeEditorTextView {
         let wasOccurrenceApplying = occurrenceApplying
         multiApplying = true
         occurrenceApplying = true
-        multiRestoreAfterExternalReplacement(snapshot)
+        _ = multiRestoreSelections(snapshot)
         occurrenceApplying = wasOccurrenceApplying
         multiApplying = wasMultiApplying
     }
@@ -130,11 +140,11 @@ extension NativeEditorTextView {
         super.didChangeText()
     }
 
-    private func sameSplitSelections(
+    func sameSplitSelections(
         _ lhs: MultiSelectionSnapshot, _ rhs: MultiSelectionSnapshot
     ) -> Bool {
-        lhs.affinity == rhs.affinity && lhs.selections.count == rhs.selections.count
-            && zip(lhs.selections, rhs.selections).allSatisfy {
+        lhs.affinity == rhs.affinity && lhs.usesNativeRanges == rhs.usesNativeRanges
+            && lhs.selections.elementsEqual(rhs.selections) {
                 $0.range == $1.range && $0.isPrimary == $1.isPrimary
             }
     }

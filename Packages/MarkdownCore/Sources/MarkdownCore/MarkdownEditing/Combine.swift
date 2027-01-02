@@ -10,8 +10,25 @@ extension MarkdownEditing {
     /// same original text with only its own range selected. The edits' spans
     /// must stay disjoint; overlapping results decline for all.
     public static func combine(_ command: (EditorState) -> TextEdit?, in state: EditorState) -> TextEdit? {
+        combine(command, in: state, rawCode: nil)
+    }
+
+    /// Whole-input Backtick typing lets a genuine zero-width skip advance
+    /// beside a literal insertion. Any other span overlap keeps the ordinary
+    /// all-or-nothing decline.
+    static func combineBacktick(
+        _ command: (EditorState) -> TextEdit?, in state: EditorState, rawCode: MarkdownRawCode
+    ) -> TextEdit? {
+        combine(command, in: state, rawCode: rawCode)
+    }
+
+    private static func combine(
+        _ command: (EditorState) -> TextEdit?, in state: EditorState,
+        rawCode: MarkdownRawCode?
+    ) -> TextEdit? {
         guard state.selections.count > 1 else { return command(state) }
         var spans: [TextEdit.Span] = []
+        var backtickSkips: Set<Int> = []
         var selections: [Range<Int>] = []
         var primaryIndex = 0
         var delta = 0
@@ -20,9 +37,14 @@ extension MarkdownEditing {
             let selection = state.selections[index]
             let sub = EditorState(text: state.text, selection: selection)
             guard let edit = command(sub) else { return nil }
-            // Spans stay in OLD-text offsets: every edit was computed against
-            // the same original text and they are disjoint. Only the resulting
-            // selections rebase by the running delta of the earlier edits.
+            if let rawCode, selection.isEmpty,
+               let skip = typeBacktick(sub, rawCode: rawCode), skip.isSelectionOnly,
+               edit == skip {
+                // Only the actual Backtick decision, using the supplied
+                // one-pass raw snapshot, can establish a skip marker.
+                // A generic selection-only command cannot opt into this rule.
+                backtickSkips.insert(spans.count)
+            }
             spans += edit.spans
             let before = selections.count
             for sel in edit.selections {
@@ -31,12 +53,33 @@ extension MarkdownEditing {
             if index == state.primaryIndex { primaryIndex = before }
             delta += edit.spans.reduce(0) { $0 + $1.replacement.utf16.count - $1.range.count }
         }
-        let sorted = spans.sorted { $0.range.lowerBound < $1.range.lowerBound }
-        for (a, b) in zip(sorted, sorted.dropFirst()) where a.range.upperBound >= b.range.lowerBound {
-            return nil
+        var changes = spans
+        if !backtickSkips.isEmpty {
+            let skipRanges = backtickSkips.map { spans[$0].range }
+            let duplicateClosers = Set(skipRanges).count != skipRanges.count
+            let literalOffsets = Dictionary(grouping: spans.indices.filter {
+                spans[$0].replacement == "`"
+            }, by: { spans[$0].range.lowerBound })
+            changes = spans.enumerated().filter { offset, marker in
+                guard backtickSkips.contains(offset), !duplicateClosers,
+                      marker.range.isEmpty, marker.replacement.isEmpty
+                else { return true }
+                let literalCarets = literalOffsets[marker.range.lowerBound, default: []]
+                    .filter { $0 != offset }
+                // The verified Core skip has no text delta. Preserve every
+                // actual literal at its shared offset, including a changed
+                // raw replacement; only the metadata-only marker is removed.
+                // Earlier real writes rebase both destinations normally.
+                // Overlapping or duplicate literal writes keep the strict decline.
+                return literalCarets.count != 1
+            }.map(\.element)
+        }
+        let sorted = changes.sorted { $0.range.lowerBound < $1.range.lowerBound }
+        for (a, b) in zip(sorted, sorted.dropFirst()) {
+            guard a.range.upperBound < b.range.lowerBound else { return nil }
         }
         let merge = merged(selections, primaryIndex: primaryIndex)
-        return TextEdit(spans: spans, selections: merge.selections, primaryIndex: merge.primaryIndex)
+        return TextEdit(spans: changes, selections: merge.selections, primaryIndex: merge.primaryIndex)
     }
 
     /// Line commands (⌥↑/⌥↓, ⇧⌥↑/⇧⌥↓, ⇧⌘K, Tab/⇧Tab, ⌘]/⌘[): act on the union of
