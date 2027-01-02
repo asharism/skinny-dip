@@ -227,15 +227,15 @@ struct PinnedDocumentsTests {
             announcements.deallocate()
         }
         let notificationName = NSAccessibility.Notification.announcementRequested.rawValue as CFString
-        var accessibilityObserver: AXObserver?
+        var optionalAccessibilityObserver: AXObserver?
         #expect(AXObserverCreateWithInfoCallback(ProcessInfo.processInfo.processIdentifier, { _, _, _, info, refcon in
             guard let refcon,
                   let text = (info as NSDictionary)[NSAccessibility.NotificationUserInfoKey.announcement.rawValue] as? String else { return }
             pinAnnouncementLock.withLock {
                 refcon.assumingMemoryBound(to: [String].self).pointee.append(text)
             }
-        }, &accessibilityObserver) == .success, "AXObserver could not observe Pin Tab's real accessibility emission")
-        let accessibilityObserver = try #require(accessibilityObserver)
+        }, &optionalAccessibilityObserver) == .success, "AXObserver could not observe Pin Tab's real accessibility emission")
+        let accessibilityObserver = try #require(optionalAccessibilityObserver)
         let application = AXUIElementCreateApplication(ProcessInfo.processInfo.processIdentifier)
         let source = AXObserverGetRunLoopSource(accessibilityObserver)
         defer {
@@ -287,7 +287,7 @@ struct PinnedDocumentsTests {
                 // File's ShellCommands action calls toggleFront; TabStrip's menu
                 // invokes this shared handler with the shell-attached model.
                 // Menu-item wiring itself is outside this handler-level test.
-                func invokePinTab() {
+                @MainActor func invokePinTab() {
                     if background {
                         model.togglePin(ObjectIdentifier(window))
                     } else {
@@ -355,7 +355,7 @@ struct PinnedDocumentsTests {
                 #expect(store.urls == pinsBefore + [url])
                 #expect(store.isPinned(url))
                 // A new store reads the isolated persisted defaults, not the live array.
-                #expect(try PinStore(defaults: defaults, bookmarks: bookmarks).resolveAll() == pinsBefore + [url])
+                #expect(PinStore(defaults: defaults, bookmarks: bookmarks).resolveAll() == pinsBefore + [url])
                 #expect(window.attachedSheet == nil)
                 let targetID = ObjectIdentifier(window)
                 let expectedOrder = [ObjectIdentifier(hostWindow), targetID] + orderBefore.filter {
