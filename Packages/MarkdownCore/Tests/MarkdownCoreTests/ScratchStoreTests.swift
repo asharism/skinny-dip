@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import Testing
 @testable import MarkdownCore
@@ -1890,6 +1891,265 @@ struct ScratchTransitionRootTests {
         }
     }
 
+    @Test(arguments: ["initial", "afterActiveMarker", "afterClosedMarkdown"])
+    func archiveRecoveryOfPairedReplacementSurvivesRelaunch(boundary: String) throws {
+        let id = UUID()
+        let (store, root) = try makeStore()
+        _ = try store.save(id: id, text: "Accepted A\n", meta: meta(Date(timeIntervalSince1970: 91)))
+        let accepted = try #require(store.open().first)
+        let active = root.appendingPathComponent("\(id.uuidString).md")
+        let sidecar = root.appendingPathComponent("\(id.uuidString).json")
+        let closedSidecar = root.appendingPathComponent("Closed/\(id.uuidString).json")
+        let closedMarkdown = root.appendingPathComponent("Closed/\(id.uuidString).md")
+        let staged = root.appendingPathComponent("Closed/\(id.uuidString).md.pending")
+        if boundary == "afterActiveMarker" {
+            let interrupted = ScratchStore(root: root)
+            interrupted.atomicWriteHook = { data, url in
+                if url == closedSidecar,
+                   (try? JSONDecoder.scratch.decode(ScratchMeta.self, from: data))?.archiveContentSHA256 != nil {
+                    throw CocoaError(.fileWriteUnknown)
+                }
+                try data.write(to: url, options: .atomic)
+            }
+            #expect(throws: CocoaError(.fileWriteUnknown)) { try interrupted.markArchivePending(id: id) }
+            #expect(!FileManager.default.fileExists(atPath: closedSidecar.path))
+        } else {
+            try store.markArchivePending(id: id)
+        }
+        for url in [sidecar, closedSidecar] {
+            guard FileManager.default.fileExists(atPath: url.path) else {
+                #expect(boundary == "afterActiveMarker" && url == closedSidecar)
+                continue
+            }
+            let pending = try #require(try readMeta(url))
+            #expect(pending.archivePending == true)
+            #expect(pending.archiveContentSHA256 == witnessDigest(Data(accepted.text.utf8)), "\(boundary) writes the witness to \(url.lastPathComponent)")
+        }
+        try Data("Unrelated B\n".utf8).write(to: active)
+        // A replacement carries the original identity without A's pending
+        // authority. Neither its Markdown nor its Sidecar can be rewritten.
+        let activeReplacementSidecar = boundary == "afterActiveMarker" ? try Data(contentsOf: sidecar) : try JSONEncoder.scratch.encode(accepted.meta)
+        try activeReplacementSidecar.write(to: sidecar)
+        if boundary == "afterClosedMarkdown" {
+            let interrupted = ScratchStore(root: root)
+            interrupted.atomicWriteHook = { data, url in
+                if url == closedSidecar { throw CocoaError(.fileWriteUnknown) }
+                try data.write(to: url, options: .atomic)
+            }
+            #expect(throws: CocoaError(.fileWriteUnknown)) {
+                try interrupted.recoverAcceptedArchive(id: id, acceptedText: accepted.text, acceptedMeta: accepted.meta)
+            }
+            #expect(try Data(contentsOf: closedMarkdown) == Data(accepted.text.utf8))
+        }
+        for attempt in 1...2 {
+            // prepareLaunch supplies no accepted in-memory snapshot.
+            try ScratchStore(root: root).recoverAcceptedArchives()
+            #expect(try ScratchStore(root: root).open().isEmpty)
+            let closed = try ScratchStore(root: root).recentlyClosed()
+            #expect(closed.count == 1)
+            #expect(closed.first?.id == id)
+            #expect(closed.first?.title == "Accepted A")
+            #expect(try Data(contentsOf: active) == Data("Unrelated B\n".utf8), "Retry \(attempt) preserves replacement Markdown")
+            #expect(try Data(contentsOf: sidecar) == activeReplacementSidecar, "Retry \(attempt) preserves replacement Sidecar")
+            #expect(try Data(contentsOf: closedMarkdown) == Data(accepted.text.utf8))
+            #expect(try readMeta(closedSidecar)?.archivePending == nil)
+            #expect(try readMeta(closedSidecar)?.archiveContentSHA256 == nil)
+            #expect(FileManager.default.fileExists(atPath: staged.path), "The exact accepted bytes remain available for retry")
+        }
+    }
+
+    @Test(arguments: ["missing", "missingActive", "mismatchedClosed", "mismatchedActive", "malformedClosed", "malformedActive", "decomposedStaging", "invalidStaging", "mismatchedClosedBytes", "invalidClosedBytes"])
+    func pairedReplacementRelaunchRejectsUnauthenticatedSource(defect: String) throws {
+        let id = UUID()
+        let (store, root) = try makeStore()
+        _ = try store.save(id: id, text: "Caf\u{00e9}\n", meta: meta(Date(timeIntervalSince1970: 91)))
+        let accepted = try #require(store.open().first)
+        try store.markArchivePending(id: id)
+        let active = root.appendingPathComponent("\(id.uuidString).md")
+        let sidecar = root.appendingPathComponent("\(id.uuidString).json")
+        let closedSidecar = root.appendingPathComponent("Closed/\(id.uuidString).json")
+        let staged = root.appendingPathComponent("Closed/\(id.uuidString).md.pending")
+        if defect == "decomposedStaging" {
+            try Data("Cafe\u{0301}\n".utf8).write(to: staged)
+        } else if defect == "invalidStaging" {
+            try Data([0xff]).write(to: staged)
+        } else if defect == "mismatchedClosedBytes" || defect == "invalidClosedBytes" {
+            try (defect == "invalidClosedBytes" ? Data([0xff]) : Data("Different Closed".utf8))
+                .write(to: root.appendingPathComponent("Closed/\(id.uuidString).md"))
+        } else {
+            var closed = try #require(try readMeta(closedSidecar))
+            var pendingActive = try #require(try readMeta(sidecar))
+            if defect == "missing" { closed.archiveContentSHA256 = nil }
+            if defect == "missingActive" { pendingActive.archiveContentSHA256 = nil }
+            if defect == "mismatchedClosed" { closed.archiveContentSHA256 = String(repeating: "0", count: 64) }
+            if defect == "mismatchedActive" { pendingActive.archiveContentSHA256 = String(repeating: "1", count: 64) }
+            if defect == "malformedClosed" { closed.archiveContentSHA256 = "not-a-SHA-256" }
+            if defect == "malformedActive" { pendingActive.archiveContentSHA256 = String(repeating: "A", count: 64) }
+            try JSONEncoder.scratch.encode(closed).write(to: closedSidecar)
+            try JSONEncoder.scratch.encode(pendingActive).write(to: sidecar)
+            if defect != "mismatchedActive" && defect != "missingActive" && defect != "malformedActive" {
+                try Data("Unrelated B\n".utf8).write(to: active)
+                try JSONEncoder.scratch.encode(accepted.meta).write(to: sidecar)
+            }
+        }
+        let before = try scratchTreeSnapshot(root)
+        #expect(throws: ScratchStoreError.staleWrite) {
+            try ScratchStore(root: root).recoverAcceptedArchives()
+        }
+        #expect(try scratchTreeSnapshot(root) == before)
+        #expect(try ScratchStore(root: root).recentlyClosed().isEmpty)
+    }
+
+    @Test func archiveWitnessNeverEscapesIntoSaveOrReopenIdentity() throws {
+        let id = UUID()
+        let (store, root) = try makeStore()
+        let original = meta(Date(timeIntervalSince1970: 93))
+        _ = try store.save(id: id, text: "Original A\n", meta: original)
+        try store.markArchivePending(id: id)
+        try store.recoverAcceptedArchives()
+        #expect(try readMeta(root.appendingPathComponent("Closed/\(id.uuidString).json"))?.archiveContentSHA256 == nil)
+        #expect(try readMeta(root.appendingPathComponent("\(id.uuidString).json")) == nil)
+
+        let staged = try store.reopen(id: id)
+        #expect(staged.meta.archiveContentSHA256 == nil)
+        #expect(try readMeta(root.appendingPathComponent("\(id.uuidString).json"))?.archiveContentSHA256 == nil)
+        let finished = try store.finishReopen(id: id, text: staged.text, committedMeta: staged.meta).meta
+        #expect(finished.archiveContentSHA256 == nil)
+        #expect(try readMeta(root.appendingPathComponent("\(id.uuidString).json"))?.archiveContentSHA256 == nil)
+        let saved = try store.save(id: id, text: "New checkpoint\n", meta: finished)
+        #expect(saved.meta.archiveContentSHA256 == nil)
+        #expect(try readMeta(root.appendingPathComponent("\(id.uuidString).json"))?.archiveContentSHA256 == nil)
+        try store.close(id: id, acceptedText: "New checkpoint\n", acceptedMeta: saved.meta)
+        let final = try #require(try readMeta(root.appendingPathComponent("Closed/\(id.uuidString).json")))
+        #expect(final.archivePending == nil)
+        #expect(final.archiveContentSHA256 == nil)
+    }
+
+    @Test func cleanSidecarDigestLeakageCannotStageAnArchive() throws {
+        let id = UUID()
+        let (store, root) = try makeStore()
+        let original = meta(Date(timeIntervalSince1970: 93))
+        _ = try store.save(id: id, text: "Active Source\n", meta: original)
+        var leaked = original
+        leaked.archiveContentSHA256 = witnessDigest(Data("Active Source\n".utf8))
+        try JSONEncoder.scratch.encode(leaked).write(to: root.appendingPathComponent("\(id.uuidString).json"))
+        let before = try scratchTreeSnapshot(root)
+        #expect(throws: ScratchStoreError.staleWrite) { try store.markArchivePending(id: id) }
+        #expect(throws: ScratchStoreError.staleWrite) { try store.recoverAcceptedArchives() }
+        #expect(try scratchTreeSnapshot(root) == before)
+        #expect(try store.open().map(\.text) == ["Active Source\n"])
+    }
+
+    /// Includes directory placement and every file's bytes, including internals
+    /// which a public open/RecentlyClosed result cannot expose.
+    private func scratchTreeSnapshot(_ root: URL) throws -> [String: Data] {
+        let manager = FileManager.default
+        let paths = try manager.subpathsOfDirectory(atPath: root.path).sorted()
+        var result: [String: Data] = [:]
+        for path in paths {
+            let url = root.appendingPathComponent(path)
+            var directory: ObjCBool = false
+            #expect(manager.fileExists(atPath: url.path, isDirectory: &directory))
+            // A trailing slash distinguishes a directory from a zero-byte file.
+            result[directory.boolValue ? path + "/" : path] = directory.boolValue ? Data() : try Data(contentsOf: url)
+        }
+        return result
+    }
+
+    @Test(arguments: ["active", "closed"])
+    func pairedReplacementRelaunchRefusesAPartialDigestBearingMarker(marker: String) throws {
+        let id = UUID()
+        let (store, root) = try makeStore()
+        _ = try store.save(id: id, text: "Accepted A\n", meta: meta(Date(timeIntervalSince1970: 91)))
+        let accepted = try #require(store.open().first)
+        try store.markArchivePending(id: id)
+        let active = root.appendingPathComponent("\(id.uuidString).md")
+        let sidecar = root.appendingPathComponent("\(id.uuidString).json")
+        let closedSidecar = root.appendingPathComponent("Closed/\(id.uuidString).json")
+        let staged = root.appendingPathComponent("Closed/\(id.uuidString).md.pending")
+        var broken = try #require(try readMeta(marker == "active" ? sidecar : closedSidecar))
+        broken.archiveContentSHA256 = nil
+        try JSONEncoder.scratch.encode(broken).write(to: marker == "active" ? sidecar : closedSidecar)
+        let protected = [active, sidecar, closedSidecar, staged]
+        let before = try Dictionary(uniqueKeysWithValues: protected.map { ($0, try Data(contentsOf: $0)) })
+        #expect(throws: ScratchStoreError.staleWrite) {
+            try ScratchStore(root: root).recoverAcceptedArchives()
+        }
+        #expect(try Dictionary(uniqueKeysWithValues: protected.map { ($0, try Data(contentsOf: $0)) }) == before)
+        #expect(try readMeta(sidecar)?.archivePending == true)
+        #expect(try readMeta(closedSidecar)?.archiveContentSHA256 != nil || marker == "closed")
+        #expect(try ScratchStore(root: root).recentlyClosed().isEmpty)
+        _ = accepted
+    }
+
+    @Test func retainedEmptyFinalSidecarWithACommittedCleanupReceiptCanRecover() throws {
+        let id = UUID()
+        let (store, root) = try makeStore()
+        try store.save(id: id, text: "Original A\n", meta: meta(Date(timeIntervalSince1970: 61)))
+        try store.close(id: id)
+        let staged = try store.reopen(id: id)
+        let admitted = try store.save(id: id, text: "", meta: staged.meta).meta
+        let activeSidecar = root.appendingPathComponent("\(id.uuidString).json")
+        let interrupted = ScratchStore(root: root, now: Date.init, move: moveReplacing,
+            cleanup: { url in
+                if url == activeSidecar { throw CocoaError(.fileWriteUnknown) }
+                try FileManager.default.removeItem(at: url)
+            })
+        #expect(throws: CocoaError(.fileWriteUnknown)) {
+            try interrupted.finishReopen(id: id, text: "", committedMeta: admitted)
+        }
+        let activeData = try Data(contentsOf: activeSidecar)
+        #expect(try JSONDecoder.scratch.decode(ScratchMeta.self, from: activeData).reopeningToken == nil)
+        let journal = root.appendingPathComponent("Closed/\(id.uuidString).json.reopening")
+        let object = try #require(JSONSerialization.jsonObject(with: Data(contentsOf: journal)) as? [String: Any])
+        #expect(object["activeFinalSidecarCommitted"] as? Bool == true)
+        #expect(object["closedSidecarCleanupCommitted"] as? Bool == true)
+        let reopened = try #require(ScratchStore(root: root).open().first)
+        #expect(reopened.id == id)
+        #expect(reopened.text.isEmpty)
+        #expect(reopened.reopening)
+        #expect(try Data(contentsOf: activeSidecar) == activeData)
+    }
+
+    @Test(arguments: ["original", "cleanupReceipt"])
+    func committedEmptyRetainedActiveSidecarRequiresOriginalAndCleanupReceipt(protection: String) throws {
+        let id = UUID()
+        let (store, root) = try makeStore()
+        try store.save(id: id, text: "Original A\n", meta: meta(Date(timeIntervalSince1970: 61)))
+        try store.close(id: id)
+        let staged = try store.reopen(id: id)
+        let admitted = try store.save(id: id, text: "", meta: staged.meta).meta
+        let journal = root.appendingPathComponent("Closed/\(id.uuidString).json.reopening")
+        let activeSidecar = root.appendingPathComponent("\(id.uuidString).json")
+        let closedSidecar = root.appendingPathComponent("Closed/\(id.uuidString).json")
+        let reached = TestFlag()
+        let interrupted = ScratchStore(root: root, now: Date.init,
+            move: moveReplacing,
+            cleanup: { url in
+                try FileManager.default.removeItem(at: url)
+                if url == closedSidecar {
+                    reached.value = true
+                    throw CocoaError(.fileWriteUnknown)
+                }
+            })
+        #expect(throws: CocoaError(.fileWriteUnknown)) {
+            try interrupted.finishReopen(id: id, text: "", committedMeta: admitted)
+        }
+        #expect(reached.value)
+        var object = try #require(JSONSerialization.jsonObject(with: Data(contentsOf: journal)) as? [String: Any])
+        #expect(object["activeFinalSidecarCommitted"] as? Bool == true)
+        #expect(object["closedSidecarCleanupCommitted"] as? Bool == false)
+        let activeData = try Data(contentsOf: activeSidecar)
+        #expect(try JSONDecoder.scratch.decode(ScratchMeta.self, from: activeData).reopeningToken == nil)
+        if protection == "original" {
+            object["originalSource"] = nil
+        }
+        try JSONSerialization.data(withJSONObject: object).write(to: journal)
+        #expect(try ScratchStore(root: root).open().isEmpty)
+        #expect(throws: ScratchStoreError.staleWrite) { try ScratchStore(root: root).reopen(id: id) }
+        #expect(try Data(contentsOf: activeSidecar) == activeData)
+    }
+
     @Test func legacyJournalDefaultsAndGenuineHalfStagedMenuRetry() throws {
         let id = UUID()
         let (store, root) = try makeStore()
@@ -2211,6 +2471,15 @@ struct ScratchTransitionRootTests {
         try relaunched.finishReopen(id: id, text: retry.text, committedMeta: retry.meta)
         #expect(try relaunched.open().isEmpty)
     }
+}
+
+private func readMeta(_ url: URL) throws -> ScratchMeta? {
+    guard FileManager.default.fileExists(atPath: url.path) else { return nil }
+    return try JSONDecoder.scratch.decode(ScratchMeta.self, from: Data(contentsOf: url))
+}
+
+private func witnessDigest(_ bytes: Data) -> String {
+    SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()
 }
 
 private final class TestFlag: @unchecked Sendable {

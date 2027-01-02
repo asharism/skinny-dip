@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 /// Sidecar for a Scratch Document: dates and window placement (ADR-0007).
@@ -14,6 +15,9 @@ public struct ScratchMeta: Codable, Equatable, Sendable {
     public var reopeningToken: UUID?
     /// Set only after AppKit accepts a close and its durable archive begins.
     public var archivePending: Bool?
+    /// SHA-256 of the exact staged UTF-8 bytes while archive authority is pending.
+    /// This optional field decodes as nil from legacy Sidecars.
+    public var archiveContentSHA256: String?
 
     public init(
         createdAt: Date,
@@ -30,6 +34,7 @@ public struct ScratchMeta: Codable, Equatable, Sendable {
         self.tabIndex = tabIndex
         self.reopeningToken = reopeningToken
         self.archivePending = nil
+        self.archiveContentSHA256 = nil
     }
 
     public static func recovered(now: Date) -> ScratchMeta {
@@ -151,6 +156,8 @@ public final class ScratchStore: @unchecked Sendable {
                 }
                 var meta: ScratchMeta
                 if let stored = readMeta(id: id, in: root) {
+                    // A pending Active pair still belongs to this close. Only
+                    // Closed recovery may settle it, never enumeration as B.
                     guard stored.archivePending != true else { continue }
                     meta = stored
                 } else {
@@ -479,16 +486,20 @@ public final class ScratchStore: @unchecked Sendable {
                 else { throw ScratchStoreError.alreadyOpen }
                 meta = .recovered(now: now())
             }
-            meta.archivePending = nil
+            clearArchiveAuthority(&meta)
             if FileManager.default.fileExists(atPath: activeMarkdown.path) {
                 let active = try requireMeta(id: id, in: root)
                 var accepted = readMeta(id: id, in: closedDirectory())
                 var liveCopy = active
-                liveCopy.archivePending = nil
+                clearArchiveAuthority(&liveCopy)
                 liveCopy.closedAt = nil
                 if accepted?.archivePending == true {
-                    accepted?.archivePending = nil
-                    accepted?.closedAt = nil
+                    accepted = accepted.map {
+                        var original = $0
+                        clearArchiveAuthority(&original)
+                        original.closedAt = nil
+                        return original
+                    }
                 }
                 // A surviving pending marker is not permission to take over a
                 // different document. Normalize timing on both sides only.
@@ -606,7 +617,7 @@ public final class ScratchStore: @unchecked Sendable {
             var final = current
             final.closedAt = nil
             final.reopeningToken = nil
-            final.archivePending = nil
+            clearArchiveAuthority(&final)
             let finalBytes = try encoder.encode(final)
             if recovery.finalSidecar != finalBytes || !recovery.activeFinalSidecarCommitted || recovery.finalSource != Data(text.utf8) {
                 recovery.finalSidecar = finalBytes
@@ -733,6 +744,11 @@ public final class ScratchStore: @unchecked Sendable {
             try cleanupItem(at: staged)
         }
         var meta = try requireMeta(id: id, in: root)
+        // A clean document never carries archive provenance. Reject leakage
+        // before orphan cleanup or the first staging-byte write.
+        guard meta.archivePending == true || meta.archiveContentSHA256 == nil else {
+            throw ScratchStoreError.staleWrite
+        }
         if meta.archivePending == true {
             // Active's pending marker committed but Closed's did not. Its exact
             // staged bytes permit the later Closed checkpoint to be synthesized.
@@ -748,6 +764,7 @@ public final class ScratchStore: @unchecked Sendable {
         // Neither generation lists this private staging copy.
         try atomicWrite(bytes, to: pendingArchiveMarkdownURL(id))
         meta.archivePending = true
+        meta.archiveContentSHA256 = archiveContentDigest(bytes)
         try atomicWrite(try encoder.encode(meta), to: sidecarURL(id, in: root))
         meta.closedAt = now()
         try atomicWrite(try encoder.encode(meta), to: sidecarURL(id, in: closed))
@@ -761,7 +778,10 @@ public final class ScratchStore: @unchecked Sendable {
                 guard let id = UUID(uuidString: String(name.dropLast(5))) else { continue }
                 // An unrelated corrupt Active Sidecar cannot abort discovery of
                 // another ID's already accepted archive transaction.
-                if readMeta(id: id, in: root)?.archivePending == true { candidates.insert(id) }
+                if let stored = readMeta(id: id, in: root),
+                   stored.archivePending == true || stored.archiveContentSHA256 != nil {
+                    candidates.insert(id)
+                }
             }
             for name in try contentsOfDirectoryNames(at: closed) {
                 guard name.hasSuffix(".md") || name.hasSuffix(".json") else { continue }
@@ -771,7 +791,9 @@ public final class ScratchStore: @unchecked Sendable {
                 guard let accepted = readMeta(id: id, in: closed) else { continue }
                 guard accepted.archivePending == true ||
                         FileManager.default.fileExists(atPath: pendingArchiveMarkdownURL(id).path) ||
-                        FileManager.default.fileExists(atPath: markdownURL(id, in: root).path) else { continue }
+                        FileManager.default.fileExists(atPath: markdownURL(id, in: root).path) ||
+                        (readMeta(id: id, in: root)?.archivePending == true &&
+                         FileManager.default.fileExists(atPath: markdownURL(id, in: closed).path)) else { continue }
                 if FileManager.default.fileExists(atPath: reopenRecoveryURL(id).path) {
                     _ = try? readRecovery(id)
                     continue
@@ -825,21 +847,11 @@ public final class ScratchStore: @unchecked Sendable {
         let activeSidecar = sidecarURL(id, in: root)
         let closedMarkdown = markdownURL(id, in: closed)
         let closedSidecar = sidecarURL(id, in: closed)
-        if let accepted,
-           FileManager.default.fileExists(atPath: closedSidecar.path),
-           !FileManager.default.fileExists(atPath: activeSidecar.path),
-           !FileManager.default.fileExists(atPath: activeMarkdown.path),
-           !FileManager.default.fileExists(atPath: pendingArchiveMarkdownURL(id).path),
-           let committed = readMeta(id: id, in: closedDirectory()),
-           committed.archivePending != true,
-           matchesAcceptedIdentity(committed, expected: accepted.meta),
-           (try? Data(contentsOf: closedMarkdown)) == Data(accepted.text.utf8) {
-            return
-        }
+        let staged = pendingArchiveMarkdownURL(id)
         if let accepted,
            FileManager.default.fileExists(atPath: activeSidecar.path),
            !FileManager.default.fileExists(atPath: closedSidecar.path) {
-            // A fault before the first marker leaves only the exact admitted pair.
+            // Only the exact explicit checkpoint may create fresh authority.
             let current = try requireMeta(id: id, in: root)
             if current.archivePending != true {
                 guard matchesAcceptedIdentity(current, expected: accepted.meta),
@@ -848,147 +860,43 @@ public final class ScratchStore: @unchecked Sendable {
                 try markArchivePendingUnlocked(id: id)
             }
         }
-        var checkpoint: ScratchMeta
-        if FileManager.default.fileExists(atPath: closedSidecar.path) {
-            checkpoint = try requireMeta(id: id, in: closed)
-            guard checkpoint.archivePending == true ||
-                    FileManager.default.fileExists(atPath: activeMarkdown.path) ||
-                    FileManager.default.fileExists(atPath: pendingArchiveMarkdownURL(id).path) else {
-                guard let accepted,
-                      (try? Data(contentsOf: closedMarkdown)) == Data(accepted.text.utf8),
-                      matchesAcceptedIdentity(checkpoint, expected: accepted.meta)
-                else { throw ScratchStoreError.staleWrite }
-                return
-            }
-        } else {
-            guard FileManager.default.fileExists(atPath: activeSidecar.path) else {
-                throw ScratchStoreError.staleWrite
-            }
-            checkpoint = try requireMeta(id: id, in: root)
-            guard checkpoint.archivePending == true else { throw ScratchStoreError.staleWrite }
-            checkpoint.closedAt = now()
-            try atomicWrite(try encoder.encode(checkpoint), to: closedSidecar)
+        let plan: ArchiveRecoveryPlan
+        do {
+            plan = try archiveRecoveryPlan(
+                id: id,
+                accepted: accepted,
+                activeSidecar: activeSidecar,
+                activeMarkdown: activeMarkdown,
+                closedSidecar: closedSidecar,
+                closedMarkdown: closedMarkdown,
+                staged: staged
+            )
+        } catch is DecodingError {
+            throw ScratchStoreError.staleWrite
         }
-        let staged = pendingArchiveMarkdownURL(id)
-        if checkpoint.archivePending != true, !FileManager.default.fileExists(atPath: staged.path),
-           let accepted {
-            var original = checkpoint
-            original.archivePending = nil
-            original.closedAt = nil
-            guard original == accepted.meta,
-                  (try? Data(contentsOf: closedMarkdown)) == Data(accepted.text.utf8)
-            else { throw ScratchStoreError.staleWrite }
-            // Keep the durable Closed timestamp. The accepted A metadata only
-            // authenticates it; replacing it would write a final without closedAt.
+        // All authority and bytes are validated before the first mutation.
+        if plan.terminalNoMutation { return }
+        if !plan.hasClosedSidecar {
+            try atomicWrite(try encoder.encode(plan.checkpoint), to: closedSidecar)
         }
-        let acceptedBytes: Data
-        let committedMarkdown = markdownURL(id, in: closed)
-        if FileManager.default.fileExists(atPath: staged.path) {
-            acceptedBytes = try Data(contentsOf: staged)
-            if FileManager.default.fileExists(atPath: committedMarkdown.path),
-               try Data(contentsOf: committedMarkdown) != acceptedBytes {
-                throw ScratchStoreError.staleWrite
+        if plan.pairedReplacement {
+            // Preserve B exactly; Closed A and its terminal witness survive.
+            if !plan.hasClosedMarkdown {
+                try atomicWrite(plan.acceptedBytes, to: closedMarkdown)
             }
-        } else {
-            // A final-Copy cleanup fault must retain its accepted bytes in the
-            // already-moved Markdown. A missing staging copy alone is not Source.
-            acceptedBytes = try Data(contentsOf: committedMarkdown)
-        }
-        if let accepted {
-            guard acceptedBytes == Data(accepted.text.utf8),
-                  matchesAcceptedIdentity(checkpoint, expected: accepted.meta)
-            else { throw ScratchStoreError.staleWrite }
-        }
-        if let accepted,
-           FileManager.default.fileExists(atPath: activeSidecar.path),
-           FileManager.default.fileExists(atPath: activeMarkdown.path),
-           FileManager.default.fileExists(atPath: staged.path),
-           try Data(contentsOf: activeMarkdown) != acceptedBytes {
-            // The admitted A close may finish, but this paired replacement is
-            // not A. Preserve both Active files and the archive witness exactly;
-            // its pending metadata must not promote its bytes as A on restore.
-            var current = try requireMeta(id: id, in: root)
-            var original = checkpoint
-            original.archivePending = nil
-            original.closedAt = nil
-            current.archivePending = nil
-            current.closedAt = nil
-            guard current == original,
-                  matchesAcceptedIdentity(checkpoint, expected: accepted.meta)
-            else { throw ScratchStoreError.staleWrite }
-            if FileManager.default.fileExists(atPath: closedMarkdown.path) {
-                guard (try? Data(contentsOf: closedMarkdown)) == acceptedBytes
-                else { throw ScratchStoreError.staleWrite }
-            } else {
-                // Keep the accepted witness for an idempotent retry of this
-                // paired replacement; it is never the replacement's Source.
-                try atomicWrite(acceptedBytes, to: closedMarkdown)
-            }
-            checkpoint.archivePending = nil
-            try atomicWrite(try encoder.encode(checkpoint), to: closedSidecar)
+            var final = plan.checkpoint
+            clearArchiveAuthority(&final)
+            try atomicWrite(try encoder.encode(final), to: closedSidecar)
             return
         }
-        if FileManager.default.fileExists(atPath: activeMarkdown.path),
-           FileManager.default.fileExists(atPath: staged.path),
-           (try? Data(contentsOf: activeMarkdown)) != (try? Data(contentsOf: staged)) {
-            throw ScratchStoreError.staleWrite
-        }
-        if FileManager.default.fileExists(atPath: activeMarkdown.path),
-           FileManager.default.fileExists(atPath: committedMarkdown.path),
-           (try? Data(contentsOf: activeMarkdown)) != (try? Data(contentsOf: committedMarkdown)) {
-            throw ScratchStoreError.staleWrite
-        }
-        if FileManager.default.fileExists(atPath: activeSidecar.path) {
-            // Both pending markers may commit before an interruption. If Active
-            // lost its marker before Closed gained its exact checkpoint, retain
-            // the accepted transaction instead of rejecting its split state.
-            guard let decoded = readMeta(id: id, in: root) else { throw ScratchStoreError.staleWrite }
-            var current = decoded
-            var original = checkpoint
-            original.archivePending = nil
-            original.closedAt = nil
-            if current != original {
-                guard current.archivePending == true else { throw ScratchStoreError.staleWrite }
-                current.archivePending = nil
-                current.closedAt = nil
-            }
-            if current != original {
-                guard matchesAcceptedIdentity(current, expected: accepted?.meta ?? checkpoint),
-                      FileManager.default.fileExists(atPath: activeMarkdown.path),
-                      FileManager.default.fileExists(atPath: pendingArchiveMarkdownURL(id).path)
-                else { throw ScratchStoreError.staleWrite }
-            }
-            if FileManager.default.fileExists(atPath: activeMarkdown.path),
-               (try? Data(contentsOf: activeMarkdown)) != acceptedBytes {
-                // The exact accepted-identity recovery above handles a paired
-                // replacement before these same-source archival guards.
-                throw ScratchStoreError.staleWrite
-            }
-        } else if FileManager.default.fileExists(atPath: activeMarkdown.path) {
-            // Only committed Closed Source may retire its redundant Active
-            // Sidecar after the Markdown move. Pre-move loss stays retryable.
-            guard FileManager.default.fileExists(atPath: closedMarkdown.path),
-                  (try? Data(contentsOf: activeMarkdown)) == acceptedBytes else {
-                throw ScratchStoreError.staleWrite
-            }
-        }
-        if FileManager.default.fileExists(atPath: closedMarkdown.path) {
-            let committedMatches = (try? Data(contentsOf: closedMarkdown)) == acceptedBytes
-            guard committedMatches else { throw ScratchStoreError.staleWrite }
-            if !FileManager.default.fileExists(atPath: staged.path) {
-                // Only exact committed bytes regenerate this staging witness.
-                try atomicWrite(acceptedBytes, to: staged)
-            }
-        } else {
-            // Staged bytes still owned by the accepted transaction can complete
-            // the move even if a previous retry already removed Active Markdown.
-            let source = FileManager.default.fileExists(atPath: activeMarkdown.path) ? activeMarkdown : staged
+        if !plan.hasClosedMarkdown {
+            let source = FileManager.default.fileExists(atPath: activeMarkdown.path) ?
+                activeMarkdown : staged
             try move(source, closedMarkdown)
         }
-        checkpoint.archivePending = nil
-        // The accepted bytes stay until all authority and old ownership cleanup
-        // has committed, making every individual retry idempotent.
-        try atomicWrite(try encoder.encode(checkpoint), to: closedSidecar)
+        var final = plan.checkpoint
+        clearArchiveAuthority(&final)
+        try atomicWrite(try encoder.encode(final), to: closedSidecar)
         try cleanupItem(at: activeSidecar)
         if FileManager.default.fileExists(atPath: activeMarkdown.path) {
             try cleanupItem(at: activeMarkdown)
@@ -1005,10 +913,11 @@ public final class ScratchStore: @unchecked Sendable {
             return !bytes.isEmpty
         }
         var current = stored
-        current.archivePending = nil
+        clearArchiveAuthority(&current)
         current.closedAt = nil
+        guard stored.archivePending != true else { return false }
         var original = accepted
-        original.archivePending = nil
+        clearArchiveAuthority(&original)
         original.closedAt = nil
         return current != original && stored.archivePending != true
     }
@@ -1093,7 +1002,7 @@ public final class ScratchStore: @unchecked Sendable {
                             (try? Data(contentsOf: markdownURL(id, in: root))) == Data(text.utf8)
                     else { throw ScratchStoreError.staleWrite }
                     meta = active
-                    meta.archivePending = nil
+                    clearArchiveAuthority(&meta)
                     meta.closedAt = nil
                     meta.reopeningToken = nil
                 }
@@ -1282,16 +1191,195 @@ public final class ScratchStore: @unchecked Sendable {
         return try decoder.decode(ScratchMeta.self, from: Data(contentsOf: url))
     }
 
+    private struct ArchiveRecoveryPlan {
+        var checkpoint: ScratchMeta
+        var acceptedBytes: Data
+        var hasClosedSidecar: Bool
+        var hasClosedMarkdown: Bool
+        var pairedReplacement: Bool
+        var terminalNoMutation: Bool
+    }
+
+    private func archiveIdentity(_ meta: ScratchMeta) -> ScratchMeta {
+        var identity = meta
+        clearArchiveAuthority(&identity)
+        identity.closedAt = nil
+        return identity
+    }
+
+    private func archiveRecoveryPlan(
+        id: UUID,
+        accepted: (text: String, meta: ScratchMeta)?,
+        activeSidecar: URL,
+        activeMarkdown: URL,
+        closedSidecar: URL,
+        closedMarkdown: URL,
+        staged: URL
+    ) throws -> ArchiveRecoveryPlan {
+        func present(_ url: URL) -> Bool {
+            FileManager.default.fileExists(atPath: url.path)
+        }
+        func bytes(_ url: URL) throws -> Data? {
+            present(url) ? try Data(contentsOf: url) : nil
+        }
+        func validDigest(_ bytes: Data) -> String {
+            archiveContentDigest(bytes)
+        }
+        func rejectUnless(_ condition: Bool) throws {
+            guard condition else { throw ScratchStoreError.staleWrite }
+        }
+
+        let hasClosedSidecar = present(closedSidecar)
+        let hasClosedMarkdown = present(closedMarkdown)
+        let hasActiveSidecar = present(activeSidecar)
+        let closed = hasClosedSidecar ? try requireMeta(id: id, in: closedDirectory()) : nil
+        let active = hasActiveSidecar ? try requireMeta(id: id, in: root) : nil
+        let stagedBytes = try bytes(staged)
+        let activeBytes = try bytes(activeMarkdown)
+        let closedBytes = hasClosedMarkdown ? try Data(contentsOf: closedMarkdown) : nil
+        guard let checkpoint = closed ?? active,
+              let acceptedBytes = stagedBytes ?? closedBytes ?? activeBytes,
+              stagedBytes != nil || closedBytes != nil
+        else { throw ScratchStoreError.staleWrite }
+        try rejectUnless(closedBytes == nil || closedBytes == acceptedBytes)
+        // Staged and existing Closed bytes are read in full before every write.
+        // Digest agreement never admits non-UTF-8 data as a recovered Source.
+        try rejectUnless(String(data: acceptedBytes, encoding: .utf8) != nil &&
+            (closedBytes == nil || String(data: closedBytes!, encoding: .utf8) != nil))
+
+        // A clean Active B is never a second archive authority. In particular,
+        // a surviving empty file does not prove that B is empty on every Store.
+        try rejectUnless(active?.archivePending == true || active?.archiveContentSHA256 == nil)
+        try rejectUnless(closed?.archivePending == true || closed?.archiveContentSHA256 == nil)
+        if let accepted {
+            try rejectUnless(acceptedBytes == Data(accepted.text.utf8) &&
+                matchesAcceptedIdentity(checkpoint, expected: accepted.meta))
+            if let active, active.archivePending == true {
+                try rejectUnless(matchesAcceptedIdentity(active, expected: accepted.meta))
+            }
+        }
+        var paired = false
+        var terminal = false
+
+        if active == nil, let activeBytes {
+            // Post-final cleanup can leave a raw Active copy without any Sidecar.
+            // Exact Accepted bytes are ordinary duplicate cleanup. Differing bytes
+            // require a final Closed receipt and retained exact staging; preserve
+            // those raw bytes as B instead of treating their Sidecar absence as A.
+            try rejectUnless(closed != nil &&
+                (activeBytes == acceptedBytes || (closed!.archivePending != true && stagedBytes != nil)))
+            paired = activeBytes != acceptedBytes
+            if closed!.archivePending != true, paired {
+                if let digest = closed!.archiveContentSHA256 {
+                    try rejectUnless(digest == validDigest(acceptedBytes))
+                }
+                terminal = true
+            }
+        } else if active != nil || activeBytes != nil {
+            try rejectUnless(active != nil)
+            let sameIdentity = closed == nil || archiveIdentity(active!) == archiveIdentity(closed!)
+            try rejectUnless(sameIdentity)
+            try rejectUnless(present(activeSidecar))
+
+            if active!.archivePending == true {
+                // Two present pending markers are one mutually corroborating
+                // transaction. A sole Active marker authenticates synthesis of
+                // its missing Closed marker, but only from its exact staging.
+                let stagingWitness = (stagedBytes ?? closedBytes ?? activeBytes).map(validDigest)
+                try rejectUnless(stagingWitness != nil &&
+                    active!.archiveContentSHA256 == stagingWitness)
+                if let closed, closed.archivePending == true {
+                    try rejectUnless(closed.archiveContentSHA256 == stagingWitness)
+                } else if closed != nil {
+                    // A final Closed Sidecar after the Markdown move is its
+                    // receipt; the still-pending Active witness authenticates
+                    // post-final cleanup. Never restore its cleared digest.
+                    try rejectUnless(closed!.closedAt != nil &&
+                        closed!.archiveContentSHA256 == nil && closedBytes == acceptedBytes)
+                }
+            } else if let closed, closed.archivePending == true {
+                // Exact same-source legacy recovery may have nil digests, but a
+                // replacement needs an explicit witness on its Closed marker.
+                if let digest = closed.archiveContentSHA256 {
+                    try rejectUnless(digest == validDigest(acceptedBytes) && stagedBytes != nil)
+                } else {
+                    try rejectUnless(activeBytes == acceptedBytes)
+                }
+            }
+
+            if activeBytes != acceptedBytes {
+                // B is observable only through an Active Sidecar. Without its
+                // replacement Sidecar the differing bytes are an interrupted A.
+                try rejectUnless(stagedBytes != nil &&
+                    (closed != nil || active!.archivePending == true) &&
+                    (active!.archivePending == true || closed!.archivePending == true || closed!.closedAt != nil))
+                paired = true
+            }
+            if closed != nil, closed?.archivePending != true, paired {
+                // A paired terminal receipt requires exact Closed bytes and the
+                // retained staged witness, not a normalize-and-delete retry.
+                // Active B may be clean or still carry A's pending Marker.
+                try rejectUnless(closedBytes == acceptedBytes && stagedBytes == acceptedBytes)
+                terminal = true
+            }
+        } else {
+            try rejectUnless(closed != nil)
+            if closed!.archivePending == true {
+                let stagingWitness = (stagedBytes ?? closedBytes).map(validDigest)
+                if let digest = closed!.archiveContentSHA256 {
+                    try rejectUnless(digest == stagingWitness)
+                } else {
+                    // Legacy no-Active recovery still owns its exact moved
+                    // Source. Differing-source cases never reach this branch.
+                    try rejectUnless(closedBytes != nil)
+                }
+            } else if let stagedBytes, let digest = closed!.archiveContentSHA256 {
+                // Final Closed Metadata plus its retained exact staged witness
+                // authenticates a no-mutation retry after Active cleanup, including
+                // initially paired recovery. A staged file with stale bytes cannot
+                // be converted into completion or normalize-and-delete B.
+                try rejectUnless(stagedBytes == acceptedBytes && digest == validDigest(stagedBytes))
+                terminal = true
+            } else if accepted != nil {
+                // Only the explicit in-memory checkpoint can finish a fully
+                // settled retry after staging and Active have both been removed.
+                terminal = true
+            }
+        }
+        if !hasClosedSidecar {
+            try rejectUnless(active?.archivePending == true && stagedBytes.map { validDigest($0) } == active?.archiveContentSHA256)
+        }
+        var finalCheckpoint = checkpoint
+        if !hasClosedSidecar { finalCheckpoint.closedAt = now() }
+        return ArchiveRecoveryPlan(
+            checkpoint: finalCheckpoint, acceptedBytes: acceptedBytes,
+            hasClosedSidecar: hasClosedSidecar, hasClosedMarkdown: hasClosedMarkdown,
+            pairedReplacement: paired, terminalNoMutation: terminal)
+    }
+
     private func matchesAcceptedIdentity(_ actual: ScratchMeta, expected: ScratchMeta) -> Bool {
         guard actual.reopeningToken == nil, expected.reopeningToken == nil,
               expected.archivePending != true, expected.closedAt == nil,
+              expected.archiveContentSHA256 == nil,
+              actual.archivePending == true || actual.archiveContentSHA256 == nil,
               actual.archivePending == true || actual.closedAt != nil || actual == expected else { return false }
         var normalized = actual
-        // Archive timing and its pending marker belong to this Store
-        // transition, not to the editor's durable document identity.
-        normalized.archivePending = nil
+        var accepted = expected
+        // Store-owned archive timing, authority and the staged-byte witness are
+        // not the editor's durable document identity.
+        clearArchiveAuthority(&normalized)
+        clearArchiveAuthority(&accepted)
         normalized.closedAt = nil
-        return normalized == expected
+        return normalized == accepted
+    }
+
+    private func clearArchiveAuthority(_ meta: inout ScratchMeta) {
+        meta.archivePending = nil
+        meta.archiveContentSHA256 = nil
+    }
+
+    private func archiveContentDigest(_ bytes: Data) -> String {
+        SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()
     }
 
     private func saveEpoch(for id: UUID) -> Int { saveEpochs[id, default: 0] }
@@ -1414,6 +1502,13 @@ public final class ScratchStore: @unchecked Sendable {
     /// held original and Sidecar, or the receipt for their completed cleanup.
     /// No Closed timestamp, proposed final metadata, or nil token is a witness.
     private func isCommittedFirstReopen(_ current: ScratchMeta, recovery: ReopenRecovery, id: UUID, source: Data) -> Bool {
+        if current.reopeningToken == nil, source.isEmpty,
+           !FileManager.default.fileExists(atPath: sidecarURL(id, in: closedDirectory()).path) {
+            // Once the original Sidecar is gone, a retained empty Active final
+            // is not sufficient provenance. Only the durable cleanup receipt
+            // authenticates it; never substitute a token-bearing empty receipt.
+            guard recovery.closedSidecarCleanupCommitted else { return false }
+        }
         guard let finalBytes = recovery.finalSidecar,
               let final = try? decoder.decode(ScratchMeta.self, from: finalBytes),
               final == current,
@@ -1449,7 +1544,7 @@ public final class ScratchStore: @unchecked Sendable {
         }
         var admitted = recovery.meta
         admitted.reopeningToken = nil
-        admitted.archivePending = nil
+        clearArchiveAuthority(&admitted)
         admitted.closedAt = nil
         var legacyFinal: Data?
         if let current = try? Data(contentsOf: closedSidecar),
@@ -1463,7 +1558,7 @@ public final class ScratchStore: @unchecked Sendable {
             var originalMetadata = original
             originalMetadata.reopeningToken = nil
             originalMetadata.closedAt = nil
-            originalMetadata.archivePending = nil
+            clearArchiveAuthority(&originalMetadata)
             guard originalMetadata == admitted else { throw ScratchStoreError.staleWrite }
         } else if FileManager.default.fileExists(atPath: closedSidecar.path) {
             // HEAD committed the final nil-token Closed Sidecar before its
@@ -1570,7 +1665,15 @@ public final class ScratchStore: @unchecked Sendable {
 
 
     private func isFinalMeta(_ current: ScratchMeta, recovery: ReopenRecovery, id: UUID) -> Bool {
-        guard recovery.activeFinalSidecarCommitted,
+        // After Closed metadata is gone but before its durable cleanup receipt,
+        // a retained empty final is only a staged checkpoint, not authority.
+        if current.reopeningToken == nil, recovery.emptyCheckpoint,
+           !FileManager.default.fileExists(atPath: sidecarURL(id, in: closedDirectory()).path),
+           !recovery.closedSidecarCleanupCommitted {
+            return false
+        }
+        let originalProof = hasOriginalMetadata(recovery: recovery, id: id)
+        guard recovery.activeFinalSidecarCommitted, originalProof,
               let data = recovery.finalSidecar,
               let final = try? decoder.decode(ScratchMeta.self, from: data),
               current.reopeningToken == nil, current == final else { return false }
