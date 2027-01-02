@@ -635,5 +635,44 @@ struct BacktickEditorTests {
             NSRange(location: (original as NSString).length, length: 0),
         ])
     }
+
+    @Test func mixedRawLiteralAndPairVetoKeepsExactSnapshotAndUndo() async throws {
+        let original = "raw `code` and plain "
+        let harness = makeHarness(text: original)
+        defer { harness.teardown() }
+        let textView = try harness.focus()
+        let primary = NSRange(location: 5, length: 4)
+        let extra = NSRange(location: original.utf16.count, length: 0)
+        textView.setSelectedRange(primary, affinity: .upstream, stillSelecting: false)
+        textView.multiExtras = [extra]
+        harness.coordinator.acceptsNativeBacktickForTesting = false
+        let before = textView.multiSelectionSnapshot
+        let registrations = try #require(harness.undoRegistrationCount)
+        #expect(before.selections.map { [$0.range.location, $0.range.length, $0.isPrimary ? 1 : 0] } == [
+            [5, 4, 1], [21, 0, 0],
+        ])
+        #expect(before.affinity == .upstream)
+        #expect(!before.usesNativeRanges)
+
+        try type("`", harness)
+
+        // The EOF pair accepts two ticks; the raw range's literal refuses one.
+        // All decisions precede any mutation, and a veto owns the whole edit.
+        #expect(harness.coordinator.nativeLiteralDelegateCallCount == 3)
+        #expect(textView.string == original)
+        #expect(textView.textStorage?.string == original)
+        #expect(textView.multiSelections.map { [$0.range.location, $0.range.length, $0.isPrimary ? 1 : 0] } == [
+            [5, 4, 1], [21, 0, 0],
+        ])
+        #expect(textView.selectedRange() == primary)
+        #expect(textView.multiExtras == [extra])
+        #expect(textView.selectedRanges.map(\.rangeValue) == [primary])
+        #expect(textView.selectionAffinity == .upstream)
+        #expect(!textView.multiSelectionSnapshot.usesNativeRanges)
+        #expect(harness.undoRegistrationCount == registrations)
+        #expect(textView.undoManager?.canUndo == false)
+        try await harness.waitForBinding { $0.text == original }
+        #expect(harness.model.text == original)
+    }
 }
 #endif

@@ -266,8 +266,12 @@ extension NativeEditorTextView {
         var changed = false
         var applied: [(span: MultiSpan, removed: String)] = []
         let attributes = editorCoordinator?.baseAttributes ?? typingAttributes
-        for span in ordered {
-            guard shouldChangeText(in: span.range, replacementString: span.replacement) else { continue }
+        // Preflight every span before any storage mutation. Evaluate all
+        // decisions eagerly: one refusal declines the whole combined edit.
+        let accepted = ordered.map {
+            shouldChangeText(in: $0.range, replacementString: $0.replacement)
+        }.allSatisfy { $0 }
+        for span in ordered where accepted {
             let old = ns.substring(with: span.range)
             textStorage?.replaceCharacters(in: span.range, with: NSAttributedString(string: span.replacement, attributes: attributes))
             applied.append((span, old))
@@ -275,8 +279,8 @@ extension NativeEditorTextView {
         }
         if changed { didChangeText() }
         // Acceptance, rather than a textual difference, determines the edit.
-        // A veto must not even move the caret; a Source-identical replacement
-        // is still accepted and has its exact selection history.
+        // A refused combined edit must not even move the caret. A
+        // Source-identical accepted replacement still has exact selection history.
         // Only this direct invocation may leave a moved caret's affinity to
         // AppKit. An inverse receives its default false and restores the exact
         // recorded snapshot rather than inheriting the originating flag.
