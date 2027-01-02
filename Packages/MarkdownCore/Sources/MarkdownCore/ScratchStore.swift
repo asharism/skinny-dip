@@ -171,6 +171,8 @@ public final class ScratchStore: @unchecked Sendable {
                         // Its explicitly token-bound reconstruction belongs to
                         // `reopen`, not to an ordinary disk enumeration.
                         if FileManager.default.fileExists(atPath: reopenRecoveryURL(id).path) { continue }
+                        // A replacement still requires the pending-archive
+                        // authentication below; it never manufactures ownerless Source.
                         let modified = try FileManager.default.attributesOfItem(atPath: url.path)[.modificationDate] as? Date
                         meta = ScratchMeta(createdAt: modified ?? now(), updatedAt: modified ?? now(), windowIndex: 0, tabIndex: 0)
                     }
@@ -199,6 +201,12 @@ public final class ScratchStore: @unchecked Sendable {
                         }
                     }
                 }
+                if let pending = readMeta(id: id, in: closedDirectory()),
+                   pending.archivePending == true ||
+                    FileManager.default.fileExists(atPath: pendingArchiveMarkdownURL(id).path) {
+                    guard pendingArchiveMayExposeActive(id: id, accepted: pending, bytes: bytes)
+                    else { continue }
+                }
                 documents.append((id: id, text: text, meta: meta, reopening: reopened))
             }
             // Empty Reopen checkpoints have a Sidecar but no Markdown. Only a
@@ -224,11 +232,13 @@ public final class ScratchStore: @unchecked Sendable {
                       !FileManager.default.fileExists(atPath: markdownURL(id, in: root).path),
                       !FileManager.default.fileExists(atPath: sidecarURL(id, in: root).path),
                       let recovery = try? readRecovery(id),
-                      recovery.activeFinalSidecarCommitted, let expected = recovery.finalSource,
+                      recovery.activeFinalSidecarCommitted, recovery.closedSidecarCleanupCommitted,
+                      let expected = recovery.finalSource,
                       expected.isEmpty, recovery.emptyCheckpoint,
                       let final = recovery.finalSidecar,
                       let committed = try? decoder.decode(ScratchMeta.self, from: final),
                       committed.reopeningToken == nil, isFinalMeta(committed, recovery: recovery, id: id),
+                      hasOriginalMetadata(recovery: recovery, id: id),
                       let token = recovery.meta.reopeningToken else { continue }
                 var meta = committed
                 meta.reopeningToken = token
@@ -371,10 +381,10 @@ public final class ScratchStore: @unchecked Sendable {
                         return ("", current)
                     }
                     guard current == recovery.meta, !recovery.emptyCheckpoint,
-                          FileManager.default.fileExists(atPath: source.path),
                           let original = recovery.originalSource,
-                          (try? Data(contentsOf: source)) == original,
-                          hasOriginalMetadata(recovery: recovery, id: id)
+                          hasOriginalMetadata(recovery: recovery, id: id),
+                          ((try? Data(contentsOf: source)) == original ||
+                            (try? Data(contentsOf: closedSidecar)) == recovery.previousSidecar)
                     else { throw ScratchStoreError.staleWrite }
                     try atomicWrite(original, to: activeMarkdown)
                     return (String(decoding: original, as: UTF8.self), current)
@@ -420,7 +430,7 @@ public final class ScratchStore: @unchecked Sendable {
                     } else if FileManager.default.fileExists(atPath: closedSidecar.path) {
                         throw ScratchStoreError.staleWrite
                     }
-                    guard let original = sourceURLForRecovery(id: id, recovery: recovery),
+                    guard let original = try sourceURLForRecovery(id: id, recovery: recovery),
                           let bytes = try? Data(contentsOf: original), bytes == recovery.originalSource
                     else { throw ScratchStoreError.staleWrite }
                     restored = bytes
@@ -493,9 +503,8 @@ public final class ScratchStore: @unchecked Sendable {
             let recovery = ReopenRecovery(previousSidecar: previousSidecar, meta: meta, source: bytes)
             try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
             try atomicWrite(try encoder.encode(recovery), to: reopenRecoveryURL(id))
-            if FileManager.default.fileExists(atPath: activeMarkdown.path) {
-                try atomicWrite(try encoder.encode(meta), to: closedSidecar)
-            }
+            // Keep Closed's original metadata until finishReopen authenticates
+            // and commits the exact original. Only the Active checkpoint advances.
             try atomicWrite(try encoder.encode(meta), to: activeSidecar)
             try atomicWrite(Data(text.utf8), to: activeMarkdown)
             return (text, meta)
@@ -552,7 +561,7 @@ public final class ScratchStore: @unchecked Sendable {
                     try atomicWrite(final, to: activeSidecar)
                 } else if let final = recovery.finalSidecar,
                    let finalSource = recovery.finalSource,
-                   sourceURLForRecovery(id: id, recovery: recovery) != nil,
+                   try sourceURLForRecovery(id: id, recovery: recovery) != nil,
                    hasSource(recovery: recovery, id: id) {
                     var expected = committedMeta
                     expected.reopeningToken = nil
@@ -565,7 +574,7 @@ public final class ScratchStore: @unchecked Sendable {
                     // reconstructs the source owned by the original token.
                     guard committedMeta == recovery.meta,
                           !FileManager.default.fileExists(atPath: activeMarkdown.path),
-                          let original = sourceURLForRecovery(id: id, recovery: recovery),
+                          let original = try sourceURLForRecovery(id: id, recovery: recovery),
                           let bytes = try? Data(contentsOf: original),
                           let originalText = String(data: bytes, encoding: .utf8),
                           Data(text.utf8) == bytes else {
@@ -621,15 +630,20 @@ public final class ScratchStore: @unchecked Sendable {
                     throw ScratchStoreError.staleWrite
                 }
             } else {
-                guard let original = originalMarkdownURL(id: id, recovery: recovery) else {
+                let original = originalMarkdownURL(id: id, recovery: recovery)
+                guard original != nil || recoverableJournalSource(recovery: recovery, id: id) != nil else {
                     throw ScratchStoreError.staleWrite
                 }
-                if original == markdownURL(id, in: closed) {
+                if let original, original == markdownURL(id, in: closed) {
                     if let held {
                         guard held == recovery.originalSource else { throw ScratchStoreError.staleWrite }
                     } else {
                         try move(original, committedMarkdown)
                     }
+                } else if original == nil, let trusted = recoverableJournalSource(recovery: recovery, id: id) {
+                    // The exact original Sidecar and token authenticate the
+                    // original copy already recorded by this journal.
+                    try atomicWrite(trusted, to: committedMarkdown)
                 } else {
                     guard held == recovery.originalSource else { throw ScratchStoreError.staleWrite }
                 }
@@ -868,8 +882,6 @@ public final class ScratchStore: @unchecked Sendable {
             // authenticates it; replacing it would write a final without closedAt.
         }
         let acceptedBytes: Data
-        let activeWasReplacedByEmpty = FileManager.default.fileExists(atPath: staged.path) &&
-            (try? Data(contentsOf: activeMarkdown)) == Data()
         let committedMarkdown = markdownURL(id, in: closed)
         if FileManager.default.fileExists(atPath: staged.path) {
             acceptedBytes = try Data(contentsOf: staged)
@@ -883,16 +895,45 @@ public final class ScratchStore: @unchecked Sendable {
             acceptedBytes = try Data(contentsOf: committedMarkdown)
         }
         if let accepted {
-            if acceptedBytes != Data(accepted.text.utf8) || !matchesAcceptedIdentity(checkpoint, expected: accepted.meta) {
-                throw ScratchStoreError.staleWrite
-            }
+            guard acceptedBytes == Data(accepted.text.utf8),
+                  matchesAcceptedIdentity(checkpoint, expected: accepted.meta)
+            else { throw ScratchStoreError.staleWrite }
         }
-        if FileManager.default.fileExists(atPath: activeMarkdown.path), !activeWasReplacedByEmpty,
+        if let accepted,
+           FileManager.default.fileExists(atPath: activeSidecar.path),
+           FileManager.default.fileExists(atPath: activeMarkdown.path),
+           FileManager.default.fileExists(atPath: staged.path),
+           try Data(contentsOf: activeMarkdown) != acceptedBytes {
+            // The admitted A close may finish, but this paired replacement is
+            // not A. Preserve both Active files and the archive witness exactly;
+            // its pending metadata must not promote its bytes as A on restore.
+            var current = try requireMeta(id: id, in: root)
+            var original = checkpoint
+            original.archivePending = nil
+            original.closedAt = nil
+            current.archivePending = nil
+            current.closedAt = nil
+            guard current == original,
+                  matchesAcceptedIdentity(checkpoint, expected: accepted.meta)
+            else { throw ScratchStoreError.staleWrite }
+            if FileManager.default.fileExists(atPath: closedMarkdown.path) {
+                guard (try? Data(contentsOf: closedMarkdown)) == acceptedBytes
+                else { throw ScratchStoreError.staleWrite }
+            } else {
+                // Keep the accepted witness for an idempotent retry of this
+                // paired replacement; it is never the replacement's Source.
+                try atomicWrite(acceptedBytes, to: closedMarkdown)
+            }
+            checkpoint.archivePending = nil
+            try atomicWrite(try encoder.encode(checkpoint), to: closedSidecar)
+            return
+        }
+        if FileManager.default.fileExists(atPath: activeMarkdown.path),
            FileManager.default.fileExists(atPath: staged.path),
            (try? Data(contentsOf: activeMarkdown)) != (try? Data(contentsOf: staged)) {
             throw ScratchStoreError.staleWrite
         }
-        if FileManager.default.fileExists(atPath: activeMarkdown.path), !activeWasReplacedByEmpty,
+        if FileManager.default.fileExists(atPath: activeMarkdown.path),
            FileManager.default.fileExists(atPath: committedMarkdown.path),
            (try? Data(contentsOf: activeMarkdown)) != (try? Data(contentsOf: committedMarkdown)) {
             throw ScratchStoreError.staleWrite
@@ -911,11 +952,17 @@ public final class ScratchStore: @unchecked Sendable {
                 current.archivePending = nil
                 current.closedAt = nil
             }
-            guard current == original else { throw ScratchStoreError.staleWrite }
-            if FileManager.default.fileExists(atPath: activeMarkdown.path), !activeWasReplacedByEmpty {
-                guard try Data(contentsOf: activeMarkdown) == acceptedBytes else {
-                    throw ScratchStoreError.staleWrite
-                }
+            if current != original {
+                guard matchesAcceptedIdentity(current, expected: accepted?.meta ?? checkpoint),
+                      FileManager.default.fileExists(atPath: activeMarkdown.path),
+                      FileManager.default.fileExists(atPath: pendingArchiveMarkdownURL(id).path)
+                else { throw ScratchStoreError.staleWrite }
+            }
+            if FileManager.default.fileExists(atPath: activeMarkdown.path),
+               (try? Data(contentsOf: activeMarkdown)) != acceptedBytes {
+                // The exact accepted-identity recovery above handles a paired
+                // replacement before these same-source archival guards.
+                throw ScratchStoreError.staleWrite
             }
         } else if FileManager.default.fileExists(atPath: activeMarkdown.path) {
             // Only committed Closed Source may retire its redundant Active
@@ -935,7 +982,7 @@ public final class ScratchStore: @unchecked Sendable {
         } else {
             // Staged bytes still owned by the accepted transaction can complete
             // the move even if a previous retry already removed Active Markdown.
-            let source = (FileManager.default.fileExists(atPath: activeMarkdown.path) && !activeWasReplacedByEmpty) ? activeMarkdown : staged
+            let source = FileManager.default.fileExists(atPath: activeMarkdown.path) ? activeMarkdown : staged
             try move(source, closedMarkdown)
         }
         checkpoint.archivePending = nil
@@ -943,10 +990,27 @@ public final class ScratchStore: @unchecked Sendable {
         // has committed, making every individual retry idempotent.
         try atomicWrite(try encoder.encode(checkpoint), to: closedSidecar)
         try cleanupItem(at: activeSidecar)
-        if FileManager.default.fileExists(atPath: activeMarkdown.path), !activeWasReplacedByEmpty {
+        if FileManager.default.fileExists(atPath: activeMarkdown.path) {
             try cleanupItem(at: activeMarkdown)
         }
         try cleanupItem(at: staged)
+    }
+
+    private func pendingArchiveMayExposeActive(id: UUID, accepted: ScratchMeta, bytes: Data) -> Bool {
+        let archived = (try? Data(contentsOf: markdownURL(id, in: closedDirectory()))) ??
+            (try? Data(contentsOf: pendingArchiveMarkdownURL(id)))
+        if bytes == archived { return true }
+        guard let stored = readMeta(id: id, in: root),
+              FileManager.default.fileExists(atPath: sidecarURL(id, in: root).path) else {
+            return !bytes.isEmpty
+        }
+        var current = stored
+        current.archivePending = nil
+        current.closedAt = nil
+        var original = accepted
+        original.archivePending = nil
+        original.closedAt = nil
+        return current != original && stored.archivePending != true
     }
 
     private func contentsOfDirectoryNames(at url: URL) throws -> [String] {
@@ -1431,6 +1495,18 @@ public final class ScratchStore: @unchecked Sendable {
         try atomicWrite(try encoder.encode(recovery), to: reopenRecoveryURL(id))
     }
 
+    private func recoverableJournalSource(recovery: ReopenRecovery, id: UUID) -> Data? {
+        guard let previous = recovery.previousSidecar,
+              (try? Data(contentsOf: sidecarURL(id, in: closedDirectory()))) == previous,
+              recovery.meta.reopeningToken != nil,
+              (try? requireMeta(id: id, in: root)) == recovery.meta,
+              let original = recovery.originalSource,
+              !FileManager.default.fileExists(atPath: markdownURL(id, in: root).path) ||
+                (try? Data(contentsOf: markdownURL(id, in: root))) == original
+        else { return nil }
+        return original
+    }
+
     private func originalMarkdownURL(id: UUID, recovery: ReopenRecovery) -> URL? {
         guard let original = recovery.originalSource else { return nil }
         for url in [markdownURL(id, in: closedDirectory()), committedMarkdownURL(id)] {
@@ -1448,14 +1524,16 @@ public final class ScratchStore: @unchecked Sendable {
         if FileManager.default.fileExists(atPath: sidecar.path) {
             if let previous = recovery.previousSidecar,
                (try? Data(contentsOf: sidecar)) == previous {
-                return originalMarkdownURL(id: id, recovery: recovery) != nil
+                return originalMarkdownURL(id: id, recovery: recovery) != nil ||
+                    recoverableJournalSource(recovery: recovery, id: id) != nil
             }
             // HEAD's authenticated final Sidecar can precede its Markdown move.
             // bindLegacyOriginal records this exact durable receipt only once
             // it agrees with the journal's original identity and intact Source.
             if let final = recovery.finalSidecar,
                (try? Data(contentsOf: sidecar)) == final {
-                return originalMarkdownURL(id: id, recovery: recovery) != nil
+                return originalMarkdownURL(id: id, recovery: recovery) != nil ||
+                    recoverableJournalSource(recovery: recovery, id: id) != nil
             }
             return false
         }
@@ -1477,9 +1555,17 @@ public final class ScratchStore: @unchecked Sendable {
             originalMarkdownURL(id: id, recovery: recovery) != nil
     }
 
-    private func sourceURLForRecovery(id: UUID, recovery: ReopenRecovery) -> URL? {
+    private func sourceURLForRecovery(id: UUID, recovery: ReopenRecovery) throws -> URL? {
         guard hasOriginalMetadata(recovery: recovery, id: id) else { return nil }
-        return originalMarkdownURL(id: id, recovery: recovery)
+        if let original = originalMarkdownURL(id: id, recovery: recovery) { return original }
+        guard let original = recoverableJournalSource(recovery: recovery, id: id) else { return nil }
+        let held = committedMarkdownURL(id)
+        if FileManager.default.fileExists(atPath: held.path) {
+            guard (try? Data(contentsOf: held)) == original else { return nil }
+        } else {
+            try atomicWrite(original, to: held)
+        }
+        return held
     }
 
 
