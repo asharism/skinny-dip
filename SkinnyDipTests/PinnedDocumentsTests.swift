@@ -173,7 +173,13 @@ struct PinnedDocumentsTests {
         // automatic selection to undo. This direct check makes no UI-pass claim.
         let originalResponder = hostWindow.firstResponder
         group.selectedWindow = tabWindow
-        PinnedDocuments.restorePinFailureFocus(on: tabWindow, selected: hostWindow, responder: originalResponder)
+        PinnedDocuments.restorePinFailureFocus(
+            on: tabWindow,
+            selected: hostWindow,
+            group: group,
+            sheet: nil,
+            responder: originalResponder
+        )
         #expect(group.selectedWindow === tabWindow)
     }
 
@@ -279,10 +285,14 @@ struct PinnedDocumentsTests {
                 // File's ShellCommands action calls toggleFront; TabStrip's menu
                 // invokes this shared handler with the shell-attached model.
                 // Menu-item wiring itself is outside this handler-level test.
-                @MainActor func invokePinTab(expectedSheet: NSWindow?, expectedFocus: NSResponder? = nil) async throws {
+                @MainActor func invokePinTab(
+                    expectedSheet: NSWindow?,
+                    expectedFocus: NSResponder? = nil,
+                    expectedOrder: [ObjectIdentifier]
+                ) async throws {
                     let requiredFocus = expectedFocus ?? focusBefore
                     try #require(store.urls == pinsBefore, "the failed-Pin store changed before the next invocation")
-                    try #require(group.windows.map(ObjectIdentifier.init) == orderBefore,
+                    try #require(group.windows.map(ObjectIdentifier.init) == expectedOrder,
                                  "the Tab order changed before the next invocation")
                     try #require(document.fileURL == urlBefore, "the target document moved before the next invocation")
                     try #require(await Self.until {
@@ -311,7 +321,8 @@ struct PinnedDocumentsTests {
                 }
 
                 bookmarks.error = cause
-                try await invokePinTab(expectedSheet: nil)
+                let completionGeneration = PinnedDocuments.shared.pinFailureFocusCompletionCount
+                try await invokePinTab(expectedSheet: nil, expectedOrder: orderBefore)
 
                 try #require(await Self.until {
                     guard let sheet = window.attachedSheet else { return false }
@@ -336,7 +347,7 @@ struct PinnedDocumentsTests {
                 // AppKit queues noncritical sheets; it cannot be allowed to repeat
                 // the bookmark attempt or queue a second alert behind the first.
                 if !background { try #require(DocumentTabs.frontDocumentTab() === window) }
-                try await invokePinTab(expectedSheet: sheet)
+                try await invokePinTab(expectedSheet: sheet, expectedOrder: orderBefore)
                 #expect(bookmarks.requests.count == attempts)
                 #expect(window.attachedSheet === sheet)
                 #expect(window.sheets == [sheet])
@@ -352,6 +363,7 @@ struct PinnedDocumentsTests {
                     window.attachedSheet == nil && !sheet.isVisible
                         && sheet.sheetParent == nil && window.sheets.isEmpty
                 }, "Pin Tab's real alert control did not finish dismissing its sheet")
+                try await Self.afterDeferredPinFailureCompletion(on: window, after: completionGeneration)
                 #expect(window.sheets.isEmpty)
                 try #require(await Self.until {
                     NSApp.keyWindow === selected && selected.firstResponder === focusBefore
@@ -361,7 +373,7 @@ struct PinnedDocumentsTests {
                 // Only the injected bookmark failure changes. The same production
                 // command performs the persisted retry after the sheet is entirely gone.
                 bookmarks.error = nil
-                try await invokePinTab(expectedSheet: nil)
+                try await invokePinTab(expectedSheet: nil, expectedOrder: orderBefore)
                 #expect(bookmarks.requests.count == attempts + 1)
                 try #require(store.urls == pinsBefore + [url], "the persisted retry must succeed before further Pin commands")
                 #expect(store.isPinned(url))
@@ -386,7 +398,12 @@ struct PinnedDocumentsTests {
                     let focusForDeliberateSelection = try await activateAndFocus(selected)
                     try await refreshForeground(selected)
                     bookmarks.error = cause
-                    try await invokePinTab(expectedSheet: nil, expectedFocus: focusForDeliberateSelection)
+                    let intentionalCompletionGeneration = PinnedDocuments.shared.pinFailureFocusCompletionCount
+                    try await invokePinTab(
+                        expectedSheet: nil,
+                        expectedFocus: focusForDeliberateSelection,
+                        expectedOrder: expectedOrder
+                    )
                     try #require(await Self.until {
                         guard let sheet = window.attachedSheet else { return false }
                         return sheet.isVisible && sheet.sheetParent === window
@@ -401,7 +418,11 @@ struct PinnedDocumentsTests {
                     // its now-stale responder over this deliberate choice.
                     group.selectedWindow = window
                     window.makeKeyAndOrderFront(nil)
+                    let intentionalFocus: NativeEditorTextView = try #require(firstHostedView(in: window))
+                    _ = window.makeFirstResponder(intentionalFocus)
                     try #require(group.selectedWindow === window)
+                    try #require(window.firstResponder === intentionalFocus,
+                                 "the deliberate target's editor could not take focus")
                     #expect(window.attachedSheet === intentionalSheet)
                     let intentionalOK: NSButton = try #require(firstHostedView(in: intentionalSheet))
                     try #require(intentionalOK.isEnabled, "the intentional alert's OK control was not enabled")
@@ -410,10 +431,14 @@ struct PinnedDocumentsTests {
                         window.attachedSheet == nil && !intentionalSheet.isVisible
                             && intentionalSheet.sheetParent == nil && window.sheets.isEmpty
                     }, "the deliberately selected Pin alert did not finish dismissing")
-                    // Match the presenter's deferred completion, then prove neither
-                    // that work nor AppKit's final placement restores stale selection.
-                    await Self.afterDeferredPinFailureCompletion()
+                    try await Self.afterDeferredPinFailureCompletion(
+                        on: window,
+                        after: intentionalCompletionGeneration
+                    )
                     try #require(group.selectedWindow === window, "Pin alert completion undid the deliberate Tab selection")
+                    #expect(await Self.until {
+                        NSApp.keyWindow === window && window.firstResponder === intentionalFocus
+                    }, "Pin alert completion restored a stale key window or responder")
                     #expect(store.urls == pinsBefore)
                     #expect(group.windows.map(ObjectIdentifier.init) == expectedOrder)
                     #expect(document.fileURL == urlBefore)
@@ -491,12 +516,13 @@ struct PinnedDocumentsTests {
         return window.contentView.map(find)?.filter { !$0.isEmpty } ?? []
     }
 
-    /// A marker queued after the sheet has detached runs after the presenter's
-    /// already-enqueued main-queue completion check.
-    private static func afterDeferredPinFailureCompletion() async {
-        await withCheckedContinuation { continuation in
-            DispatchQueue.main.async { continuation.resume() }
-        }
+    /// Sheet detachment does not prove its completion has run. Observe the actual
+    /// deferred focus check for this exact alert before testing focus or retrying.
+    private static func afterDeferredPinFailureCompletion(on window: NSWindow, after generation: Int) async throws {
+        try #require(await until {
+            PinnedDocuments.shared.pinFailureFocusCompletionCount > generation
+                && PinnedDocuments.shared.pinFailureFocusCompletionWindow == ObjectIdentifier(window)
+        }, "Pin Tab's deferred focus completion did not execute on its alert target")
     }
 
     /// All UI waits are bounded and return a failure instead of passing on timeout.
