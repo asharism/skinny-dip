@@ -45,11 +45,21 @@ final class PinnedDocuments: ObservableObject {
     /// Tests swap in a store with its own defaults, so they never touch the
     /// app's real pins.
     var store: PinStore
+    /// Tests replace the Window's sheet presenter so failure needs no AppKit dialog.
+    var pinErrorPresenter: @MainActor (Error, NSWindow) -> Void = PinnedDocuments.presentPinFailure(_:on:)
     /// The front Tab, for File ▸ Pin Tab. Commands don't re-read the key window
     /// by themselves, so this publishes when it changes. `WindowTabModel.refresh`
     /// (key window, Tab, and document changes) asks for it.
     @Published private(set) var front = FrontTab()
     private var frontPending = false
+    #if DEBUG
+    /// Native tests distinguish a completed refresh from an unchanged published value.
+    private(set) var frontRefreshCount = 0
+    private(set) var refreshedFrontWindow: ObjectIdentifier?
+    /// Observes completion work actually executing, even if focus no longer qualifies.
+    private(set) var pinFailureFocusCompletionCount = 0
+    private(set) var pinFailureFocusCompletionWindow: ObjectIdentifier?
+    #endif
 
     private init() {
         store = PinStore(defaults: .standard, bookmarks: SecurityScopedBookmarks())
@@ -80,13 +90,17 @@ final class PinnedDocuments: ObservableObject {
     /// at the left of its strip; an unpinned one to just after them.
     func toggle(_ window: NSWindow) {
         guard let url = fileURL(of: window) else { return }
+        // A repeated Pin Tab command cannot dismiss or bypass its error sheet.
+        guard window.attachedSheet == nil else { return }
         if store.isPinned(url) {
             store.unpin(url)
         } else {
             do {
                 try store.pin(url)
             } catch {
-                NSSound.beep()
+                // A failed new pin has not changed the store or Tab strip. The
+                // sheet's dismissal path likewise performs no mutation.
+                pinErrorPresenter(error, window)
                 return
             }
         }
@@ -100,6 +114,109 @@ final class PinnedDocuments: ObservableObject {
     func toggleFront() {
         guard let window = DocumentTabs.frontDocumentTab() else { return }
         toggle(window)
+    }
+
+    static func pinFailure(_ error: Error) -> NSError {
+        let source = error as NSError
+        var userInfo = source.userInfo
+        let description = source.localizedDescription
+        let bareDescription = NSError(domain: source.domain, code: source.code).localizedDescription
+        // Foundation domains can supply useful text outside userInfo. Replace
+        // only NSError's generic "domain error code" fallback, not that text.
+        let isGeneric = description == bareDescription
+            && description.contains(String(source.code))
+        if description.isEmpty || isGeneric {
+            userInfo[NSLocalizedDescriptionKey] = NSLocalizedString(
+                "Couldn’t Pin Tab",
+                comment: "Pin Tab failure alert title when the bookmark error has no description"
+            )
+        } else {
+            userInfo[NSLocalizedDescriptionKey] = description
+        }
+        userInfo[NSLocalizedRecoverySuggestionErrorKey] = NSLocalizedString(
+            "Choose Pin Tab again to retry.",
+            comment: "Pin Tab failure alert recovery suggestion"
+        )
+        return NSError(domain: source.domain, code: source.code, userInfo: userInfo)
+    }
+
+    private static func presentPinFailure(_ error: Error, on window: NSWindow) {
+        let failure = pinFailure(error)
+        // AppKit can select a background target's Tab when it begins a sheet.
+        // Undo that synchronous selection before another user action can run.
+        let group = window.tabGroup
+        let selected = group?.selectedWindow ?? window
+        let responder = selected.firstResponder
+        let alert = NSAlert(error: failure)
+        let alertWindow = alert.window
+        alert.beginSheetModal(for: window) {
+            [weak window, weak selected, weak group, weak responder, weak alertWindow] _ in
+            // AppKit can finish key-window placement after this completion returns.
+            // Re-check user intent at that boundary, never reselecting a Tab here.
+            DispatchQueue.main.async { [window, selected, group, responder, alertWindow] in
+                guard let window, let selected, let group else { return }
+                restorePinFailureFocus(
+                    on: window,
+                    selected: selected,
+                    group: group,
+                    sheet: alertWindow,
+                    responder: responder
+                )
+                #if DEBUG
+                PinnedDocuments.shared.pinFailureFocusCompletionCount += 1
+                PinnedDocuments.shared.pinFailureFocusCompletionWindow = ObjectIdentifier(window)
+                #endif
+            }
+        }
+        if let group,
+           selected !== window, group.selectedWindow === window,
+           group.windows.contains(where: { $0 === selected }) {
+            group.selectedWindow = selected
+        }
+        let announcement = [failure.localizedDescription, failure.localizedRecoverySuggestion]
+            .compactMap { $0 }
+            .joined(separator: " ")
+        NSAccessibility.post(
+            element: NSApp as Any,
+            notification: .announcementRequested,
+            userInfo: [
+                .announcement: announcement,
+                .priority: NSAccessibilityPriorityLevel.high.rawValue,
+            ]
+        )
+    }
+
+    /// Dismissal restores focus only, not selection: a later target-Tab choice
+    /// to reach this sheet is intentional and must not be undone. Never activate
+    /// another app, restore into a different group, or steal another Window's key
+    /// status. Validate the live responder before changing key-window placement.
+    static func restorePinFailureFocus(
+        on window: NSWindow,
+        selected: NSWindow,
+        group originalGroup: NSWindowTabGroup,
+        sheet alertWindow: NSWindow?,
+        responder: NSResponder?
+    ) {
+        guard NSApp.isActive,
+              window.tabGroup === originalGroup,
+              selected.tabGroup === originalGroup,
+              originalGroup.selectedWindow === selected,
+              originalGroup.windows.contains(where: { $0 === selected }),
+              selected.firstResponder === responder,
+              responder?.acceptsFirstResponder == true,
+              let view = responder as? NSView,
+              let content = selected.contentView,
+              view.window === selected,
+              view.isDescendant(of: content) else { return }
+        // Only the alert's own dismissal transition may restore key placement.
+        // An unrelated key Window is a later user choice that must remain intact.
+        let key = NSApp.keyWindow
+        guard key == nil || key === selected || key === window || key === alertWindow else { return }
+        if key !== selected {
+            selected.makeKeyAndOrderFront(nil)
+        }
+        guard NSApp.keyWindow === selected else { return }
+        selected.makeFirstResponder(view)
     }
 
     /// A Tab is closing; its document is still attached. Quit closes every
@@ -230,6 +347,10 @@ final class PinnedDocuments: ObservableObject {
                 isPinned: window.map(isPinned) ?? false
             )
             if next != front { front = next }
+            #if DEBUG
+            frontRefreshCount += 1
+            refreshedFrontWindow = window.map(ObjectIdentifier.init)
+            #endif
         }
     }
 }
