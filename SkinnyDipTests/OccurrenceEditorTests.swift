@@ -383,7 +383,8 @@ struct OccurrenceEditorTests {
         )
         defer { harness.teardown() }
         let editor = try harness.focus()
-        editor.setSelectedRange(NSRange(location: 0, length: 0))
+        // Acquire the literal substring cat, not the containing word catcat.
+        editor.setSelectedRange(NSRange(location: 0, length: 3))
         harness.press("l", [.command, .shift], keyCode: 37)
         #expect(editor.occurrenceAdded.map { [$0.location, $0.length] }
             == [[0, 3], [3, 3], [11, 3], [19, 3], [29, 3]])
