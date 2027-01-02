@@ -937,7 +937,12 @@ struct OccurrenceEditorTests {
         )
 
         let assertNativePredecessor = {
-            #expect(textView.selectedRange() == cat8)
+            // AppKit owns the physical document-first primary. The validated
+            // semantic primary remains cat8, with the original flags intact.
+            #expect(textView.selectedRange() == cat0)
+            #expect(textView.validatedOccurrenceLogicalPrimary(
+                ranges: textView.selectedRanges.map(\.rangeValue)
+            ) == cat8)
             #expect(textView.selectedRanges.map(\.rangeValue) == [cat0, cat8])
             #expect(textView.multiSanitizedSelections.map { [$0.range.location, $0.range.length, $0.isPrimary ? 1 : 0] } == [
                 [0, 3, 0], [8, 3, 1],

@@ -15,12 +15,63 @@ extension NativeEditorTextView {
     override func keyDown(with event: NSEvent) {
         let outer = isTypingFromKeyboard
         isTypingFromKeyboard = true
-        defer { isTypingFromKeyboard = outer }
+        let wasHandlingKeyDown = isHandlingKeyDown
+        isHandlingKeyDown = true
+        defer {
+            isHandlingKeyDown = wasHandlingKeyDown
+            isTypingFromKeyboard = outer
+        }
+        // Only the real ordinary Backtick event is eligible. Editing modifiers
+        // are not ignored: their existing native input paths stay untouched.
+        if event.type == .keyDown,
+           event.characters == "`", event.charactersIgnoringModifiers == "`",
+           event.modifierFlags.intersection([.command, .shift, .option, .control]).isEmpty,
+           hasMarkedText(), !isWritingToolsActive {
+            let previous = markedKeyboardBacktickEvent
+            let previousFrame = pendingMarkedBacktick
+            defer {
+                pendingMarkedBacktick = previousFrame
+                markedKeyboardBacktickEvent = previous
+            }
+            guard let accepted = performMarkedKeyboardBacktickIfApplicable({
+                MarkdownEditing.typeBacktick(in: $0)
+            }) else {
+                // Admission declines before Core or this wrapper can mutate
+                // Source. Only this event resumes, through AppKit exactly once.
+                pendingMarkedBacktick = nil
+                markedKeyboardBacktickEvent = .declined
+                super.keyDown(with: event)
+                return
+            }
+            pendingMarkedBacktick = accepted
+            markedKeyboardBacktickEvent = .pending
+            // AppKit receives no accepted event: only insertText/doCommand
+            // consumes this one retained edit, without reevaluating Core.
+            return
+        }
         super.keyDown(with: event)
     }
 
     override func insertText(_ string: Any, replacementRange: NSRange) {
         let typed = (string as? String) ?? (string as? NSAttributedString)?.string
+        if isTypingFromKeyboard, typed == "`" {
+            switch markedKeyboardBacktickEvent {
+            case .owned:
+                // The native commit has returned; a re-entrant composition
+                // callback must not create another edit.
+                return
+            case .declined:
+                super.insertText(string, replacementRange: replacementRange)
+                return
+            case .pending:
+                guard let accepted = pendingMarkedBacktick else { return }
+                markedKeyboardBacktickEvent = .owned
+                applyBacktick(accepted.edit, acceptedMarkedBacktick: accepted)
+                return
+            case nil:
+                break
+            }
+        }
         if isTypingFromKeyboard, typed == "`",
            replacementRange.location == NSNotFound || replacementRange == selectedRange(),
            performKeyboardBacktick({ MarkdownEditing.typeBacktick(in: $0) }) {
@@ -59,6 +110,22 @@ extension NativeEditorTextView {
         super.insertText(string, replacementRange: replacementRange)
     }
 
+    override func doCommand(by selector: Selector) {
+        if selector == #selector(insertText(_:)), markedKeyboardBacktickEvent != nil {
+            guard markedKeyboardBacktickEvent != .declined,
+                  let accepted = pendingMarkedBacktick
+            else {
+                super.doCommand(by: selector)
+                return
+            }
+            guard markedKeyboardBacktickEvent == .pending else { return }
+            markedKeyboardBacktickEvent = .owned
+            applyBacktick(accepted.edit, acceptedMarkedBacktick: accepted)
+            return
+        }
+        super.doCommand(by: selector)
+    }
+
     private func insertLiteralBacktick(replacementRange: NSRange) {
         let before = multiSelectionSnapshot
         let range = replacementRange.location == NSNotFound ? selectedRange() : replacementRange
@@ -91,5 +158,5 @@ enum WrapCommands {
 }
 
 /// Set while a key press is being interpreted (one editor has focus at a time).
-@MainActor private var isTypingFromKeyboard = false
+@MainActor var isTypingFromKeyboard = false
 #endif

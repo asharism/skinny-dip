@@ -69,26 +69,76 @@ extension NativeEditorTextView {
         return true
     }
 
-    /// An ordinary Backtick key may arrive while AppKit still has a marked
-    /// primary and a semantic co-selection. Decide against every selection in
-    /// the unchanged Source first. Only an accepted edit commits the preedit;
-    /// restoring its exact snapshot keeps the primary, affinity and range
-    /// representation before the existing owner applies one inverse.
-    /// A lone marked primary still falls through to AppKit, as do all generic
-    /// marked-text commands and an active Writing Tools session.
+    /// Runs one contextual command without entering the marked-text route.
+    /// Marked primary-plus-extras handling belongs only to the ordinary real
+    /// keyDown above; a lone marked primary still falls through to AppKit.
     func performKeyboardBacktick(_ command: (EditorState) -> TextEdit?) -> Bool {
-        guard hasMarkedText(), multiSelections.count > 1 else { return performBacktick(command) }
-        guard !isWritingToolsActive else { return false }
+        // An owned composition may end synchronously; it must not be handled
+        // again through the unmarked contextual Backtick route for this event.
+        guard markedKeyboardBacktickEvent != .owned else { return true }
+        return performBacktick(command)
+    }
+
+    struct AcceptedMarkedBacktick {
+        let edit: TextEdit
+        let source: String
+        let snapshot: MultiSelectionSnapshot
+        let markedRange: NSRange
+        let storage: ObjectIdentifier
+        let coordinator: ObjectIdentifier
+        /// Selection destinations of actual Core closer skips, in post-edit
+        /// coordinates. They carry no text edit or delegate ownership.
+        let markerDestinations: Set<NSRange>
+        let markerOnly: Bool
+    }
+
+    /// KeyDown admits only a marked primary plus the custom extras it retains.
+    /// Occurrence/composition overlap remains AppKit-owned. A nil Core result
+    /// returns false and the same event is immediately forwarded to AppKit.
+    func performMarkedKeyboardBacktickIfApplicable(_ command: (EditorState) -> TextEdit?) -> AcceptedMarkedBacktick? {
+        guard isHandlingKeyDown, isTypingFromKeyboard,
+              hasMarkedText(), !isWritingToolsActive,
+              selectedRanges.count == 1, !multiExtras.isEmpty, !multiApplying,
+              occurrenceTerm == nil, occurrenceAdded.isEmpty, occurrenceSearchCursor == nil
+        else { return nil }
+        let marked = markedRange()
+        let primary = selectedRange()
+        guard marked.location != NSNotFound, marked.length > 0,
+              marked.location <= primary.location,
+              NSMaxRange(primary) <= NSMaxRange(marked)
+        else { return nil }
         let snapshot = multiSelectionSnapshot
-        guard let edit = backtickEdit(command, snapshot: snapshot) else { return false }
-        let source = string
-        unmarkText()
-        multiRestoreSelections(snapshot)
-        // unmarkText only ends marking. Do not apply Source-relative offsets
-        // if AppKit ever changed the text while committing the composition.
-        guard string == source else { return false }
-        applyBacktick(edit)
-        return true
+        let end = (string as NSString).length
+        guard snapshot.affinity == selectionAffinity,
+              snapshot.selections.count == multiExtras.count + 1,
+              snapshot.selections.filter(\.isPrimary).count == 1,
+              snapshot.selections.map(\.range) == multiClampedSelections(snapshot.selections).map(\.range),
+              let storage = textStorage, let coordinator = editorCoordinator,
+              coordinator.textView === self,
+              multiExtras.allSatisfy({
+                  $0.location >= 0 && NSMaxRange($0) <= end &&
+                      (NSMaxRange($0) <= marked.location || NSMaxRange(marked) <= $0.location)
+              }),
+              let edit = backtickEdit(command, snapshot: snapshot),
+              !edit.spans.isEmpty, !edit.selections.isEmpty
+        else { return nil }
+        let markerDestinations = markedBacktickDestinations(edit)
+        return AcceptedMarkedBacktick(
+            edit: edit, source: string, snapshot: snapshot, markedRange: marked,
+            storage: ObjectIdentifier(storage), coordinator: ObjectIdentifier(coordinator),
+            markerDestinations: markerDestinations,
+            markerOnly: edit.spans.allSatisfy { $0.range.isEmpty && $0.replacement.isEmpty }
+        )
+    }
+
+    private func markedBacktickDestinations(_ edit: TextEdit) -> Set<NSRange> {
+        Set(edit.spans.filter { $0.range.isEmpty && $0.replacement.isEmpty }.compactMap { span in
+            // The MarkdownCore skip's destination is exactly one UTF-16 unit
+            // beyond its span. Other Core edits have nonempty replacements.
+            edit.selections.first { $0.lowerBound == span.range.lowerBound + 1 }.map {
+                NSRange(location: $0.lowerBound, length: $0.count)
+            }
+        })
     }
 
     private func backtickEdit(
@@ -103,7 +153,7 @@ extension NativeEditorTextView {
         ))
     }
 
-    private func applyBacktick(_ edit: TextEdit) {
+    func applyBacktick(_ edit: TextEdit, acceptedMarkedBacktick: AcceptedMarkedBacktick? = nil) {
         let spans = edit.spans.map {
             MultiSpan(range: NSRange(location: $0.range.lowerBound, length: $0.range.count), replacement: $0.replacement)
         }
@@ -114,7 +164,10 @@ extension NativeEditorTextView {
         // has one span. multiApply keeps NSTextView's native inverse out of its
         // explicit source/selection transaction, preserving the exact primary
         // and affinity. Its marker-only branch handles every skipped closer.
-        multiApply(spans, after: after, skipPrimaryAffinity: edit.isSelectionOnly)
+        multiApply(
+            spans, after: after, skipPrimaryAffinity: edit.isSelectionOnly,
+            acceptedMarkedBacktick: acceptedMarkedBacktick
+        )
 #if DEBUG
         nativeEditorTrace("BACKTICK performed selection-only:\(edit.isSelectionOnly) spans:\(spans.count) text:\(string.debugDescription) selections:\(multiSelections) group:\(undoManager?.groupingLevel ?? -1)")
 #endif

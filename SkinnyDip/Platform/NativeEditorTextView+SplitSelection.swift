@@ -89,15 +89,10 @@ extension NativeEditorTextView {
             splitSelectionHistory = nil
             return false
         }
+        // Consume the exact Split step only after its physical restoration
+        // and saved session restoration both succeed.
+        guard performExactSplitUndo(history) else { return false }
         splitSelectionHistory = nil
-        occurrenceTerm = history.occurrenceTerm
-        occurrenceWholeWord = history.occurrenceWholeWord
-        occurrenceAdded = history.occurrenceAdded
-        occurrenceSearchCursor = history.occurrenceSearchCursor
-        occurrenceSelectionHistory = history.occurrenceSelectionHistory
-        occurrenceSelectAllHistory = history.occurrenceSelectAllHistory
-        multiBreakTyping()
-        applySplitSelection(history.before)
         editorCoordinator?.textViewDidChangeSelection(
             Notification(name: NSTextView.didChangeSelectionNotification, object: self)
         )
@@ -110,7 +105,7 @@ extension NativeEditorTextView {
         let wasOccurrenceApplying = occurrenceApplying
         multiApplying = true
         occurrenceApplying = true
-        multiRestoreAfterExternalReplacement(snapshot)
+        _ = multiRestoreSelections(snapshot)
         occurrenceApplying = wasOccurrenceApplying
         multiApplying = wasMultiApplying
     }
@@ -145,11 +140,11 @@ extension NativeEditorTextView {
         super.didChangeText()
     }
 
-    private func sameSplitSelections(
+    func sameSplitSelections(
         _ lhs: MultiSelectionSnapshot, _ rhs: MultiSelectionSnapshot
     ) -> Bool {
-        lhs.affinity == rhs.affinity && lhs.selections.count == rhs.selections.count
-            && zip(lhs.selections, rhs.selections).allSatisfy {
+        lhs.affinity == rhs.affinity && lhs.usesNativeRanges == rhs.usesNativeRanges
+            && lhs.selections.elementsEqual(rhs.selections) {
                 $0.range == $1.range && $0.isPrimary == $1.isPrimary
             }
     }

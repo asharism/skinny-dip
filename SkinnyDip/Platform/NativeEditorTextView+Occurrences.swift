@@ -181,9 +181,11 @@ extension NativeEditorTextView {
         }
         guard let term = occurrenceTerm else { return }
         let matches = MarkdownEditing.occurrences(of: term, wholeWord: occurrenceWholeWord, in: string)
-        guard let last = matches.last else { return }
-        occurrenceAdded = matches.map { NSRange(location: $0.lowerBound, length: $0.count) }
-        occurrenceSearchCursor = occurrenceAdded.last
+        guard !matches.isEmpty else { return }
+        let added = matches.map { NSRange(location: $0.lowerBound, length: $0.count) }
+        guard let last = added.last else { return }
+        occurrenceAdded = added
+        occurrenceSearchCursor = last
         let allSelections = occurrenceAdded.enumerated().map {
             ($0.element, $0.offset == occurrenceAdded.count - 1)
         }
@@ -202,7 +204,8 @@ extension NativeEditorTextView {
         clearOccurrenceSelectionHistory()
         if needsExactHistory { prepareSelectAllOccurrenceHistory(matches: occurrenceAdded) }
         occurrenceApplying = false
-        scrollRangeToVisible(NSRange(location: last.lowerBound, length: last.count))
+        // Scroll the newly computed primary; no prior additions are required.
+        scrollRangeToVisible(last)
     }
 
     /// ⌘U restores one unchanged Split result, else keeps its existing
@@ -210,36 +213,14 @@ extension NativeEditorTextView {
     @objc func skinnyDipUndoSelection(_ sender: Any?) {
         if skinnyDipUndoSplitSelectionIfPossible() { return }
         guard !occurrenceAdded.isEmpty else { return }
-        let usingSelectAllHistory = occurrenceSelectionHistory.isEmpty
-        let selectAllHistory = occurrenceSelectAllHistory
         if let step = currentOccurrenceSelectionStep(),
-           step.after.added.last != nil,
-           occurrenceSelectionStatesEqual(occurrenceSelectionState(), step.after) {
-            // AppKit's merged representation cannot reconstruct a retained
-            // non-occurrence. Restore only an exact known predecessor through
-            // the existing snapshot owner, with its logical session as well.
-            if usingSelectAllHistory {
-                // A linear Select All anchor remains below any Add Next steps.
-                // Consuming one derived step must not drop a still-merged
-                // predecessor, nor seed one where legacy disjoint Undo applies.
-                occurrenceSelectAllHistory = step.before.added.count > step.before.selections.selections.count
-                    ? selectAllHistory
-                    : nil
-            } else {
-                occurrenceSelectionHistory.removeLast()
-            }
-            occurrenceApplying = true
-            occurrenceTerm = step.before.term
-            occurrenceWholeWord = step.before.wholeWord
-            occurrenceAdded = step.before.added
-            occurrenceSearchCursor = step.before.searchCursor
-            multiRestoreAfterExternalReplacement(step.before.selections)
-            occurrenceApplying = false
-            if let primary = occurrenceAdded.last { scrollRangeToVisible(primary) }
+           occurrenceSelectionStatesEqual(occurrenceSelectionState(), step.after),
+           performExactOccurrenceUndo(step, usingSelectAllHistory: occurrenceSelectionHistory.isEmpty) {
             return
         }
-        // A command history whose post-state no longer matches is never a
-        // predecessor. Retain only the established non-snapshot Undo fallback.
+        // No matched exact predecessor: retain b1's established fallback for
+        // lone-caret acquisition and invalid/reconstructed lazy-prefix states.
+        occurrenceSelectionOwner = nil
         clearOccurrenceSelectionHistory()
         let removed = occurrenceAdded.removeLast()
         occurrenceSearchCursor = occurrenceAdded.last
@@ -280,6 +261,139 @@ extension NativeEditorTextView {
         occurrenceSelectionHistory.append(OccurrenceSelectionStep(before: before, after: after))
     }
 
+    /// Restore a fully verified command predecessor, independent of AppKit's
+    /// native primary order. No history is consumed before physical validation.
+    func performExactOccurrenceUndo(
+        _ step: OccurrenceSelectionStep, usingSelectAllHistory: Bool
+    ) -> Bool {
+        let before = step.before
+        let snapshot = before.selections
+        guard validateExactOccurrencePrimitiveMembership(snapshot)
+        else { return false }
+        let wasApplying = occurrenceApplying
+        let checkpoint = occurrenceSelectionState()
+        let savedHistory = occurrenceSelectionHistory
+        let savedSelectAllHistory = occurrenceSelectAllHistory
+        let savedOwner = occurrenceSelectionOwner
+        let rollback = {
+            self.occurrenceTerm = checkpoint.term
+            self.occurrenceWholeWord = checkpoint.wholeWord
+            self.occurrenceAdded = checkpoint.added
+            self.occurrenceSearchCursor = checkpoint.searchCursor
+            self.occurrenceSelectionOwner = savedOwner
+            self.occurrenceSelectionHistory = savedHistory
+            self.occurrenceSelectAllHistory = savedSelectAllHistory
+            self.occurrenceApplying = wasApplying
+        }
+        occurrenceApplying = true
+        let restored: Bool
+        if snapshot.usesNativeRanges {
+            // The ordinary caller proved that its actual state is step.after.
+            // Split may instead have just ended that session; install its saved
+            // primitives before replay instead of demanding nil == saved term.
+            guard let primary = snapshot.selections.first(where: \.isPrimary)?.range
+            else { rollback(); return false }
+            // Restore saved session primitives before physical replay, not a
+            // synthetic one-range lazy Select All predecessor.
+            occurrenceTerm = before.term
+            occurrenceWholeWord = before.wholeWord
+            occurrenceAdded = before.added
+            occurrenceSearchCursor = before.searchCursor
+            let proof = OccurrenceLogicalPrimaryProof(source: string, declaredPrimary: primary)
+            restored = multiRestoreSelections(snapshot, restoringOccurrencePrimary: proof)
+                && selectedRanges.map(\.rangeValue) == snapshot.selections.map(\.range)
+        } else {
+            occurrenceTerm = before.term
+            occurrenceWholeWord = before.wholeWord
+            occurrenceAdded = before.added
+            occurrenceSearchCursor = before.searchCursor
+            occurrenceSelectionOwner = nil
+            restored = multiRestoreSelections(snapshot, skipPrimaryAffinity: false)
+        }
+        let success = restored
+            && occurrenceTerm == before.term
+            && occurrenceWholeWord == before.wholeWord
+            && occurrenceAdded == before.added
+            && occurrenceSearchCursor == before.searchCursor
+        guard success else {
+            rollback()
+            return false
+        }
+        if usingSelectAllHistory {
+            occurrenceSelectAllHistory = before.added.count > snapshot.selections.count
+                ? occurrenceSelectAllHistory : nil
+        } else if !occurrenceSelectionHistory.isEmpty {
+            occurrenceSelectionHistory.removeLast()
+        }
+        occurrenceApplying = wasApplying
+        if let last = before.added.last { scrollRangeToVisible(last) }
+        editorCoordinator?.textViewDidChangeSelection(
+            Notification(name: NSTextView.didChangeSelectionNotification, object: self)
+        )
+        return true
+    }
+
+    func performExactSplitUndo(_ history: SplitSelectionHistory) -> Bool {
+        guard history.source == string,
+              sameSplitSelections(multiSelectionSnapshot, history.after),
+              occurrenceTerm == nil, occurrenceAdded.isEmpty,
+              occurrenceSearchCursor == nil,
+              validateExactOccurrencePrimitiveMembership(history.before)
+        else { return false }
+        let savedHistory = history.occurrenceSelectionHistory
+        let usingSelectAllHistory = savedHistory.isEmpty
+        multiBreakTyping()
+        let state = OccurrenceSelectionStep.State(
+            selections: history.before,
+            term: history.occurrenceTerm,
+            wholeWord: history.occurrenceWholeWord,
+            added: history.occurrenceAdded,
+            searchCursor: history.occurrenceSearchCursor
+        )
+        guard history.occurrenceTerm != nil else {
+            return multiRestoreSelections(history.before, skipPrimaryAffinity: false)
+        }
+        let restored = performExactOccurrenceUndo(
+            OccurrenceSelectionStep(
+                before: state,
+                after: OccurrenceSelectionStep.State(
+                    selections: history.after, term: nil,
+                    wholeWord: history.occurrenceWholeWord,
+                    added: [], searchCursor: nil
+                )
+            ),
+            usingSelectAllHistory: usingSelectAllHistory
+        )
+        if restored {
+            occurrenceSelectionHistory = savedHistory
+            occurrenceSelectAllHistory = history.occurrenceSelectAllHistory
+        }
+        return restored
+    }
+
+    /// Membership and disjointness are structural. A selected retained
+    /// non-occurrence is not required to occur in the search-term matches.
+    func validateExactOccurrencePrimitiveMembership(_ snapshot: MultiSelectionSnapshot) -> Bool {
+        let length = string.utf16.count
+        guard !snapshot.selections.isEmpty,
+              snapshot.selections.filter(\.isPrimary).count == 1,
+              Set(snapshot.selections.map(\.range)).count == snapshot.selections.count,
+              snapshot.selections.allSatisfy({
+                  $0.range.location <= length && NSMaxRange($0.range) <= length
+              })
+        else { return false }
+        let canonical = multiClampedSelections(snapshot.selections)
+        if snapshot.usesNativeRanges {
+            guard snapshot.selections.count > 1,
+                  snapshot.selections.allSatisfy({ $0.range.length > 0 }),
+                  canonical.elementsEqual(snapshot.selections, by: {
+                      $0.range == $1.range && $0.isPrimary == $1.isPrimary
+                  })
+            else { return false }
+        }
+        return true
+    }
+
     private func occurrenceSelectionState() -> OccurrenceSelectionStep.State {
         OccurrenceSelectionStep.State(
             selections: multiSelectionSnapshot,
@@ -294,19 +408,33 @@ extension NativeEditorTextView {
         _ lhs: OccurrenceSelectionStep.State,
         _ rhs: OccurrenceSelectionStep.State
     ) -> Bool {
-        lhs.term == rhs.term &&
-            lhs.wholeWord == rhs.wholeWord &&
-            lhs.added == rhs.added &&
-            lhs.searchCursor == rhs.searchCursor &&
-            lhs.selections.affinity == rhs.selections.affinity &&
-            lhs.selections.usesNativeRanges == rhs.selections.usesNativeRanges &&
-            lhs.selections.selections.elementsEqual(rhs.selections.selections) {
-                $0.range == $1.range && $0.isPrimary == $1.isPrimary
-            }
+        guard lhs.term == rhs.term,
+              lhs.wholeWord == rhs.wholeWord,
+              lhs.added == rhs.added,
+              lhs.searchCursor == rhs.searchCursor,
+              lhs.selections.affinity == rhs.selections.affinity,
+              lhs.selections.usesNativeRanges == rhs.selections.usesNativeRanges
+        else { return false }
+        return exactOccurrenceSnapshotsEqual(lhs.selections, rhs.selections)
+    }
+
+    func exactOccurrenceSnapshotsEqual(_ lhs: MultiSelectionSnapshot, _ rhs: MultiSelectionSnapshot) -> Bool {
+        guard lhs.affinity == rhs.affinity,
+              lhs.usesNativeRanges == rhs.usesNativeRanges,
+              lhs.selections.count == rhs.selections.count,
+              Set(lhs.selections.map(\.range)).count == lhs.selections.count,
+              Set(rhs.selections.map(\.range)).count == rhs.selections.count,
+              lhs.selections.filter(\.isPrimary).count == 1,
+              rhs.selections.filter(\.isPrimary).count == 1,
+              Set(lhs.selections.map(\.range)) == Set(rhs.selections.map(\.range))
+        else { return false }
+        return lhs.selections.allSatisfy { selection in
+            rhs.selections.first(where: { $0.range == selection.range })?.isPrimary == selection.isPrimary
+        }
     }
 
     /// Lazily derive one verified Select All prefix only when Undo needs it.
-    /// A new logical order or term cannot use the old anchor as a predecessor.
+    /// Logical match count is independent of AppKit's merged physical count.
     private func currentOccurrenceSelectionStep() -> OccurrenceSelectionStep? {
         if let step = occurrenceSelectionHistory.last { return step }
         guard let history = occurrenceSelectAllHistory,
@@ -319,9 +447,6 @@ extension NativeEditorTextView {
         let before = Array(history.matches.prefix(occurrenceAdded.count - 1))
         return OccurrenceSelectionStep(
             before: selectAllOccurrenceState(added: before, term: history.term, wholeWord: history.wholeWord),
-            // Independently derive the expected native result of this exact
-            // prefix. Constructing `after` from the live snapshot would compare
-            // custom extras, primary, affinity and ownership with themselves.
             after: selectAllOccurrenceState(added: occurrenceAdded, term: history.term, wholeWord: history.wholeWord)
         )
     }
@@ -332,9 +457,8 @@ extension NativeEditorTextView {
         wholeWord: Bool
     ) -> OccurrenceSelectionStep.State {
         var selections = multiClampedSelections(added.map { ($0, true) })
-        // AppKit's plural selectedRanges picks its first native range primary,
-        // not occurrenceAdded.last. The independent cursor is still that last
-        // logical match; do not change generic Multi-Selection primary policy.
+        // AppKit's plural native primary is document-first, while this session
+        // retains its last-added logical search cursor independently.
         if selections.count > 1 {
             selections = selections.enumerated().map { ($0.element.range, $0.offset == 0) }
         }
@@ -394,63 +518,366 @@ extension NativeEditorTextView {
         super.cancelOperation(sender)
     }
 
+    var reconstructCoreOccurrenceState: OccurrenceSelectionStep.State? {
+        let state = occurrenceSelectionState()
+        guard let history = occurrenceSelectAllHistory,
+              state.selections.usesNativeRanges,
+              history.term == occurrenceTerm,
+              history.wholeWord == occurrenceWholeWord,
+              history.matches == occurrenceAdded,
+              history.matches.count > state.selections.selections.count
+        else { return nil }
+        return state
+    }
+
+    func selectAllMatchesRange(added: [NSRange]) -> Bool {
+        multiExtras.isEmpty && selectedRanges.count == added.count
+            && Set(selectedRanges.map(\.rangeValue)) == Set(added)
+    }
+
+    func restoreOccurrenceLogicalPrimary(from snapshot: MultiSelectionSnapshot, declaredPrimary: NSRange) -> Bool {
+        guard snapshot.usesNativeRanges, declaredPrimary.length > 0,
+              snapshot.selections.filter(\.isPrimary).map(\.range) == [declaredPrimary],
+              installOccurrenceLogicalPrimary(from: snapshot, sameSource: string)
+        else { return false }
+        return validatedOccurrenceLogicalPrimary(ranges: selectedRanges.map(\.rangeValue)) == declaredPrimary
+    }
+
+    /// Only a verified exact predecessor/Split handoff can carry semantic
+    /// primary identity through a native range projection. A bare NSRange is
+    /// deliberately not replay authorization. A nil term and empty caret remain
+    /// valid selection predecessors; they simply cannot install an owner.
+    struct OccurrenceLogicalPrimaryProof {
+        let source: String
+        let declaredPrimary: NSRange
+    }
+
+    struct LogicalOccurrenceSnapshot {
+        let snapshot: MultiSelectionSnapshot
+        let source: String
+    }
+
+    /// Only An exact predecessor saved for this session or the actual complete
+    /// custom-to-native restatement can supply semantic primary identity.
+    private func logicalOccurrenceSnapshot(
+        for requested: [NSRange], affinity: NSSelectionAffinity
+    ) -> LogicalOccurrenceSnapshot? {
+        guard occurrenceTerm != nil, !hasMarkedText(), !isWritingToolsActive,
+              !correctingHardLFUpstreamAffinity, affinity == selectionAffinity,
+              requested.count > 1, requested.count == Set(requested).count,
+              requested.allSatisfy({ $0.length > 0 })
+        else { return nil }
+        let current = multiSelectionSnapshot
+        let sameMembership = requested.count == current.selections.count
+            && Set(requested) == Set(current.selections.map(\.range))
+        let completeCustomPromotion = !multiApplying && !occurrenceApplying
+            && !current.usesNativeRanges && selectedRange().length > 0
+            && !multiExtras.isEmpty && multiExtras.allSatisfy { $0.length > 0 }
+            && current.selections.first(where: \.isPrimary)?.range == selectedRange()
+        let liveNativeOwner = !multiApplying && !occurrenceApplying
+            && validatedOccurrenceLogicalPrimary(ranges: selectedRanges.map(\.rangeValue)) != nil
+        if sameMembership && (completeCustomPromotion || liveNativeOwner),
+           multiClampedSelections(current.selections).elementsEqual(current.selections, by: {
+               $0.range == $1.range && $0.isPrimary == $1.isPrimary
+           }) {
+            return LogicalOccurrenceSnapshot(
+                snapshot: MultiSelectionSnapshot(
+                    selections: current.selections, affinity: affinity, usesNativeRanges: true
+                ), source: string
+            )
+        }
+        // Only that fully validated current logical selection may promote a
+        // custom-to-native restatement. A later command's history never
+        // authorizes a different request, and request order is not identity.
+        return nil
+    }
+
+    /// Apply one document-order native request and verify the real AppKit result.
+    /// The saved logical snapshot is never inferred from the returned range.
+    private func performOccurrenceNativeRestatement(
+        _ restatement: LogicalOccurrenceSnapshot, requested: [NSRange],
+        affinity: NSSelectionAffinity, stillSelecting: Bool
+    ) {
+        let wasMultiApplying = multiApplying
+        let wasOccurrenceApplying = occurrenceApplying
+        multiApplying = true
+        occurrenceApplying = true
+        multiExtras = []
+        super.setSelectedRanges(
+            requested.map { NSValue(range: $0) },
+            affinity: affinity, stillSelecting: stillSelecting
+        )
+        occurrenceApplying = wasOccurrenceApplying
+        multiApplying = wasMultiApplying
+        let physical = selectedRanges.map(\.rangeValue)
+        let target = restatement.snapshot.selections.map(\.range)
+        guard string == restatement.source,
+              occurrenceTerm != nil,
+              physical.count == target.count,
+              physical.count == Set(physical).count,
+              Set(physical) == Set(target),
+              multiExtras.isEmpty, selectionAffinity == affinity,
+              installOccurrenceLogicalPrimary(
+                from: restatement.snapshot, sameSource: restatement.source
+              ),
+              let primary = restatement.snapshot.selections.first(where: \.isPrimary)?.range,
+              validatedOccurrenceLogicalPrimary(ranges: selectedRanges.map(\.rangeValue)) == primary
+        else { return }
+        editorCoordinator?.textViewDidChangeSelection(
+            Notification(name: NSTextView.didChangeSelectionNotification, object: self)
+        )
+    }
+
+    /// The live reader never fabricates a custom logical primary from native
+    /// state. Owner source, session, full membership and affinity must all hold.
+    func validatedOccurrenceLogicalPrimary(ranges: [NSRange]) -> NSRange? {
+        guard let owner = occurrenceSelectionOwner,
+              ranges.count > 1, multiExtras.isEmpty,
+              owner.term == occurrenceTerm, owner.wholeWord == occurrenceWholeWord,
+              owner.source == string, owner.affinity == selectionAffinity,
+              ranges.count == owner.ranges.count, Set(ranges) == owner.ranges,
+              owner.primary.length > 0, owner.ranges.contains(owner.primary)
+        else { return nil }
+        return owner.primary
+    }
+
+    func installOccurrenceLogicalPrimary(
+        from snapshot: MultiSelectionSnapshot,
+        sameSource: String? = nil
+    ) -> Bool {
+        let primary = snapshot.selections.filter(\.isPrimary).map(\.range)
+        let actual = selectedRanges.map(\.rangeValue)
+        guard let term = occurrenceTerm,
+              (sameSource == nil || sameSource == string),
+              snapshot.selections.count > 1,
+              snapshot.selections.allSatisfy({ $0.range.length > 0 }),
+              primary.count == 1, primary[0].length > 0,
+              Set(snapshot.selections.map(\.range)) == Set(actual),
+              actual.count == snapshot.selections.count,
+              actual.allSatisfy({ $0.length > 0 }),
+              multiExtras.isEmpty, selectionAffinity == snapshot.affinity
+        else { return false }
+        occurrenceSelectionOwner = OccurrenceSelectionOwner(
+            primary: primary[0], ranges: Set(actual), source: string,
+            affinity: selectionAffinity, term: term, wholeWord: occurrenceWholeWord
+        )
+        return validatedOccurrenceLogicalPrimary(ranges: actual) == primary[0]
+    }
+
+    private struct ExternalCustomNativeCollapse {
+        let survivors: [NSRange]
+        let declaredPrimary: NSRange
+        let affinity: NSSelectionAffinity
+    }
+
+    /// Classify only a genuine external collapse of a native primary plus
+    /// custom empty extras. The original request is proof; no operation flag,
+    /// search hit, filtered count or surviving occurrence can substitute.
+    private func externalCustomNativeCollapse(
+        _ requested: [NSRange], affinity: NSSelectionAffinity, stillSelecting: Bool
+    ) -> ExternalCustomNativeCollapse? {
+        guard !multiApplying, !occurrenceApplying,
+              !stillSelecting,
+              requested.count > 1, requested.count == Set(requested).count,
+              requested.contains(where: { $0.length == 0 }),
+              requested.contains(where: { $0.length > 0 }),
+              selectedRanges.count == 1, selectedRange().length > 0,
+              !multiExtras.isEmpty, multiExtras.allSatisfy({ $0.length == 0 }),
+              affinity == selectionAffinity
+        else { return nil }
+        let logical = multiSelectionSnapshot
+        let primary = logical.selections.filter(\.isPrimary).map(\.range)
+        guard primary.count == 1, primary[0] == selectedRange(),
+              logical.selections.count == requested.count,
+              Set(logical.selections.map(\.range)) == Set(requested),
+              multiClampedSelections(logical.selections).elementsEqual(logical.selections, by: {
+                  $0.range == $1.range && $0.isPrimary == $1.isPrimary
+              })
+        else { return nil }
+        let survivors = requested.filter { $0.length > 0 }
+        guard !survivors.isEmpty, survivors.count == Set(survivors).count,
+              survivors.allSatisfy({ $0.length > 0 })
+        else { return nil }
+        return ExternalCustomNativeCollapse(
+            survivors: survivors, declaredPrimary: primary[0], affinity: affinity
+        )
+    }
+
     override func setSelectedRanges(_ ranges: [NSValue], affinity: NSSelectionAffinity, stillSelecting: Bool) {
-        let unchanged = if ranges.count == 1 {
-            // A primary restatement keeps the custom extras, so include them.
-            occurrenceSelectionsAreUnchanged(
-                multiExtras.map { ($0, false) } + [(ranges[0].rangeValue, true)],
-                affinity: affinity
+        let requested = ranges.map(\.rangeValue)
+        guard !requested.isEmpty else { return }
+
+        if multiApplying, occurrenceApplying,
+           markedKeyboardBacktickEvent == .owned,
+           let accepted = pendingMarkedBacktick, accepted.markerOnly {
+            // A nonempty marker can arrive through AppKit's primary-readback
+            // setter. It is still selection-only: preserve custom markers and
+            // never merge/reclassify them as occurrence selections. The caller
+            // verifies the complete destination immediately afterward.
+            let markers = requested.filter { accepted.markerDestinations.contains($0) }
+            if !markers.isEmpty {
+                super.setSelectedRanges(
+                    markers.map { NSValue(range: $0) },
+                    affinity: affinity, stillSelecting: stillSelecting
+                )
+            }
+            return
+        }
+
+        if let logical = logicalOccurrenceSnapshot(for: requested, affinity: affinity) {
+            performOccurrenceNativeRestatement(
+                logical, requested: requested, affinity: affinity, stillSelecting: stillSelecting
+            )
+            splitSelectionDidMove()
+            return
+        }
+
+        let collapse = externalCustomNativeCollapse(
+            requested, affinity: affinity, stillSelecting: stillSelecting
+        )
+        let unchanged: Bool
+        if requested.count == 1 {
+            // A genuine primary-only restatement carries all custom extras,
+            // including empty carets, and is not a plural collapse.
+            unchanged = collapse == nil && occurrenceSelectionsAreUnchanged(
+                multiExtras.map { ($0, false) } + [(requested[0], true)], affinity: affinity
             )
         } else {
-            // Only an entirely nonempty restatement can preserve a session
-            // while AppKit owns multiple ranges. It drops every empty range,
-            // whether that empty selection is our primary or a custom extra.
-            // Nonempty extras may validly become AppKit-owned ranges.
-            ranges.allSatisfy { $0.rangeValue.length > 0 } &&
-                multiSanitizedSelections.allSatisfy { $0.range.length > 0 } &&
-                occurrenceSelectionsAreUnchanged(
-                    ranges.enumerated().map { ($0.element.rangeValue, $0.offset == 0) },
-                    affinity: affinity
-                )
+            let current = multiSanitizedSelections
+            unchanged = collapse == nil && affinity == selectionAffinity &&
+                requested.allSatisfy { $0.length > 0 } &&
+                current.allSatisfy { $0.range.length > 0 } &&
+                requested.count == Set(requested).count &&
+                current.count == Set(current.map(\.range)).count &&
+                Set(requested) == Set(current.map(\.range))
         }
-        if !occurrenceApplying, !unchanged, affinity != selectionAffinity {
-            // Even an unchanged-range restatement invalidates the exact
-            // predecessor if its affinity no longer matches the recorded post-state.
-            clearOccurrenceSelectionHistory()
+        if unchanged {
+            // An identical complete restatement neither replaces semantic
+            // identity nor forces an empty-caret collapse.
+            return
         }
-        if !occurrenceApplying, !unchanged {
+        if !multiApplying, !occurrenceApplying {
+            if affinity != selectionAffinity { clearOccurrenceSelectionHistory() }
+            // Invalidate from the original request before a mixed projection.
+            occurrenceSelectionOwner = nil
             occurrenceSessionEndedByExternalSelection()
-#if DEBUG
-            nativeEditorTrace("OCCURRENCES phase:external-clear term:\(occurrenceTerm ?? "nil") added:\(occurrenceAdded)")
-#endif
         }
-        // AppKit owning several ranges (column, find Select All): our extras
-        // step aside so selections are not counted twice.
-        if ranges.count != 1, !multiApplying { multiExtras = [] }
+
+        let forwarded = collapse?.survivors ?? requested
+        guard !forwarded.isEmpty else { return }
+        if requested.count != 1, !multiApplying, !unchanged {
+            multiExtras = []
+        }
         if !multiApplying { multiBreakTyping() }
-        // An identical plural restatement is atomic, including any nested
-        // primary setter AppKit performs. It is not an external collapse.
         let wasOccurrenceApplying = occurrenceApplying
         if unchanged { occurrenceApplying = true }
-        super.setSelectedRanges(ranges, affinity: affinity, stillSelecting: stillSelecting)
+        let appliedAffinity = collapse?.affinity ?? affinity
+        super.setSelectedRanges(
+            forwarded.map { NSValue(range: $0) },
+            affinity: appliedAffinity, stillSelecting: stillSelecting
+        )
         occurrenceApplying = wasOccurrenceApplying
+        if collapse != nil {
+            // Sync the completed projection, not the pre-request custom state
+            // nor an intermediate period where the coordinator was suppressed.
+            editorCoordinator?.textViewDidChangeSelection(
+                Notification(name: NSTextView.didChangeSelectionNotification, object: self)
+            )
+        }
         splitSelectionDidMove()
     }
 
-    override func setSelectedRange(_ charRange: NSRange, affinity: NSSelectionAffinity, stillSelecting: Bool) {
-        let unchanged = occurrenceSelectionsAreUnchanged([(charRange, true)], affinity: affinity)
-        if !occurrenceApplying, !unchanged, affinity != selectionAffinity {
-            // Even an unchanged-range restatement invalidates the exact
-            // predecessor if its affinity no longer matches the recorded post-state.
-            clearOccurrenceSelectionHistory()
+    override func setSelectedRange(_ range: NSRange, affinity: NSSelectionAffinity, stillSelecting: Bool) {
+        let unchanged = occurrenceSelectionsAreUnchanged([(range, true)], affinity: affinity)
+        if !multiApplying, !occurrenceApplying, !unchanged {
+            if affinity != selectionAffinity { clearOccurrenceSelectionHistory() }
+            occurrenceSelectionOwner = nil
+            occurrenceSessionEndedByExternalSelection()
         }
-        if !occurrenceApplying, !unchanged { occurrenceSessionEndedByExternalSelection() }
         if !multiApplying { multiBreakTyping() }
         let wasOccurrenceApplying = occurrenceApplying
         if unchanged { occurrenceApplying = true }
-        super.setSelectedRange(charRange, affinity: affinity, stillSelecting: stillSelecting)
+        super.setSelectedRange(range, affinity: affinity, stillSelecting: stillSelecting)
         occurrenceApplying = wasOccurrenceApplying
+        if !multiApplying {
+            _ = requestUpstreamHardLFProjectionAfterSetter(
+                range: range, affinity: affinity, stillSelecting: stillSelecting
+            )
+        }
         splitSelectionDidMove()
+    }
+
+    enum HardLFAffinityProjectionOutcome {
+        case retained, notEligible, nativeMismatch
+    }
+
+    /// A bounded candidate at the existing public boundary, not a repair
+    /// guarantee. A synchronous snapshot setter may explicitly admit itself;
+    /// every other caller must reach the public setter outside Multi-Selection.
+    @discardableResult
+    func requestUpstreamHardLFProjectionAfterSetter(
+        range requested: NSRange, affinity: NSSelectionAffinity,
+        stillSelecting: Bool, admittingOwnedSnapshot: Bool = false
+    ) -> HardLFAffinityProjectionOutcome {
+        guard affinity == .upstream, !stillSelecting,
+              !correctingHardLFUpstreamAffinity, !hasMarkedText(), !isWritingToolsActive,
+              requested.length == 0, requested.location > 0,
+              requested.location <= (string as NSString).length,
+              (string as NSString).character(at: requested.location - 1) == 0x0A,
+              multiExtras.isEmpty, selectedRanges.map(\.rangeValue) == [requested],
+              selectedRange() == requested
+        else { return .notEligible }
+        if !admittingOwnedSnapshot {
+            guard !multiApplying, !occurrenceApplying else { return .notEligible }
+        }
+        // No history-derived request is substituted for actual native state.
+        if selectionAffinity == .upstream { return .retained }
+        guard selectionAffinity == .downstream,
+              let layout = textLayoutManager, layout.textSelections.count == 1,
+              let content = layout.textContentManager
+        else { return .nativeMismatch }
+        let current = layout.textSelections[0]
+        guard !current.isTransient, current.secondarySelectionLocation == nil,
+              current.affinity == .downstream, current.textRanges.count == 1,
+              content.offset(from: layout.documentRange.location, to: current.textRanges[0].location) == requested.location,
+              content.offset(from: current.textRanges[0].location, to: current.textRanges[0].endLocation) == 0
+        else { return .nativeMismatch }
+
+        // Reuse the one real TextKit range and preserve selection navigation
+        // and typing metadata. Public SDK evidence does not guarantee that this
+        // assignment will be reflected by NSTextView; verify it exactly once.
+        let selectionTypingAttributes = current.typingAttributes
+        let viewTypingAttributes = typingAttributes
+        let candidate = NSTextSelection(
+            current.textRanges, affinity: .upstream, granularity: current.granularity
+        )
+        candidate.anchorPositionOffset = current.anchorPositionOffset
+        candidate.isLogical = current.isLogical
+        candidate.secondarySelectionLocation = nil
+        candidate.typingAttributes = selectionTypingAttributes
+        correctingHardLFUpstreamAffinity = true
+        layout.textSelections = [candidate]
+        correctingHardLFUpstreamAffinity = false
+        if !NSDictionary(dictionary: viewTypingAttributes).isEqual(to: typingAttributes) {
+            typingAttributes = viewTypingAttributes
+        }
+
+        let after = layout.textSelections
+        guard selectedRanges.map(\.rangeValue) == [requested], selectedRange() == requested,
+              selectedRanges.count == 1, multiExtras.isEmpty,
+              selectionAffinity == .upstream, after.count == 1,
+              after[0].textRanges.count == 1,
+              after[0].affinity == .upstream, !after[0].isTransient,
+              after[0].secondarySelectionLocation == nil,
+              after[0].granularity == current.granularity,
+              after[0].isLogical == current.isLogical,
+              after[0].anchorPositionOffset == current.anchorPositionOffset,
+              content.offset(from: layout.documentRange.location, to: after[0].textRanges[0].location) == requested.location,
+              content.offset(from: after[0].textRanges[0].location, to: after[0].textRanges[0].endLocation) == 0,
+              NSDictionary(dictionary: after[0].typingAttributes).isEqual(to: selectionTypingAttributes),
+              NSDictionary(dictionary: viewTypingAttributes).isEqual(to: typingAttributes)
+        else { return .nativeMismatch }
+        return .retained
     }
 
     private func occurrenceSelectionsAreUnchanged(
@@ -479,6 +906,7 @@ extension NativeEditorTextView {
     /// With no open session, this also discards an unconsumed seed: two Source
     /// replacements do not resurrect a session from the first one's content.
     func occurrenceSessionEndedByExternalReplacement(seed: OccurrenceRestartSeed?) {
+        occurrenceSelectionOwner = nil
         occurrenceRestartSeed = seed
         occurrenceTerm = nil
         occurrenceAdded = []
@@ -491,6 +919,7 @@ extension NativeEditorTextView {
     func occurrenceSessionEndedByExternalSelection() {
         guard !occurrenceApplying else { return }
         occurrenceRestartSeed = nil
+        occurrenceSelectionOwner = nil
         occurrenceTerm = nil
         occurrenceAdded = []
         occurrenceSearchCursor = nil

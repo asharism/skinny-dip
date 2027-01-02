@@ -26,7 +26,9 @@ extension NativeEditorTextView {
     var multiSelections: [(range: NSRange, isPrimary: Bool)] {
         let ranges = selectedRanges.map(\.rangeValue)
         if ranges.count > 1 {
-            let primary = selectedRange()
+            // AppKit's native primary is document-first. Only the separately
+            // validated live occurrence owner may override its semantic flag.
+            let primary = validatedOccurrenceLogicalPrimary(ranges: ranges) ?? selectedRange()
             var flagged = ranges.map { (range: $0, isPrimary: false) }
             // Only the first match is primary, even if AppKit ever hands us
             // duplicate ranges.
@@ -75,6 +77,10 @@ extension NativeEditorTextView {
     /// stays in `selectedRange`; a merged selection keeps primary status if
     /// either part had it.
     func multiSetSelections(_ selections: [(range: NSRange, isPrimary: Bool)]) {
+        // Ordinary Add/Select All and other complete outputs use native primary
+        // semantics. Only an exact occurrence predecessor or validated native
+        // custom-to-native restatement may install the bounded override.
+        occurrenceSelectionOwner = nil
         let merged = multiMerge(selections)
         let wasApplying = multiApplying
         multiApplying = true
@@ -94,11 +100,11 @@ extension NativeEditorTextView {
         }
     }
 
-    /// AppKit takes the primary for several nonempty ranges from the first range
-    /// supplied to `setSelectedRanges`. Record whether AppKit owned multiple
-    /// ranges so exact native restoration can supply its recorded primary first.
-    /// Other snapshots keep their historical primary in `selectedRange`;
-    /// `multiExtras` and `drawBackground` support their nonempty spans and empty carets.
+    /// AppKit takes the native primary for several nonempty ranges from the
+    /// first supplied range. Only a separately validated occurrence snapshot
+    /// may carry a distinct logical primary; request order and occurrenceAdded
+    /// are not identities. Other snapshots keep their historical primary.
+    /// multiExtras and drawBackground support nonempty spans and empty carets.
     struct MultiSelectionSnapshot {
         var selections: [(range: NSRange, isPrimary: Bool)]
         var affinity: NSSelectionAffinity
@@ -126,46 +132,88 @@ extension NativeEditorTextView {
         )
     }
 
-    /// Restore a complete snapshot after a native edit or external replacement.
-    /// Preserve UTF-16 offsets where valid, clamp them to the new text, and apply
-    /// the established touch/overlap merge. No content-based guessing.
-    func multiRestoreSelections(_ snapshot: MultiSelectionSnapshot, skipPrimaryAffinity: Bool = false) {
+    func multiSelectionSnapshotsEqual(_ lhs: MultiSelectionSnapshot, _ rhs: MultiSelectionSnapshot) -> Bool {
+        lhs.affinity == rhs.affinity && lhs.usesNativeRanges == rhs.usesNativeRanges
+            && lhs.selections.elementsEqual(rhs.selections) {
+                $0.range == $1.range && $0.isPrimary == $1.isPrimary
+            }
+    }
+
+    /// Restore a complete snapshot and verify the physical representation that
+    /// AppKit accepted. A validated native logical primary is distinct from
+    /// AppKit's required document-first physical primary.
+    @discardableResult
+    func multiRestoreSelections(
+        _ snapshot: MultiSelectionSnapshot, skipPrimaryAffinity: Bool = false,
+        restoringOccurrencePrimary proof: OccurrenceLogicalPrimaryProof? = nil
+    ) -> Bool {
         let merged = multiClampedSelections(snapshot.selections)
         let primary = merged.first(where: { $0.isPrimary }) ?? merged.last ?? (range: NSRange(location: 0, length: 0), isPrimary: true)
+        if let proof {
+            guard !skipPrimaryAffinity, !hasMarkedText(), !isWritingToolsActive,
+                  proof.source == string, proof.declaredPrimary.length > 0,
+                  validateExactOccurrencePrimitiveMembership(snapshot),
+                  snapshot.selections.filter(\.isPrimary).map(\.range) == [proof.declaredPrimary]
+            else { return false }
+        }
+
         let wasApplying = multiApplying
         let wasOccurrenceApplying = occurrenceApplying
         multiApplying = true
-        // Atomic snapshot restoration is not a user selection outside the
-        // occurrence session. Real external edits invalidate that session in
-        // the coordinator after restoring this snapshot.
         occurrenceApplying = true
-        // Genuine native restoration supplies its recorded primary first and
-        // keeps other ranges in document order. A primary-plus-extras selection
-        // can also become entirely nonempty after wrapping; keep its historical
-        // primary rather than falsifying native ownership.
-        if snapshot.usesNativeRanges && merged.allSatisfy({ $0.range.length > 0 }) {
-            var nativeOrdered = merged
-            if let primaryIndex = nativeOrdered.firstIndex(where: { $0.isPrimary }) {
-                let recordedPrimary = nativeOrdered.remove(at: primaryIndex)
-                nativeOrdered.insert(recordedPrimary, at: 0)
+        defer {
+            occurrenceApplying = wasOccurrenceApplying
+            multiApplying = wasApplying
+            multiRefreshCarets()
+            if !wasApplying {
+                editorCoordinator?.textViewDidChangeSelection(
+                    Notification(name: NSTextView.didChangeSelectionNotification, object: self)
+                )
             }
-            setSelectedRanges(nativeOrdered.map { NSValue(range: $0.range) }, affinity: snapshot.affinity, stillSelecting: false)
+        }
+        if snapshot.usesNativeRanges && merged.allSatisfy({ $0.range.length > 0 }) {
+            setSelectedRanges(
+                merged.sorted { $0.range.location < $1.range.location }.map { NSValue(range: $0.range) },
+                affinity: snapshot.affinity, stillSelecting: false
+            )
             multiExtras = []
-        } else if skipPrimaryAffinity {
-            // Selection-only backtick moves must leave an empty AppKit caret's
-            // native affinity alone rather than re-asserting a stale value.
+            guard Set(selectedRanges.map(\.rangeValue)) == Set(merged.map(\.range)),
+                  selectedRanges.allSatisfy({ $0.rangeValue.length > 0 }),
+                  multiExtras.isEmpty, selectionAffinity == snapshot.affinity
+            else { return false }
+        } else if skipPrimaryAffinity || markedBacktickSkipsAffinity(for: primary.range) {
             setSelectedRange(primary.range)
             multiExtras = merged.filter { !$0.isPrimary }.map(\.range)
+            guard selectedRange() == primary.range,
+                  multiExtras == merged.filter({ !$0.isPrimary }).map(\.range)
+            else { return false }
         } else {
             setSelectedRange(primary.range, affinity: snapshot.affinity, stillSelecting: false)
             multiExtras = merged.filter { !$0.isPrimary }.map(\.range)
+            if snapshot.affinity == .upstream && primary.range.length == 0 {
+                // Eligibility and the physical singleton are known before the
+                // correction. Judge its actual result, not a pre-guard that
+                // would make the downstream mismatch impossible to correct.
+                guard requestUpstreamHardLFProjectionAfterSetter(
+                    range: primary.range, affinity: snapshot.affinity,
+                    stillSelecting: false, admittingOwnedSnapshot: true
+                ) == .retained else { return false }
+            }
+            guard selectedRange() == primary.range,
+                  multiExtras == merged.filter({ !$0.isPrimary }).map(\.range),
+                  selectionAffinity == snapshot.affinity
+            else { return false }
         }
-        occurrenceApplying = wasOccurrenceApplying
-        multiApplying = wasApplying
-        multiRefreshCarets()
-        if !wasApplying {
-            editorCoordinator?.textViewDidChangeSelection(Notification(name: NSTextView.didChangeSelectionNotification, object: self))
-        }
+
+        guard let proof else { return true }
+        return restoreOccurrenceLogicalPrimary(from: snapshot, declaredPrimary: proof.declaredPrimary)
+    }
+
+    private func markedBacktickSkipsAffinity(for range: NSRange) -> Bool {
+        guard markedKeyboardBacktickEvent == .owned,
+              let accepted = pendingMarkedBacktick
+        else { return false }
+        return accepted.markerDestinations.contains(range)
     }
 
     /// External document replacement entry point used by NativeEditorView.
@@ -233,87 +281,189 @@ extension NativeEditorTextView {
         skipPrimaryAffinity: Bool = false,
         usesNativeRanges: Bool? = nil,
         redo: MultiSelectionSnapshot? = nil,
-        afterSnapshot: MultiSelectionSnapshot? = nil
+        afterSnapshot: MultiSelectionSnapshot? = nil,
+        acceptedMarkedBacktick: AcceptedMarkedBacktick? = nil
     ) -> Bool {
-        let before = multiSelectionSnapshot
-        let destination = afterSnapshot ?? MultiSelectionSnapshot(
-            selections: after, affinity: before.affinity, usesNativeRanges: usesNativeRanges ?? before.usesNativeRanges
+        let outcome = performMultiApply(
+            spans, after: after, undoable: undoable, coalesce: coalesce,
+            skipPrimaryAffinity: skipPrimaryAffinity,
+            usesNativeRanges: usesNativeRanges, redo: redo,
+            afterSnapshot: afterSnapshot, acceptedMarkedBacktick: acceptedMarkedBacktick
         )
-        // Empty deletions in TextEdit are selection markers, not text changes.
-        // Do not call shouldChangeText/didChangeText or register an undo step.
-        guard !spans.allSatisfy({ $0.range.length == 0 && $0.replacement.isEmpty }) else {
-            multiRestoreSelections(destination, skipPrimaryAffinity: true)
-            return false
+        // performMultiApply has closed its suppression/application scope. An
+        // immediately invoked test inverse therefore has its own operation.
+        if let inverse = outcome.inverse {
+            let target = inverse.undoTarget
+            let redo = inverse.destination
+            undoManager?.registerUndo(withTarget: self) { targetView in
+                targetView.multiApply(
+                    inverse.spans, after: target.selections,
+                    redo: redo, afterSnapshot: target
+                )
+            }
         }
-        // AppKit adjusts the selection inside shouldChangeText/didChangeText;
-        // those internal sets must not break the typing session.
+        return outcome.changed
+    }
+
+    private struct MultiApplyOutcome {
+        struct Inverse {
+            let spans: [MultiSpan]
+            let undoTarget: MultiSelectionSnapshot
+            let destination: MultiSelectionSnapshot
+        }
+        var changed = false
+        var inverse: Inverse?
+    }
+
+    private func performMultiApply(
+        _ spans: [MultiSpan],
+        after: [(range: NSRange, isPrimary: Bool)],
+        undoable: Bool,
+        coalesce: Bool,
+        skipPrimaryAffinity: Bool,
+        usesNativeRanges: Bool?,
+        redo: MultiSelectionSnapshot?,
+        afterSnapshot: MultiSelectionSnapshot?,
+        acceptedMarkedBacktick: AcceptedMarkedBacktick?
+    ) -> MultiApplyOutcome {
+        let before = multiSelectionSnapshot
+        var destination = afterSnapshot ?? MultiSelectionSnapshot(
+            selections: after, affinity: before.affinity,
+            usesNativeRanges: usesNativeRanges ?? before.usesNativeRanges
+        )
+        if acceptedMarkedBacktick != nil {
+            destination.affinity = before.affinity
+            destination.usesNativeRanges = before.usesNativeRanges
+        }
+        let isMarker = { (span: MultiSpan) in span.range.length == 0 && span.replacement.isEmpty }
+        let markersOnly = spans.allSatisfy(isMarker)
+        guard !markersOnly || acceptedMarkedBacktick != nil else {
+            multiRestoreSelections(destination, skipPrimaryAffinity: skipPrimaryAffinity)
+            return MultiApplyOutcome()
+        }
+        if let acceptedMarkedBacktick, !markedBacktickPreconditionIsCurrent(acceptedMarkedBacktick) {
+            return MultiApplyOutcome()
+        }
+        let priorApplying = multiApplying
+        let allowedUndo = allowsUndo
+        let wasSuppressing = editorCoordinator?.multiSuppressAppKitUndo ?? false
         multiApplying = true
+        allowsUndo = false
+        editorCoordinator?.multiSuppressAppKitUndo = true
+        var outcome = MultiApplyOutcome()
         defer {
-            multiApplying = false
-            // The apply suppressed selection notifications; sync the bindings.
-            editorCoordinator?.textViewDidChangeSelection(Notification(name: NSTextView.didChangeSelectionNotification, object: self))
+            allowsUndo = allowedUndo
+            editorCoordinator?.multiSuppressAppKitUndo = wasSuppressing
+            multiApplying = priorApplying
+            editorCoordinator?.textViewDidChangeSelection(
+                Notification(name: NSTextView.didChangeSelectionNotification, object: self)
+            )
         }
-        // Bottom-up so earlier offsets stay valid; at equal locations (inverse
-        // inserts), the later span goes first so text lands in document order.
         let ordered = spans.enumerated()
             .sorted { ($0.element.range.location, $0.offset) > ($1.element.range.location, $1.offset) }
             .map(\.element)
-        let ns = string as NSString
-        if !coalesce { breakUndoCoalescing() }
-        let allowedUndo = allowsUndo
-        allowsUndo = false
-        editorCoordinator?.multiSuppressAppKitUndo = true
-        // Per-span single-range changes, bottom-up; AppKit's undo is withheld
-        // for the whole window (it registers a phantom step otherwise).
-        var changed = false
+        if !markersOnly, !coalesce { breakUndoCoalescing() }
+        // Core skip destinations are selection data, never delegate proposals.
+        let proposals = (acceptedMarkedBacktick == nil ? ordered : ordered.filter { !isMarker($0) })
+            .filter { $0.range.length > 0 || !$0.replacement.isEmpty }
+        guard markersOnly || !proposals.isEmpty else { return outcome }
+        let sourceLength = (string as NSString).length
+        guard proposals.allSatisfy({
+            $0.range.location >= 0 && NSMaxRange($0.range) <= sourceLength
+        }) else { return outcome }
+        // Count proposals at their real delegate site. Marker/no-op spans do
+        // not preflight, mutate text, compose inverse spans, or create Undo.
+#if DEBUG
+        if let acceptedMarkedBacktick {
+            let beforeSelection = multiSelectionSnapshot
+            guard multiSelectionSnapshotsEqual(beforeSelection, acceptedMarkedBacktick.snapshot)
+            else { return outcome }
+            debugBacktickOneTickNoOpMarkerCount += ordered.filter(isMarker).count
+            debugBacktickOneTickLiteralProposalCount += proposals.count
+        }
+#endif
+
+        let accepted = proposals.map {
+            shouldChangeText(in: $0.range, replacementString: $0.replacement)
+        }
+        guard accepted.allSatisfy({ $0 }) else { return outcome }
+        if let acceptedMarkedBacktick {
+            guard markedBacktickPreconditionIsCurrent(acceptedMarkedBacktick),
+                  isHandlingKeyDown, markedKeyboardBacktickEvent == .owned
+            else { return outcome }
+            // The accepted frame is evaluated once, then this single real
+            // composition commit ends the mark. Nothing here is a speculative
+            // pre-unmark setter. Revalidate source and both live identities.
+            unmarkText()
+            guard markedBacktickPreconditionIsCurrent(acceptedMarkedBacktick, unmarked: true),
+                  multiRestoreSelections(acceptedMarkedBacktick.snapshot),
+                  multiSelectionSnapshotsEqual(multiSelectionSnapshot, acceptedMarkedBacktick.snapshot),
+                  markedBacktickPreconditionIsCurrent(acceptedMarkedBacktick, unmarked: true)
+            else { return outcome }
+        }
+        if markersOnly {
+            // Never replace an actual Core skip destination with the prior caret.
+            guard multiRestoreSelections(destination, skipPrimaryAffinity: true),
+                  multiSelectionSnapshotsEqual(multiSelectionSnapshot, destination)
+            else { return outcome }
+            return outcome
+        }
+        guard let storage = textStorage else { return outcome }
+        let liveSource = string as NSString
+        guard proposals.allSatisfy({
+            $0.range.location >= 0 && NSMaxRange($0.range) <= liveSource.length
+        }) else { return outcome }
         var applied: [(span: MultiSpan, removed: String)] = []
         let attributes = editorCoordinator?.baseAttributes ?? typingAttributes
-        // Preflight every span before any storage mutation. Evaluate all
-        // decisions eagerly: one refusal declines the whole combined edit.
-        let accepted = ordered.map {
-            shouldChangeText(in: $0.range, replacementString: $0.replacement)
-        }.allSatisfy { $0 }
-        for span in ordered where accepted {
-            let old = ns.substring(with: span.range)
-            textStorage?.replaceCharacters(in: span.range, with: NSAttributedString(string: span.replacement, attributes: attributes))
+        for span in proposals {
+            let old = liveSource.substring(with: span.range)
+            storage.replaceCharacters(
+                in: span.range,
+                with: NSAttributedString(string: span.replacement, attributes: attributes)
+            )
             applied.append((span, old))
-            changed = true
+            outcome.changed = true
         }
-        if changed { didChangeText() }
-        // Acceptance, rather than a textual difference, determines the edit.
-        // A refused combined edit must not even move the caret. A
-        // Source-identical accepted replacement still has exact selection history.
-        // Only this direct invocation may leave a moved caret's affinity to
-        // AppKit. An inverse receives its default false and restores the exact
-        // recorded snapshot rather than inheriting the originating flag.
-        multiRestoreSelections(changed ? destination : before, skipPrimaryAffinity: skipPrimaryAffinity)
+        didChangeText()
         if !coalesce { breakUndoCoalescing() }
-        editorCoordinator?.multiSuppressAppKitUndo = false
-        allowsUndo = allowedUndo
-        guard changed, allowedUndo, undoable else { return changed }
-        // The inverse spans live in the NEW text: walk ascending, shifting by
-        // each earlier span's length delta. Only spans that actually applied.
-        var delta = 0
-        var inverse: [MultiSpan] = []
-        for (span, old) in applied.sorted(by: { $0.span.range.location < $1.span.range.location }) {
-            let length = (span.replacement as NSString).length
-            inverse.append(MultiSpan(range: NSRange(location: span.range.location + delta, length: length), replacement: old))
-            delta += length - span.range.length
-        }
-        // An inverse alternates its two recorded endpoints. In particular,
-        // Redo is not a request to Undo back into its own post-edit state.
-        // The snapshot also owns primary affinity and AppKit-range provenance;
-        // neither may be reconstructed from whichever caret invoked history.
-        let undoTarget = redo ?? before
-        undoManager?.registerUndo(withTarget: self) {
-            $0.multiApply(
-                inverse,
-                after: undoTarget.selections,
-                redo: destination,
-                afterSnapshot: undoTarget
+        if allowedUndo && undoable {
+            var delta = 0
+            var inverse: [MultiSpan] = []
+            for (span, old) in applied.sorted(by: { $0.span.range.location < $1.span.range.location }) {
+                let length = (span.replacement as NSString).length
+                inverse.append(MultiSpan(
+                    range: NSRange(location: span.range.location + delta, length: length),
+                    replacement: old
+                ))
+                delta += length - span.range.length
+            }
+            // The inverse is registered after suppression ends. A selection
+            // mismatch must not lose valid text Undo once Source has changed.
+            outcome.inverse = MultiApplyOutcome.Inverse(
+                spans: inverse, undoTarget: redo ?? before, destination: destination
             )
         }
-        return true
+        guard multiRestoreSelections(destination),
+              multiSelectionSnapshotsEqual(multiSelectionSnapshot, destination)
+        else { return outcome }
+        return outcome
+    }
+
+    private func markedBacktickPreconditionIsCurrent(
+        _ accepted: AcceptedMarkedBacktick, unmarked: Bool = false
+    ) -> Bool {
+        let storageIsCurrent = textStorage.map { ObjectIdentifier($0) == accepted.storage } == true
+        let coordinatorIsCurrent = editorCoordinator.map {
+            ObjectIdentifier($0) == accepted.coordinator
+        } == true
+        guard string.utf16.elementsEqual(accepted.source.utf16),
+              storageIsCurrent, coordinatorIsCurrent
+        else { return false }
+        if unmarked {
+            return !hasMarkedText()
+        }
+        return hasMarkedText() && markedRange() == accepted.markedRange
+            && multiSelectionSnapshotsEqual(multiSelectionSnapshot, accepted.snapshot)
     }
 
     // MARK: Typing
@@ -615,7 +765,7 @@ extension NativeEditorTextView {
     /// IME and dictation: collapse to the primary selection first, then let
     /// AppKit own the marked text.
     override func setMarkedText(_ string: Any, selectedRange: NSRange, replacementRange: NSRange) {
-        if multiSelections.count > 1 { multiCollapse() }
+        if !hasMarkedText(), multiSelections.count > 1 { multiCollapse() }
         super.setMarkedText(string, selectedRange: selectedRange, replacementRange: replacementRange)
     }
 

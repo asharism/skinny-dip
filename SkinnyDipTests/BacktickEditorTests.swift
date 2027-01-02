@@ -22,6 +22,15 @@ struct BacktickEditorTests {
         harness.event { window.sendEvent(try! key(character, keyCode: keyCode, in: window)) }
     }
 
+    private func coreState(_ textView: NativeEditorTextView) -> EditorState {
+        let snapshot = textView.multiSelectionSnapshot
+        return EditorState(
+            text: textView.string,
+            selections: snapshot.selections.map { $0.range.location..<NSMaxRange($0.range) },
+            primaryIndex: snapshot.selections.firstIndex(where: \.isPrimary) ?? 0
+        )
+    }
+
     private func carets(_ textView: NativeEditorTextView) -> [Int] {
         textView.multiSelections.map { $0.range.location }.sorted()
     }
@@ -549,6 +558,134 @@ struct BacktickEditorTests {
         #expect(textView.selectionAffinity == before.affinity)
         #expect(!textView.multiSelectionSnapshot.usesNativeRanges)
         #expect(harness.undoRegistrationCount == afterType + 2)
+    }
+
+    @Test func declinedMarkedBacktickIsConsumedWithoutCompositionOrHistoryMutation() async throws {
+        let harness = makeHarness(text: "one two ")
+        defer { harness.teardown() }
+        let textView = try harness.focus()
+        textView.setSelectedRange(NSRange(location: 8, length: 0))
+        harness.event {
+            textView.setMarkedText("あ", selectedRange: NSRange(location: 1, length: 0), replacementRange: textView.selectedRange())
+        }
+        textView.multiExtras = [NSRange(location: 0, length: 3)]
+        harness.coordinator.acceptsNativeBacktickForTesting = false
+        let registrations = try #require(harness.undoRegistrationCount)
+        let before = textView.multiSelectionSnapshot
+        let source = textView.string
+        let markedRange = textView.markedRange()
+        let proposals = harness.coordinator.nativeLiteralDelegateCallCount
+
+        try type("`", harness)
+
+        #expect(textView.string == source, "A veto consumes its owned event without unmarking, writing, or falling through")
+        #expect(textView.hasMarkedText())
+        #expect(textView.markedRange() == markedRange)
+        #expect(textView.multiSelectionSnapshotsEqual(textView.multiSelectionSnapshot, before))
+        #expect(harness.undoRegistrationCount == registrations)
+        #expect(harness.coordinator.nativeLiteralDelegateCallCount > proposals)
+        #expect(!textView.multiApplying)
+        #expect(textView.markedKeyboardBacktickEvent == nil)
+    }
+
+    @Test func markedVectorBacktickMovesAllMarkersWithoutDoingNativeTextWork() async throws {
+        let harness = makeHarness(text: "`a``b`")
+        defer { harness.teardown() }
+        let textView = try harness.focus()
+        textView.setSelectedRange(NSRange(location: 3, length: 0))
+        harness.event {
+            textView.setMarkedText(
+                "`", selectedRange: NSRange(location: 1, length: 0),
+                replacementRange: NSRange(location: 3, length: 0)
+            )
+        }
+        try #require(textView.hasMarkedText())
+        try #require(textView.selectedRange() == NSRange(location: 3, length: 0))
+        textView.multiExtras = [NSRange(location: 3, length: 0)]
+        let coreInput = coreState(textView)
+        let edit = try #require(MarkdownEditing.typeBacktick(in: coreInput))
+        let expected = edit.applied(to: coreInput)
+        #expect(coreInput.selections == [3..<3, 2..<2])
+        #expect(coreInput.primaryIndex == 1)
+        #expect(edit.spans.count == 2)
+        #expect(edit.spans.allSatisfy { $0.range.isEmpty && $0.replacement.isEmpty })
+        #expect(expected.text == "`a``b`")
+        #expect(expected.selections == [3..<3, 4..<4])
+        #expect(expected.primaryIndex == 1)
+        let registrations = try #require(harness.undoRegistrationCount)
+        let proposals = harness.coordinator.nativeLiteralDelegateCallCount
+        let markers = textView.debugBacktickOneTickNoOpMarkerCount
+        let real = textView.debugBacktickOneTickLiteralProposalCount
+
+        try type("`", harness)
+
+        #expect(textView.string == expected.text)
+        try #require(expected.primaryIndex == 1)
+        #expect(textView.selectedRange() == NSRange(location: 4, length: 0))
+        #expect(textView.multiExtras == [NSRange(location: 3, length: 0)])
+        #expect(!textView.hasMarkedText())
+        #expect(harness.undoRegistrationCount == registrations)
+        #expect(harness.coordinator.nativeLiteralDelegateCallCount == proposals)
+        #expect(textView.debugBacktickOneTickNoOpMarkerCount == markers + 2)
+        #expect(textView.debugBacktickOneTickLiteralProposalCount == real)
+    }
+
+    @Test func mixedMarkedSpansUseRealDelegateProposalsAndPreserveMarkerDestinations() async throws {
+        let harness = makeHarness(text: "`one` x")
+        defer { harness.teardown() }
+        let textView = try harness.focus()
+        textView.setSelectedRange(NSRange(location: 4, length: 0))
+        harness.event {
+            textView.setMarkedText(
+                "`", selectedRange: NSRange(location: 1, length: 0),
+                replacementRange: NSRange(location: 4, length: 0)
+            )
+        }
+        try #require(textView.hasMarkedText())
+        try #require(textView.selectedRange() == NSRange(location: 5, length: 0))
+        textView.multiExtras = [NSRange(location: 8, length: 1)]
+        let before = textView.multiSelectionSnapshot
+        let source = textView.string
+        let coreInput = coreState(textView)
+        let edit = try #require(MarkdownEditing.typeBacktick(in: coreInput))
+        let expected = edit.applied(to: coreInput)
+        #expect(textView.string == "`one`` x")
+        #expect(coreInput.selections == [7..<8, 5..<5])
+        #expect(coreInput.primaryIndex == 0)
+        #expect(edit.spans.count == 3)
+        #expect(edit.spans.contains { $0.range == 5..<5 && $0.replacement.isEmpty })
+        #expect(edit.spans.contains { $0.range == 7..<7 && $0.replacement == "`" })
+        #expect(edit.spans.contains { $0.range == 8..<8 && $0.replacement == "`" })
+        #expect(expected.text == "`one`` `x`")
+        #expect(expected.selections == [8..<9, 6..<6])
+        #expect(expected.primaryIndex == 0)
+        let registrations = try #require(harness.undoRegistrationCount)
+        let proposals = harness.coordinator.nativeLiteralDelegateCallCount
+        let markers = textView.debugBacktickOneTickNoOpMarkerCount
+        let real = textView.debugBacktickOneTickLiteralProposalCount
+
+        try type("`", harness)
+
+        #expect(textView.string == expected.text)
+        #expect(textView.selectedRange() == NSRange(location: 6, length: 0))
+        #expect(textView.multiExtras == [NSRange(location: 8, length: 1)])
+        #expect(!textView.hasMarkedText())
+        #expect(!textView.multiApplying)
+        #expect(textView.multiSelectionSnapshot.affinity == before.affinity)
+        #expect(textView.debugBacktickOneTickNoOpMarkerCount == markers + 1)
+        #expect(textView.debugBacktickOneTickLiteralProposalCount == real + 2)
+        #expect(harness.coordinator.nativeLiteralDelegateCallCount == proposals + 2)
+        #expect(harness.undoRegistrationCount == registrations + 1)
+        let typed = textView.string
+        textView.undoManager?.undo()
+        #expect(textView.string == source)
+        #expect(typed == expected.text)
+        textView.undoManager?.redo()
+        #expect(textView.string == typed)
+        #expect(textView.selectedRange() == NSRange(location: 6, length: 0))
+        #expect(textView.multiExtras == [NSRange(location: 8, length: 1)])
+        #expect(textView.markedKeyboardBacktickEvent == nil)
+        #expect(!textView.multiApplying)
     }
 
     @Test func oneHundredMixedNativeLinesRoundTripEveryRangeInOneUndo() throws {

@@ -1,4 +1,9 @@
 #if os(macOS)
+enum MarkedKeyboardBacktickEvent {
+    case pending
+    case declined
+    case owned
+}
 import AppKit
 import MarkdownCore
 
@@ -37,6 +42,25 @@ final class NativeEditorTextView: NSTextView, EditorResponder {
     /// in AppKit's `selectedRanges`.
     var occurrenceTerm: String?
     var occurrenceWholeWord = false
+    struct OccurrenceSelectionOwner: Equatable {
+        let primary: NSRange
+        let ranges: Set<NSRange>
+        let source: String
+        let affinity: NSSelectionAffinity
+        let term: String
+        let wholeWord: Bool
+    }
+    var occurrenceSelectionOwner: OccurrenceSelectionOwner?
+    /// The exact marked-key transaction accepted at the native boundary.
+    var isHandlingKeyDown = false
+    @MainActor var markedKeyboardBacktickEvent: MarkedKeyboardBacktickEvent?
+    /// Core admission and the retained edit live for this native event only.
+    var pendingMarkedBacktick: AcceptedMarkedBacktick?
+    var correctingHardLFUpstreamAffinity = false
+    #if DEBUG
+    var debugBacktickOneTickLiteralProposalCount = 0
+    var debugBacktickOneTickNoOpMarkerCount = 0
+    #endif
     var occurrenceAdded: [NSRange] = []
     /// Where Add Next searches next, independently of removable logical
     /// matches. A retained non-occurrence may occupy this old search position
