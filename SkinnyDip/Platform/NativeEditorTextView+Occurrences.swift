@@ -131,7 +131,10 @@ extension NativeEditorTextView {
             // logical state, not the physical selection. Undo this ordinary
             // addition must return to that initialized session. Lone-caret
             // expansion above deliberately retains its command-entry state.
-            before = occurrenceSelectionState()
+            // Use the already validated command-entry selections: setting the
+            // new term intentionally retires a prior text-edit declaration,
+            // but cannot change which exact range was the semantic primary.
+            before = occurrenceSelectionState(preserving: selections)
         }
         let primary = occurrenceSearchCursor ?? (continuingSession ? occurrenceAdded.last ?? currentPrimary : currentPrimary)
         guard let term = occurrenceTerm else { return }
@@ -439,9 +442,17 @@ extension NativeEditorTextView {
         return true
     }
 
-    private func occurrenceSelectionState() -> OccurrenceSelectionStep.State {
-        OccurrenceSelectionStep.State(
-            selections: multiSelectionSnapshot,
+    private func occurrenceSelectionState(
+        preserving commandEntrySelections: [(range: NSRange, isPrimary: Bool)]? = nil
+    ) -> OccurrenceSelectionStep.State {
+        let current = multiSelectionSnapshot
+        let selections = commandEntrySelections.map {
+            MultiSelectionSnapshot(
+                selections: $0, affinity: current.affinity, usesNativeRanges: current.usesNativeRanges
+            )
+        } ?? current
+        return OccurrenceSelectionStep.State(
+            selections: selections,
             term: occurrenceTerm,
             wholeWord: occurrenceWholeWord,
             added: occurrenceAdded,
@@ -565,9 +576,11 @@ extension NativeEditorTextView {
 
     override func cancelOperation(_ sender: Any?) {
         if multiSelections.count > 1 {
-            // Keep the primary: the occurrence session's last-added selection,
-            // else the last caret in document order.
-            let primary = occurrenceAdded.last ?? selectedRange()
+            // Keep the occurrence session's last-added selection, else retain
+            // the exact Core text-edit primary proven for these native ranges.
+            // Physical document-first AppKit order is not semantic identity.
+            let primary = validatedTextEditLogicalPrimary(ranges: selectedRanges.map(\.rangeValue))
+                ?? occurrenceAdded.last ?? multiSelections.first(where: \.isPrimary)?.range ?? selectedRange()
             occurrenceSessionEndedByExternalSelection()
             multiBreakTyping()
             multiSetSelections([(primary, true)])
@@ -601,16 +614,26 @@ extension NativeEditorTextView {
     }
 
     func validatedTextEditLogicalPrimary(ranges: [NSRange]) -> NSRange? {
+        // An exact accepted nonempty native plural or explicit custom-caret
+        // snapshot may carry semantic identity, never ownership or a session.
+        let allRanges = ranges + multiExtras
+        let hasExactMembership: Bool = {
+            if ranges.count > 1 {
+                return multiExtras.isEmpty && allRanges.allSatisfy { $0.length > 0 }
+            }
+            return ranges.count == 1 && allRanges.count > 1
+                && ranges[0].length == 0
+        }()
         guard let declaration = textEditLogicalPrimary,
               occurrenceSelectionOwner == nil, occurrenceTerm == nil,
               occurrenceAdded.isEmpty, occurrenceSearchCursor == nil,
               occurrenceSelectionHistory.isEmpty, occurrenceSelectAllHistory == nil,
-              occurrenceRestartSeed == nil, multiExtras.isEmpty,
-              ranges.count > 1, ranges.count == declaration.ranges.count,
-              Set(ranges) == declaration.ranges,
+              occurrenceRestartSeed == nil, hasExactMembership,
+              allRanges.count == declaration.ranges.count,
+              allRanges.count == Set(allRanges).count,
+              Set(allRanges) == declaration.ranges,
               declaration.source.utf16.elementsEqual(string.utf16),
               declaration.affinity == selectionAffinity,
-              declaration.primary.length > 0,
               declaration.ranges.contains(declaration.primary),
               selectedRange() != declaration.primary
         else { return nil }
@@ -623,14 +646,28 @@ extension NativeEditorTextView {
         from snapshot: MultiSelectionSnapshot, declaredPrimary: NSRange
     ) -> Bool {
         let actual = selectedRanges.map(\.rangeValue)
-        guard snapshot.usesNativeRanges, declaredPrimary.length > 0,
-              declaredPrimary != selectedRange(),
+        let allActual = actual + multiExtras
+        let nonemptyNative = snapshot.usesNativeRanges && actual.count > 1
+        let customCarets = !snapshot.usesNativeRanges && actual.count == 1
+            && allActual.count > 1 && allActual.allSatisfy { $0.length == 0 }
+        let expected: [NSRange]
+        if nonemptyNative {
+            expected = snapshot.selections.map(\.range).filter { $0.length > 0 }
+                .sorted(by: { $0.location < $1.location })
+        } else {
+            expected = snapshot.selections.map(\.range).min(by: { $0.location < $1.location }).map { [$0] } ?? []
+        }
+        guard declaredPrimary != selectedRange(),
+              snapshot.logicalPrimaryAfterTextEdit == declaredPrimary,
               snapshot.selections.filter(\.isPrimary).map(\.range) == [declaredPrimary],
               snapshot.textEditSource?.utf16.elementsEqual(string.utf16) == true,
-              actual.count > 1, actual.count == snapshot.selections.count,
-              Set(actual) == Set(snapshot.selections.map(\.range)),
-              snapshot.selections.allSatisfy { $0.range.length > 0 },
-              multiExtras.isEmpty, selectionAffinity == snapshot.affinity
+              (nonemptyNative || customCarets),
+              allActual.count == snapshot.selections.count,
+              Set(allActual).count == allActual.count,
+              Set(allActual) == Set(snapshot.selections.map(\.range)),
+              actual == expected,
+              snapshot.selections.allSatisfy({ $0.range.length > 0 }) || customCarets,
+              selectionAffinity == snapshot.affinity
         else { return false }
         // End the exact session explicitly, even while the Backtick
         // transaction suppresses the coordinator's ordinary selection cleanup.
@@ -642,7 +679,7 @@ extension NativeEditorTextView {
         occurrenceSearchCursor = nil
         clearOccurrenceSelectionHistory()
         textEditLogicalPrimary = TextEditLogicalPrimaryDeclaration(
-            primary: declaredPrimary, ranges: Set(actual),
+            primary: declaredPrimary, ranges: Set(allActual),
             source: string, affinity: selectionAffinity
         )
         guard validatedTextEditLogicalPrimary(ranges: actual) == declaredPrimary,

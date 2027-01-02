@@ -89,7 +89,10 @@ extension NativeEditorTextView {
             }
         }
         // Multi-Selection (#119): type at every selection.
-        if multiInsertText(string, replacementRange: replacementRange) { return }
+        if multiInsertText(
+            string, replacementRange: replacementRange,
+            preservingBacktickLogicalPrimary: isTypingFromKeyboard && typed == "`"
+        ) { return }
         // An insert the Multi-Selection declined (autocorrect, marked text):
         // collapse so no stale extra caret survives a single-selection insert.
         if multiSelections.count > 1, !hasMarkedText(), !isWritingToolsActive { multiCollapse() }

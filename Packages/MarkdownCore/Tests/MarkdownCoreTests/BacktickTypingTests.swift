@@ -96,6 +96,48 @@ struct BacktickTypingTests {
         #expect(edit.inverse(from: state).applied(to: after) == state)
     }
 
+    @Test func skipAndUnchangedRawLiteralKeepAllDisjointEdits() throws {
+        let source = "``a``"
+        #expect(MarkdownRawCode(source).inline == [0..<5])
+        for primaryIndex in 0..<2 {
+            let two = EditorState(text: source, selections: [3..<3, 4..<5], primaryIndex: primaryIndex)
+            let literal = try #require(MarkdownEditing.typeBacktick(in: two))
+            #expect(literal.spans == [TextEdit.Span(range: 4..<5, replacement: "`")])
+            #expect(literal.applied(to: two) == EditorState(
+                text: source, selections: [4..<4, 5..<5], primaryIndex: primaryIndex
+            ))
+            #expect(literal.inverse(from: two).applied(to: literal.applied(to: two)) == two)
+        }
+        let two = EditorState(text: source, selections: [3..<3, 4..<5], primaryIndex: 1)
+
+        let wrapSource = "`` `` y"
+        for primaryIndex in 0..<3 {
+            let state = EditorState(
+                text: wrapSource, selections: [3..<3, 4..<5, 6..<7], primaryIndex: primaryIndex
+            )
+            let edit = try #require(MarkdownEditing.typeBacktick(in: state))
+            // Keep the unchanged raw literal replacement; remove only the
+            // actual closer cursor marker, never unrelated selected text.
+            #expect(edit.spans == [
+                TextEdit.Span(range: 4..<5, replacement: "`"),
+                TextEdit.Span(range: 6..<6, replacement: "`"),
+                TextEdit.Span(range: 7..<7, replacement: "`"),
+            ])
+            #expect(edit.selections == [4..<4, 5..<5, 7..<8])
+            #expect(edit.primaryIndex == primaryIndex)
+            let after = edit.applied(to: state)
+            #expect(after == EditorState(
+                text: "`` `` `y`", selections: [4..<4, 5..<5, 7..<8], primaryIndex: primaryIndex
+            ))
+            #expect(edit.inverse(from: state).applied(to: after) == state)
+        }
+        #expect(MarkdownEditing.combineBacktick({ selection in
+            selection.selection.isEmpty ? .select(4..<4) : TextEdit(
+                range: 4..<5, replacement: "x", selection: 5..<5
+            )
+        }, in: two, rawCode: MarkdownRawCode(source)) == nil)
+    }
+
     @Test func nonemptySkipAndSameByteReplacementRemainOverlappingWrites() {
         let state = EditorState(text: "x ``y", selections: [3..<3, 4..<5], primaryIndex: 1)
         let command = { (selection: EditorState) in

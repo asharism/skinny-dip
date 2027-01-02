@@ -726,6 +726,15 @@ struct BacktickEditorTests {
         #expect(textView.multiSelectionSnapshotsEqual(textView.multiSelectionSnapshot, before))
         textView.undoManager?.redo()
         assertForward()
+
+        // Keep both original primary cases and add the three real-input
+        // collision (including a third ordinary wrap) under one selector.
+        for primary in 0..<2 {
+            try await unchangedRawLiteralRetainsItsRealProposalAndInverse(primary)
+        }
+        for primary in 0..<3 {
+            try await rawSkipAndOrdinaryWrapRetainEveryProposalAndInverse(primary)
+        }
     }
 
     @Test(arguments: [0, 1]) func skipBesideNonemptyRangeRetainsBothWrapProposals(_ primaryIndex: Int) async throws {
@@ -772,6 +781,105 @@ struct BacktickEditorTests {
         #expect(textView.multiSelectionSnapshotsEqual(textView.multiSelectionSnapshot, before))
         textView.undoManager?.redo()
         assertForward()
+    }
+
+    private func unchangedRawLiteralRetainsItsRealProposalAndInverse(_ primaryIndex: Int) async throws {
+        let original = "``a``"
+        let harness = makeHarness(text: original)
+        defer { harness.teardown() }
+        let textView = try harness.focus()
+        let caret = NSRange(location: 3, length: 0)
+        let rawLiteral = NSRange(location: 4, length: 1)
+        let ranges = [caret, rawLiteral]
+        textView.setSelectedRange(ranges[primaryIndex])
+        textView.multiExtras = [ranges[1 - primaryIndex]]
+        let before = textView.multiSelectionSnapshot
+        let core = coreState(textView)
+        #expect(core == EditorState(text: original, selections: [3..<3, 4..<5], primaryIndex: primaryIndex))
+        let edit = try #require(MarkdownEditing.typeBacktick(in: core))
+        #expect(edit.spans == [TextEdit.Span(range: 4..<5, replacement: "`")])
+        let expected = [NSRange(location: 4, length: 0), NSRange(location: 5, length: 0)]
+        let forward = EditorState(
+            text: original, selections: [4..<4, 5..<5], primaryIndex: primaryIndex
+        )
+        #expect(edit.applied(to: core) == forward)
+        #expect(edit.inverse(from: core).applied(to: forward) == core)
+        let proposals = harness.coordinator.nativeLiteralDelegateCallCount
+        let registrations = try #require(harness.undoRegistrationCount)
+        try type("`", harness)
+        let assertForward = {
+            #expect(textView.string == original)
+            #expect(textView.selectedRanges.map(\.rangeValue) == [expected[primaryIndex]])
+            #expect(textView.selectedRange() == expected[primaryIndex])
+            #expect(textView.multiSelections.map(\.range) == expected)
+            #expect(textView.multiSelections.map(\.isPrimary) == [primaryIndex == 0, primaryIndex == 1])
+        }
+        assertForward()
+        // The unchanged replacement is real text work, while the skip is not.
+        #expect(harness.coordinator.nativeLiteralDelegateCallCount == proposals + 1)
+        #expect(harness.undoRegistrationCount == registrations + 1)
+        textView.undoManager?.undo()
+        #expect(textView.string == original)
+        #expect(textView.multiSelectionSnapshotsEqual(textView.multiSelectionSnapshot, before))
+        textView.undoManager?.redo()
+        assertForward()
+    }
+
+    private func rawSkipAndOrdinaryWrapRetainEveryProposalAndInverse(_ primaryIndex: Int) async throws {
+        let original = "`` `` y"
+        let harness = makeHarness(text: original)
+        defer { harness.teardown() }
+        let textView = try harness.focus()
+        let caret = NSRange(location: 3, length: 0)
+        let rawLiteral = NSRange(location: 4, length: 1)
+        let word = NSRange(location: 6, length: 1)
+        let ranges = [caret, rawLiteral, word]
+        textView.setSelectedRange(ranges[primaryIndex])
+        textView.multiExtras = ranges.indices.filter { $0 != primaryIndex }.map { ranges[$0] }
+        let before = textView.multiSelectionSnapshot
+        let core = coreState(textView)
+        #expect(core.selections == [3..<3, 4..<5, 6..<7])
+        #expect(core.primaryIndex == primaryIndex)
+        let edit = try #require(MarkdownEditing.typeBacktick(in: core))
+        #expect(edit.spans == [
+            TextEdit.Span(range: 4..<5, replacement: "`"),
+            TextEdit.Span(range: 6..<6, replacement: "`"),
+            TextEdit.Span(range: 7..<7, replacement: "`"),
+        ])
+        let expected = [NSRange(location: 4, length: 0), NSRange(location: 5, length: 0), NSRange(location: 7, length: 1)]
+        #expect(edit.applied(to: core) == EditorState(
+            text: "`` `` `y`", selections: expected.map { $0.location..<NSMaxRange($0) }, primaryIndex: primaryIndex
+        ))
+        #expect(edit.inverse(from: core).applied(to: edit.applied(to: core)) == core)
+        let proposals = harness.coordinator.nativeLiteralDelegateCallCount
+        let registrations = try #require(harness.undoRegistrationCount)
+        let assertForward = {
+            #expect(textView.string == "`` `` `y`")
+            #expect(textView.selectedRange() == expected[primaryIndex])
+            #expect(textView.multiSelections.map(\.range) == expected)
+            #expect(textView.multiSelections.map(\.isPrimary) == (0..<3).map { $0 == primaryIndex })
+        }
+
+        // The raw literal really replaces one tick with one tick. It is not
+        // another cursor marker or a swallowed overlapping write.
+        try type("`", harness)
+        assertForward()
+        #expect(harness.coordinator.nativeLiteralDelegateCallCount == proposals + 3)
+        #expect(harness.undoRegistrationCount == registrations + 1)
+        textView.undoManager?.undo()
+        #expect(textView.string == original)
+        #expect(textView.multiSelectionSnapshotsEqual(textView.multiSelectionSnapshot, before))
+        textView.undoManager?.redo()
+        assertForward()
+        if primaryIndex == 2 {
+            let refusedBefore = textView.multiSelectionSnapshot
+            harness.coordinator.acceptsNativeBacktickForTesting = false
+            try type("`", harness)
+            #expect(textView.string == "`` `` `y`")
+            #expect(textView.multiSelectionSnapshotsEqual(textView.multiSelectionSnapshot, refusedBefore))
+            #expect(harness.coordinator.nativeLiteralDelegateCallCount == proposals + 6)
+            #expect(harness.undoRegistrationCount == registrations + 1)
+        }
     }
 
     @Test func oneHundredMixedNativeLinesRoundTripEveryRangeInOneUndo() throws {

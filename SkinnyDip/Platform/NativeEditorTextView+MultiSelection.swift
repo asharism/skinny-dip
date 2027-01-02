@@ -25,20 +25,23 @@ extension NativeEditorTextView {
     /// empty carets live in `multiExtras` because AppKit drops them.
     var multiSelections: [(range: NSRange, isPrimary: Bool)] {
         let ranges = selectedRanges.map(\.rangeValue)
-        if ranges.count > 1 {
-            // AppKit's native primary is document-first. Only the separately
-            // validated live occurrence owner may override its semantic flag.
-            // A Core Backtick edit and its inverse may preserve the same
-            // nonfirst primary without reviving occurrence session ownership.
-            let primary = validatedOccurrenceLogicalPrimary(ranges: ranges)
-                ?? validatedTextEditLogicalPrimary(ranges: ranges)
-                ?? selectedRange()
-            var flagged = ranges.map { (range: $0, isPrimary: false) }
-            // Only the first match is primary, even if AppKit ever hands us
-            // duplicate ranges.
-            if let index = flagged.firstIndex(where: { $0.range == primary }) {
+        // A source-bound text declaration also covers a literal edit's
+        // custom empty carets. In that case AppKit owns only its first caret.
+        var primary = validatedOccurrenceLogicalPrimary(ranges: ranges)
+        if primary == nil {
+            primary = validatedTextEditLogicalPrimary(ranges: ranges)
+        }
+        if ranges.count > 1 || primary != nil {
+            // AppKit's native primary is document-first. Only a separately
+            // validated text or occurrence declaration may override its flag.
+            let logical = ranges + multiExtras
+            var flagged = logical.map { (range: $0, isPrimary: false) }
+                .sorted { $0.range.location < $1.range.location }
+            let nativePrimary = primary ?? selectedRange()
+            // Only the first match is primary, including duplicate native ranges.
+            if let index = flagged.firstIndex(where: { $0.range == nativePrimary }) {
                 flagged[index].isPrimary = true
-            } else {
+            } else if !flagged.isEmpty {
                 flagged[flagged.count - 1].isPrimary = true
             }
             return flagged
@@ -196,7 +199,8 @@ extension NativeEditorTextView {
                 )
             }
         }
-        if snapshot.usesNativeRanges && merged.allSatisfy({ $0.range.length > 0 }) {
+        if snapshot.usesNativeRanges && (merged.allSatisfy({ $0.range.length > 0 })
+            || (snapshot.logicalPrimaryAfterTextEdit != nil && merged.count > 1)) {
             let canonical = merged.sorted { $0.range.location < $1.range.location }
             guard Set(merged.map(\.range)).count == merged.count else { return false }
             setSelectedRanges(
@@ -391,12 +395,28 @@ extension NativeEditorTextView {
             destination.affinity = before.affinity
             destination.usesNativeRanges = before.usesNativeRanges
         }
-        if afterSnapshot == nil, preservingBacktickLogicalPrimary {
-            destination.logicalPrimaryAfterTextEdit = livePrimary
-            destination.textEditSource = string
-        }
         let isMarker = { (span: MultiSpan) in span.range.length == 0 && span.replacement.isEmpty }
         let markersOnly = spans.allSatisfy(isMarker)
+        let logical = destination.selections.filter(\.isPrimary)
+        if preservingBacktickLogicalPrimary, let livePrimary, afterSnapshot == nil,
+           !markersOnly, !spans.contains(where: isMarker), logical.count == 1,
+           logical[0].range != destination.selections.map(\.range).min(by: {
+               $0.location < $1.location
+           }) {
+            destination.logicalPrimaryAfterTextEdit = logical[0].range
+            let mapped = TextEdit(
+                spans: spans.map { TextEdit.Span(range: $0.range.location..<NSMaxRange($0.range), replacement: $0.replacement) },
+                selections: destination.selections.map { $0.range.location..<NSMaxRange($0.range) },
+                primaryIndex: destination.selections.firstIndex(where: \.isPrimary) ?? 0
+            )
+            destination.textEditSource = mapped.applied(to: EditorState(
+                text: string, selection: livePrimary.location..<NSMaxRange(livePrimary)
+            )).text
+        }
+        // No-op marker spans are never text proposals. Both an explicit
+        // afterSnapshot and a literal replacement's old/new TextEdit can
+        // carry a source-bound primary; all other native snapshots leave
+        // these fields empty.
         guard !markersOnly || acceptedMarkedBacktick != nil else {
             multiRestoreSelections(destination, skipPrimaryAffinity: skipPrimaryAffinity)
             return MultiApplyOutcome()
@@ -589,7 +609,9 @@ extension NativeEditorTextView {
 
     /// Handles an insert at every selection. Returns false to leave the insert
     /// to the existing single-selection path.
-    func multiInsertText(_ string: Any, replacementRange: NSRange) -> Bool {
+    func multiInsertText(
+        _ string: Any, replacementRange: NSRange, preservingBacktickLogicalPrimary: Bool = false
+    ) -> Bool {
         guard multiActive,
               replacementRange.location == NSNotFound || replacementRange == selectedRange(),
               let text = (string as? String) ?? (string as? NSAttributedString)?.string,
@@ -626,7 +648,17 @@ extension NativeEditorTextView {
             }
             multiTypingSession = session
         } else {
-            _ = multiApply(spans, after: after)
+            // The ordinary all-literal Backtick fallback still owns one
+            // text-edit inverse. Preserve its previously proven nonfirst
+            // primary before the ordinary text lifecycle ends the session.
+            // A literal pair's two new carets are a custom Multi-Selection;
+            // its pre-edit nonempty occurrence ranges remain native on Undo.
+            _ = multiApply(
+                spans, after: after,
+                usesNativeRanges: preservingBacktickLogicalPrimary
+                    && after.count > 1 && after.allSatisfy({ $0.0.length == 0 }) ? false : nil,
+                preservingBacktickLogicalPrimary: preservingBacktickLogicalPrimary
+            )
         }
         return true
     }

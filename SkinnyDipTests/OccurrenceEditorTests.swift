@@ -1035,7 +1035,9 @@ struct OccurrenceEditorTests {
         #expect(coreAfter == EditorState(
             text: "`cat` one `cat` cat", selections: [1..<4, 11..<14], primaryIndex: 1
         ))
-        harness.press("`", [], keyCode: 50)
+        let registrations = try #require(harness.undoRegistrationCount)
+        harness.event { harness.press("`", [], keyCode: 50) }
+        #expect(harness.undoRegistrationCount == registrations + 1)
         let wrapped0 = NSRange(location: 1, length: 3)
         let wrapped8 = NSRange(location: 11, length: 3)
         let assertForward = {
@@ -1058,7 +1060,8 @@ struct OccurrenceEditorTests {
         }
         assertForward()
 
-        harness.press("z", .command, keyCode: 6)
+        let undoManager = try #require(textView.undoManager)
+        undoManager.undo()
         #expect(textView.string == "cat one cat cat")
         #expect(textView.selectedRanges.map(\.rangeValue) == [cat0, cat8])
         #expect(textView.selectedRange() == cat0)
@@ -1074,8 +1077,141 @@ struct OccurrenceEditorTests {
         #expect(textView.occurrenceSelectAllHistory == nil)
         #expect(textView.occurrenceAdded.isEmpty)
 
-        harness.press("z", [.command, .shift], keyCode: 6)
+        undoManager.redo()
         assertForward()
+
+        // With no live occurrence session, Esc retires the edit's semantic
+        // declaration but first captures its current nonfirst destination.
+        let forwardSnapshot = textView.multiSelectionSnapshot
+        textView.cancelOperation(nil)
+        #expect(textView.string == "`cat` one `cat` cat")
+        #expect(textView.selectedRange() == wrapped8)
+        #expect(textView.selectedRanges.map(\.rangeValue) == [wrapped8])
+        #expect(textView.multiSelectionSnapshot.logicalPrimaryAfterTextEdit == nil)
+        #expect(textView.multiSelectionSnapshot.textEditSource == nil)
+        #expect(textView.occurrenceAdded.isEmpty)
+        #expect(textView.occurrenceTerm == nil)
+        #expect(harness.undoRegistrationCount == registrations + 1)
+        #expect(textView.multiRestoreSelections(forwardSnapshot))
+        assertForward()
+
+        // Starting a fresh occurrence session retires the text declaration,
+        // not the semantic primary. Its exact Add predecessor retains cat11.
+        harness.press("d", .command, keyCode: 2)
+        let wrapped15 = NSRange(location: 15, length: 3)
+        #expect(textView.occurrenceTerm == "cat")
+        #expect(textView.occurrenceSearchCursor == wrapped15)
+        #expect(textView.occurrenceAdded == [wrapped0, wrapped15])
+        #expect(textView.selectedRange() == wrapped0)
+        #expect(textView.selectedRanges.map(\.rangeValue) == [wrapped0, wrapped8, wrapped15])
+        #expect(textView.occurrenceSelectionHistory.last?.before.term == "cat")
+        #expect(textView.occurrenceSelectionHistory.last?.before.added == [wrapped0])
+        #expect(textView.occurrenceSelectionHistory.last?.before.searchCursor == wrapped8)
+        #expect(textView.occurrenceSelectionHistory.last?.before.selections.selections.map {
+            [$0.range.location, $0.range.length, $0.isPrimary ? 1 : 0]
+        } == [[1, 3, 0], [11, 3, 1]])
+        #expect(harness.undoRegistrationCount == registrations + 1)
+        harness.press("u", .command, keyCode: 32)
+        #expect(textView.selectedRange() == wrapped0)
+        #expect(textView.selectedRanges.map(\.rangeValue) == [wrapped0, wrapped8])
+        #expect(textView.multiSelections.map { [$0.range.location, $0.range.length, $0.isPrimary ? 1 : 0] } == [
+            [1, 3, 0], [11, 3, 1],
+        ])
+        #expect(textView.occurrenceTerm == "cat")
+        #expect(textView.occurrenceSelectionOwner != nil)
+        #expect(textView.occurrenceSearchCursor == wrapped8)
+        #expect(textView.occurrenceAdded == [wrapped0])
+        #expect(textView.occurrenceSelectionHistory.isEmpty)
+        #expect(textView.validatedTextEditLogicalPrimary(
+            ranges: textView.selectedRanges.map(\.rangeValue)
+        ) == nil)
+        #expect(harness.undoRegistrationCount == registrations + 1)
+
+        // The all-literal raw fallback is a separate real input on the exact
+        // restored cat1/cat11 predecessor. Core correctly declines both raw
+        // replacements; one native edit replaces them with two literal ticks.
+        let literalSource = "`cat` one `cat` cat"
+        let literalHarness = NativeEditorHarness(text: literalSource, debugManagedInputHistory: true)
+        defer { literalHarness.teardown() }
+        let literalEditor = try literalHarness.focus()
+        let cat1 = NSRange(location: 1, length: 3)
+        let cat11 = NSRange(location: 11, length: 3)
+        let cat16 = NSRange(location: 16, length: 3)
+        literalEditor.setSelectedRange(NSRange(location: 1, length: 0))
+        literalHarness.press("d", .command, keyCode: 2)
+        literalEditor.multiRestoreSelections(NativeEditorTextView.MultiSelectionSnapshot(
+            selections: [(cat1, false), (cat11, true)], affinity: .upstream
+        ))
+        literalEditor.setSelectedRanges(
+            [cat11, cat1].map { NSValue(range: $0) },
+            affinity: .upstream, stillSelecting: false
+        )
+        literalHarness.press("d", .command, keyCode: 2)
+        #expect(literalEditor.occurrenceAdded == [cat1, cat16])
+        literalHarness.press("u", .command, keyCode: 32)
+        #expect(literalEditor.occurrenceTerm == "cat")
+        #expect(literalEditor.occurrenceAdded == [cat1])
+        #expect(literalEditor.occurrenceSearchCursor == NSRange(location: 1, length: 0))
+        #expect(literalEditor.validatedOccurrenceLogicalPrimary(
+            ranges: literalEditor.selectedRanges.map(\.rangeValue)
+        ) == cat11)
+        let literalCore = EditorState(text: literalSource, selections: [1..<4, 11..<14], primaryIndex: 1)
+        #expect(MarkdownEditing.typeBacktick(in: literalCore) == nil)
+        let literalBefore = literalEditor.multiSelectionSnapshot
+        // Live occurrence identity is not already an independent text proof.
+        #expect(literalBefore.logicalPrimaryAfterTextEdit == nil)
+        #expect(literalBefore.textEditSource == nil)
+        #expect(literalEditor.selectedRange() == cat1)
+        #expect(literalEditor.selectedRanges.map(\.rangeValue) == [cat1, cat11])
+        let literalProposals = literalHarness.coordinator.nativeLiteralDelegateCallCount
+        let literalRegistrations = try #require(literalHarness.undoRegistrationCount)
+        literalHarness.event { literalHarness.press("`", [], keyCode: 50) }
+        let literalCarets = [NSRange(location: 2, length: 0), NSRange(location: 10, length: 0)]
+        let assertLiteralForward = {
+            #expect(literalEditor.string == "`` one `` cat")
+            #expect(literalEditor.selectedRanges.map(\.rangeValue) == [literalCarets[0]])
+            #expect(literalEditor.selectedRange() == literalCarets[0])
+            #expect(literalEditor.multiSelections.map(\.range) == literalCarets)
+            #expect(literalEditor.multiSelections.map(\.isPrimary) == [false, true])
+            #expect(literalEditor.validatedTextEditLogicalPrimary(
+                ranges: literalEditor.selectedRanges.map(\.rangeValue)
+            ) == literalCarets[1])
+            #expect(literalEditor.multiSelectionSnapshot.logicalPrimaryAfterTextEdit == literalCarets[1])
+            #expect(literalEditor.multiSelectionSnapshot.textEditSource == literalEditor.string)
+            #expect(literalEditor.occurrenceTerm == nil)
+            #expect(literalEditor.occurrenceSelectionOwner == nil)
+            #expect(literalEditor.occurrenceRestartSeed == nil)
+            #expect(literalEditor.occurrenceSearchCursor == nil)
+            #expect(literalEditor.occurrenceSelectionHistory.isEmpty)
+            #expect(literalEditor.occurrenceSelectAllHistory == nil)
+            #expect(literalEditor.occurrenceAdded.isEmpty)
+        }
+        assertLiteralForward()
+        #expect(literalHarness.coordinator.nativeLiteralDelegateCallCount == literalProposals + 2)
+        #expect(literalHarness.undoRegistrationCount == literalRegistrations + 1)
+
+        let literalUndoManager = try #require(literalEditor.undoManager)
+        literalUndoManager.undo()
+        var literalInverse = literalBefore
+        literalInverse.logicalPrimaryAfterTextEdit = cat11
+        literalInverse.textEditSource = literalSource
+        #expect(literalEditor.string == literalSource)
+        #expect(literalEditor.selectedRange() == cat1)
+        #expect(literalEditor.selectedRanges.map(\.rangeValue) == [cat1, cat11])
+        #expect(literalEditor.multiSelectionSnapshotsEqual(literalEditor.multiSelectionSnapshot, literalInverse))
+        #expect(literalEditor.validatedTextEditLogicalPrimary(
+            ranges: literalEditor.selectedRanges.map(\.rangeValue)
+        ) == cat11)
+        #expect(literalEditor.occurrenceTerm == nil)
+        #expect(literalEditor.occurrenceSelectionOwner == nil)
+        #expect(literalEditor.occurrenceRestartSeed == nil)
+        #expect(literalEditor.occurrenceSearchCursor == nil)
+        #expect(literalEditor.occurrenceSelectionHistory.isEmpty)
+        #expect(literalEditor.occurrenceSelectAllHistory == nil)
+        #expect(literalEditor.occurrenceAdded.isEmpty)
+        literalUndoManager.redo()
+        assertLiteralForward()
+        #expect(literalHarness.undoRegistrationCount == literalRegistrations + 3)
     }
 
     @Test func splitUndoRestoresOrdinaryNativeRangesWithoutOccurrenceTerm() throws {

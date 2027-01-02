@@ -57,12 +57,22 @@ extension MarkdownEditing {
         if !backtickSkips.isEmpty {
             let skipRanges = backtickSkips.map { spans[$0].range }
             let duplicateClosers = Set(skipRanges).count != skipRanges.count
+            let source = state.text as NSString
             changes = spans.enumerated().filter { offset, marker in
                 guard backtickSkips.contains(offset), !duplicateClosers else { return true }
                 let literalCarets = spans.enumerated().filter { candidate, literal in
-                    candidate != offset && literal.range.isEmpty && literal.replacement == "`" &&
-                        (literal.range.lowerBound == marker.range.lowerBound ||
-                            literal.range.lowerBound == marker.range.lowerBound - 1)
+                    guard candidate != offset, literal.replacement == "`",
+                          literal.range.lowerBound == marker.range.lowerBound ||
+                            literal.range.lowerBound == marker.range.lowerBound - 1
+                    else { return false }
+                    // A raw selection containing one literal tick produces a
+                    // real, unchanged nonempty replacement. It collides with
+                    // the adjacent closer marker too, but is never discarded:
+                    // unlike the marker it retains its exact inverse and
+                    // native delegate proposal. Changed text remains an
+                    // ordinary overlapping write and declines below.
+                    return literal.range.isEmpty ||
+                        source.substring(with: NSRange(literal.range)) == literal.replacement
                 }
                 // A closer's zero-width marker has no delta, so the literal
                 // collision cannot displace it. Other earlier writes still

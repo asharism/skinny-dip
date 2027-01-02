@@ -184,12 +184,15 @@ extension NativeEditorTextView {
             for (range, isPrimary) in after where isPrimary && range.length > 0 {
                 logical = range
             }
-            destination = MultiSelectionSnapshot(
-                selections: after.map { (range: $0.0, isPrimary: $0.1) }, affinity: before.affinity,
-                usesNativeRanges: before.usesNativeRanges,
-                logicalPrimaryAfterTextEdit: logical,
-                textEditSource: edit.applied(to: state).text
-            )
+            if let logical,
+               logical != after.map(\.0).min(by: { $0.location < $1.location }) {
+                destination = MultiSelectionSnapshot(
+                    selections: after.map { (range: $0.0, isPrimary: $0.1) }, affinity: before.affinity,
+                    usesNativeRanges: before.usesNativeRanges,
+                    logicalPrimaryAfterTextEdit: logical,
+                    textEditSource: edit.applied(to: state).text
+                )
+            }
         }
         // One Backtick edit is still a native input transaction, even when it
         // has one span. multiApply keeps NSTextView's native inverse out of its
