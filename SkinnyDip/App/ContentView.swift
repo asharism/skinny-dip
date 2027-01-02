@@ -133,6 +133,9 @@ struct ContentView: View {
                 .padding(.top, metrics.cardPaddingTop)
                 closeRecoveryContent
             }
+            // The document shell outlives either zero-size maximized Card, so
+            // Editor and Preview copies share one visible failure host.
+            .pasteFailureFeedback(documentID: documentID)
             .overlay(alignment: .bottomTrailing) {
                 // With Preview visible, put its disclosure beside the copy confirmation,
                 // not in a separate window-level overlay competing with WKWebView.
@@ -309,7 +312,6 @@ struct ContentView: View {
         } footer: {
             editorFooter
         }
-        .pasteFailureFeedback(documentID: documentID)
     }
 
     private var previewCard: some View {

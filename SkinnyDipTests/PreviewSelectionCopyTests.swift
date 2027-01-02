@@ -69,7 +69,7 @@ struct PreviewSelectionCopyTests {
             range.setStart(items[0].firstChild, 1);
             range.setEnd(items[1].firstChild, 2);
             """)
-        await webView.copySelection(.plain).value
+        #expect(await webView.copySelection(.plain).value)
         #expect(pasteboard.onlyFlavors == [.string])
         #expect(pasteboard.string(forType: .string) == "- one\n- two")
     }
@@ -80,8 +80,8 @@ struct PreviewSelectionCopyTests {
         let webView = try await Self.loadedPreview()
         webView.pasteboard = pasteboard
         webView.markdown = Self.markdown
-        MacClipboard(pasteboard: pasteboard).write(plainText: "before")
-        await webView.copySelection(.plain).value
+        #expect(MacClipboard(pasteboard: pasteboard).write(plainText: "before"))
+        #expect(!(await webView.copySelection(.plain).value))
         #expect(pasteboard.string(forType: .string) == "before")
     }
 
@@ -92,7 +92,7 @@ struct PreviewSelectionCopyTests {
         let webView = try await Self.loadedPreview()
         webView.pasteboard = pasteboard
         webView.markdown = Self.markdown
-        await webView.copySelection(.richText).value
+        #expect(await webView.copySelection(.richText).value)
         #expect(pasteboard.string(forType: .string) == Self.markdown)
         #expect(pasteboard.data(forType: .html) != nil)
     }
@@ -148,7 +148,7 @@ struct PreviewSelectionCopyTests {
         }
 
         window.makeFirstResponder(nil)
-        MacClipboard(pasteboard: pasteboard).write(plainText: "before")
+        #expect(MacClipboard(pasteboard: pasteboard).write(plainText: "before"))
         #expect(!webView.performKeyEquivalent(with: try key("c", .command)))
 
         // Focusing the page clears its selection, so select after focusing.

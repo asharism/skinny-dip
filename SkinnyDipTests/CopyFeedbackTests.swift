@@ -210,6 +210,8 @@ struct CopyFeedbackTests {
         }
         #expect(status.confirmation == CopyKind.richText.confirmation)
         #expect(status.omissions == omissions)
+        status.toggleOmissionDetails()
+        #expect(status.omissionsExpanded)
 
         CopyFailureStatus.post(documentID: other)
         PasteFailureStatus.post(documentID: id)

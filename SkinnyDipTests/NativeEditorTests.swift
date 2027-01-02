@@ -358,7 +358,7 @@ struct NativeEditorTests {
         defer { harness.teardown() }
         harness.textView.pasteboard = pasteboard
 
-        MacClipboard(pasteboard: pasteboard).write(CopyAsRichText.payload(for: "# Notes\n\n* starred_item\n"))
+        #expect(MacClipboard(pasteboard: pasteboard).write(CopyAsRichText.payload(for: "# Notes\n\n* starred_item\n")))
         harness.event { harness.textView.insertMarkdownFromPasteboard(plain: false) }
         #expect(harness.textView.string == "# Notes\n\n* starred_item\n")
     }
@@ -753,7 +753,7 @@ struct NativeEditorTests {
         let harness = NativeEditorHarness(text: "one **two** three")
         defer { harness.teardown() }
         harness.textView.pasteboard = pasteboard
-        MacClipboard(pasteboard: pasteboard).write(plainText: "before")
+        #expect(MacClipboard(pasteboard: pasteboard).write(plainText: "before"))
 
         harness.textView.setSelectedRange(NSRange(location: 3, length: 0))
         harness.textView.copy(nil)

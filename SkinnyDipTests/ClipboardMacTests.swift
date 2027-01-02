@@ -20,7 +20,7 @@ struct ClipboardMacTests {
         preview.pasteboard = pasteboard
         defer { pasteboard.releaseGlobally() }
 
-        await preview.copySelection(.richText).value
+        #expect(await preview.copySelection(.richText).value)
         #expect(prepareCount == 1)
         #expect(pasteboard.string(forType: .string) == current)
         let html = try #require(pasteboard.string(forType: .html))
@@ -217,83 +217,69 @@ struct ClipboardMacTests {
 
     @Test func copyFailuresAreDocumentScopedAndRetriesPreserveEveryByte() throws {
         let id = UUID()
-        var successKinds: [String] = []
-        var failureDocuments: [UUID?] = []
-        var failureMessages: [String?] = []
-        let successObserver = NotificationCenter.default.addObserver(forName: .skinnyDipDidCopy, object: nil, queue: nil) {
-            guard $0.userInfo?["documentID"] as? String == id.uuidString else { return }
-            if let kind = $0.userInfo?["kind"] as? String { successKinds.append(kind) }
-        }
-        let failureObserver = NotificationCenter.default.addObserver(forName: .skinnyDipCopyFailed, object: nil, queue: nil) {
-            guard $0.object as? UUID == id else { return }
-            failureDocuments.append($0.object as? UUID)
-            failureMessages.append($0.userInfo?["message"] as? String)
-        }
-        defer {
-            NotificationCenter.default.removeObserver(successObserver)
-            NotificationCenter.default.removeObserver(failureObserver)
-        }
-
-        let markdown = "cat\n\n![Local](one.png) and [link](ftp://example.com)"
-        let selection = try #require(markdown.range(of: "![Local](one.png)"))
+        let recorder = CopyFeedbackRecorder(documentID: id)
+        let markdown = "# Cafe\u{0301}\n\n![Local](one.png) and [link](ftp://example.com)"
+        let selection = markdown.startIndex..<markdown.endIndex
         let ns = markdown as NSString
-        let multiRanges = [ns.range(of: "cat"), ns.range(of: "[link](ftp://example.com)")].map {
+        let multiRanges = [ns.range(of: "# Cafe\u{0301}"), ns.range(of: "[link](ftp://example.com)")].map {
             $0.location..<NSMaxRange($0)
         }
-        let operations: [(name: String, kind: String, write: (any Clipboard) -> Bool)] = [
-            ("plain", "markdown", { CopyWriter.write(.plain, markdown: markdown, selection: selection, documentID: id, clipboard: $0) }),
-            ("rich", "richText", { CopyWriter.write(.richText, markdown: markdown, selection: selection, documentID: id, clipboard: $0) }),
-            ("HTML", "html", { CopyWriter.write(.html, markdown: markdown, selection: selection, documentID: id, clipboard: $0) }),
-            ("rich convenience", "richText", { CopyWriter.writeRichText(markdown: markdown, selection: selection, documentID: id, clipboard: $0) }),
-            ("split Markdown", "markdown", { CopyWriter.writeMarkdown(markdown: markdown, selection: selection, documentID: id, clipboard: $0) }),
-            ("multi plain", "markdown", { CopyWriter.writeMultiSelection(.plain, ranges: multiRanges, in: markdown, documentID: id, clipboard: $0) }),
-            ("multi rich", "richText", { CopyWriter.writeMultiSelection(.richText, ranges: multiRanges, in: markdown, documentID: id, clipboard: $0) }),
-            ("multi HTML", "html", { CopyWriter.writeMultiSelection(.html, ranges: multiRanges, in: markdown, documentID: id, clipboard: $0) }),
+        let operations: [(name: String, kind: String, richPayload: Bool, write: (any Clipboard) -> Bool)] = [
+            ("plain", "markdown", false, { CopyWriter.write(.plain, markdown: markdown, selection: selection, documentID: id, clipboard: $0) }),
+            ("rich", "richText", true, { CopyWriter.write(.richText, markdown: markdown, selection: selection, documentID: id, clipboard: $0) }),
+            ("HTML", "html", false, { CopyWriter.write(.html, markdown: markdown, selection: selection, documentID: id, clipboard: $0) }),
+            ("rich convenience", "richText", true, { CopyWriter.writeRichText(markdown: markdown, selection: selection, documentID: id, clipboard: $0) }),
+            ("split Markdown", "markdown", false, { CopyWriter.writeMarkdown(markdown: markdown, selection: selection, documentID: id, clipboard: $0) }),
+            ("multi plain", "markdown", false, { CopyWriter.writeMultiSelection(.plain, ranges: multiRanges, in: markdown, documentID: id, clipboard: $0) }),
+            ("multi rich", "richText", true, { CopyWriter.writeMultiSelection(.richText, ranges: multiRanges, in: markdown, documentID: id, clipboard: $0) }),
+            ("multi HTML", "html", false, { CopyWriter.writeMultiSelection(.html, ranges: multiRanges, in: markdown, documentID: id, clipboard: $0) }),
         ]
 
         for operation in operations {
             let clipboard = RecordingClipboard()
             clipboard.writeResult = false
-            let successCount = successKinds.count
-            let failureCount = failureMessages.count
+            let successCount = recorder.successKinds.count
+            let failureCount = recorder.failureMessages.count
 
-            #expect(!operation.write(clipboard), operation.name)
-            #expect(clipboard.attempts == 1, operation.name)
-            #expect(successKinds.count == successCount, "Failed \(operation.name) reported success")
-            #expect(failureMessages.count == failureCount + 1, "Failed \(operation.name) must report exactly once")
-            #expect(failureDocuments.last == id, operation.name)
-            #expect(failureMessages.last == CopyFailureStatus.message, operation.name)
-            let failedPayload = clipboard.payload
-            let failedPlainText = clipboard.plainText
+            #expect(!operation.write(clipboard), "\(operation.name)")
+            #expect(clipboard.attempts == 1, "\(operation.name)")
+            #expect(recorder.successKinds.count == successCount, "Failed \(operation.name) reported success")
+            #expect(recorder.failureMessages.count == failureCount + 1, "Failed \(operation.name) must report exactly once")
+            #expect(recorder.failureDocuments.last == id, "\(operation.name)")
+            #expect(recorder.failureMessages.last == CopyFailureStatus.message, "\(operation.name)")
+            let failedPayloadBytes = clipboard.payload.map { (html: Data($0.html.utf8), markdown: Data($0.plainText.utf8)) }
+            let failedPlainTextBytes = clipboard.plainText.map { Data($0.utf8) }
+            let copiedMarkdownBytes = failedPayloadBytes?.markdown ?? failedPlainTextBytes
+            #expect(copiedMarkdownBytes?.range(of: Data("Cafe\u{0301}".utf8)) != nil,
+                    "Decomposed UTF-8 must be present in the payload: \(operation.name)")
+            if operation.richPayload {
+                #expect(failedPayloadBytes?.html.isEmpty == false, "\(operation.name)")
+                #expect(failedPayloadBytes?.markdown.isEmpty == false, "\(operation.name)")
+                #expect(failedPlainTextBytes == nil, "\(operation.name)")
+            } else {
+                #expect(failedPayloadBytes == nil, "\(operation.name)")
+                #expect(failedPlainTextBytes?.isEmpty == false, "\(operation.name)")
+            }
 
             clipboard.writeResult = true
             #expect(operation.write(clipboard), "Retrying \(operation.name)")
-            #expect(clipboard.attempts == 2, operation.name)
-            #expect(successKinds.count == successCount + 1, operation.name)
-            #expect(successKinds.last == operation.kind, operation.name)
-            #expect(failureMessages.count == failureCount + 1, "A successful retry must not report failure: \(operation.name)")
-            #expect(clipboard.payload?.html == failedPayload?.html, "HTML bytes changed on retry: \(operation.name)")
-            #expect(clipboard.payload?.plainText == failedPayload?.plainText, "Markdown bytes changed on retry: \(operation.name)")
-            #expect(clipboard.plainText == failedPlainText, "Plain/HTML bytes changed on retry: \(operation.name)")
+            #expect(clipboard.attempts == 2, "\(operation.name)")
+            #expect(recorder.successKinds.count == successCount + 1, "\(operation.name)")
+            #expect(recorder.successKinds.last == operation.kind, "\(operation.name)")
+            #expect(recorder.failureMessages.count == failureCount + 1, "A successful retry must not report failure: \(operation.name)")
+            let retryPayloadBytes = clipboard.payload.map { (html: Data($0.html.utf8), markdown: Data($0.plainText.utf8)) }
+            #expect(retryPayloadBytes?.html == failedPayloadBytes?.html, "HTML UTF-8 bytes changed on retry: \(operation.name)")
+            #expect(retryPayloadBytes?.markdown == failedPayloadBytes?.markdown, "Markdown UTF-8 bytes changed on retry: \(operation.name)")
+            #expect(clipboard.plainText.map { Data($0.utf8) } == failedPlainTextBytes, "Plain/HTML UTF-8 bytes changed on retry: \(operation.name)")
         }
-        #expect(successKinds.count == operations.count)
-        #expect(failureMessages == Array(repeating: Optional(CopyFailureStatus.message), count: operations.count))
-        #expect(failureDocuments == Array(repeating: Optional(id), count: operations.count))
+        #expect(recorder.successKinds.count == operations.count)
+        #expect(recorder.failureMessages == Array(repeating: Optional(CopyFailureStatus.message), count: operations.count))
+        #expect(recorder.failureDocuments == Array(repeating: Optional(id), count: operations.count))
     }
 
     @Test func noSelectionCopyIsMuteAndNeverCallsTheClipboard() {
         let id = UUID()
-        var feedback = 0
-        let successObserver = NotificationCenter.default.addObserver(forName: .skinnyDipDidCopy, object: nil, queue: nil) {
-            if $0.userInfo?["documentID"] as? String == id.uuidString { feedback += 1 }
-        }
-        let failureObserver = NotificationCenter.default.addObserver(forName: .skinnyDipCopyFailed, object: nil, queue: nil) {
-            if $0.object as? UUID == id { feedback += 1 }
-        }
-        defer {
-            NotificationCenter.default.removeObserver(successObserver)
-            NotificationCenter.default.removeObserver(failureObserver)
-        }
+        let recorder = CopyFeedbackRecorder(documentID: id)
         let markdown = "nothing selected"
         let selections: [Range<String.Index>?] = [nil, markdown.startIndex..<markdown.startIndex]
         for selection in selections {
@@ -306,7 +292,7 @@ struct ClipboardMacTests {
         carets.writeResult = false
         #expect(!CopyWriter.writeMultiSelection(.plain, ranges: [0..<0, 4..<4], in: markdown, documentID: id, clipboard: carets))
         #expect(carets.attempts == 0)
-        #expect(feedback == 0)
+        #expect(recorder.feedbackCount == 0)
     }
 
     @Test func everyRichFlavorFailureAndObjectWriteFailureReturnsFalse() {
@@ -332,6 +318,48 @@ struct ClipboardMacTests {
     }
 }
 
+/// Records the synchronous notifications sent by main-actor copy commands.
+/// The explicit bridge avoids mutating captured locals in @Sendable observer blocks.
+@MainActor
+private final class CopyFeedbackRecorder {
+    let documentID: UUID
+    var successKinds: [String] = []
+    var failureDocuments: [UUID?] = []
+    var failureMessages: [String?] = []
+    private var observers: [NSObjectProtocol] = []
+
+    var feedbackCount: Int { successKinds.count + failureMessages.count }
+
+    init(documentID: UUID) {
+        self.documentID = documentID
+        let documentID = self.documentID
+        for name in [Notification.Name.skinnyDipDidCopy, .skinnyDipCopyFailed] {
+            let observer = NotificationCenter.default.addObserver(forName: name, object: nil, queue: nil) { [weak self] note in
+                let matches = note.name == .skinnyDipDidCopy
+                    ? note.userInfo?["documentID"] as? String == documentID.uuidString
+                    : note.object as? UUID == documentID
+                guard matches else { return }
+                MainActor.assumeIsolated { self?.record(note) }
+            }
+            observers.append(observer)
+        }
+    }
+
+    deinit {
+        observers.forEach(NotificationCenter.default.removeObserver)
+    }
+
+    private func record(_ note: Notification) {
+        if note.name == .skinnyDipDidCopy {
+            if let kind = note.userInfo?["kind"] as? String { successKinds.append(kind) }
+        } else {
+            failureDocuments.append(note.object as? UUID)
+            failureMessages.append(note.userInfo?["message"] as? String)
+        }
+    }
+}
+
+@MainActor
 private final class RecordingClipboard: Clipboard {
     var payload: CopyPayload?
     var plainText: String?

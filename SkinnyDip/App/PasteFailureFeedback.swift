@@ -19,7 +19,8 @@ enum CopyFailureStatus {
 }
 
 /// The one visual host and one explicit VoiceOver announcement shared by copy
-/// and paste failures. This is not an additional automatic announcement.
+/// and paste failures at the document shell, including a maximized Preview.
+/// This is not an additional automatic announcement.
 private enum FailureFeedback {
     static func post(_ message: String, documentID: UUID?, name: Notification.Name) {
         NotificationCenter.default.post(name: name, object: documentID, userInfo: ["message": message])
@@ -43,6 +44,7 @@ extension Notification.Name {
 struct PasteFailureFeedbackHost: ViewModifier {
     @Environment(\.metrics) private var metrics
     @State private var message: String?
+    @State private var isCopyFailure = false
     @State private var clearTask: Task<Void, Never>?
     let documentID: UUID
 
@@ -65,7 +67,8 @@ struct PasteFailureFeedbackHost: ViewModifier {
                 .merge(with: NotificationCenter.default.publisher(for: .skinnyDipCopyFailed))
         ) { note in
             guard note.object as? UUID == documentID else { return }
-            let fallback = note.name == .skinnyDipCopyFailed ? CopyFailureStatus.message : PasteFailureStatus.message
+            isCopyFailure = note.name == .skinnyDipCopyFailed
+            let fallback = isCopyFailure ? CopyFailureStatus.message : PasteFailureStatus.message
             message = note.userInfo?["message"] as? String ?? fallback
             clearTask?.cancel()
             clearTask = Task {
@@ -73,6 +76,17 @@ struct PasteFailureFeedbackHost: ViewModifier {
                 guard !Task.isCancelled else { return }
                 message = nil
             }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .skinnyDipDidCopy)) { note in
+            // A successful retry supersedes its copy error, not a paste error or
+            // a different document's failure. This clears state, not another
+            // accessibility announcement.
+            guard isCopyFailure,
+                  CopyFeedback.message(in: note, documentID: documentID) != nil
+            else { return }
+            message = nil
+            isCopyFailure = false
+            clearTask?.cancel()
         }
         .onDisappear { clearTask?.cancel() }
     }
