@@ -253,23 +253,34 @@ struct OccurrenceEditorTests {
         let harness = NativeEditorHarness(text: "catcat", debugManagedInputHistory: true)
         defer { harness.teardown() }
         let textView = try harness.focus()
-        textView.setSelectedRange(NSRange(location: 3, length: 0))
+        textView.setSelectedRange(NSRange(location: 0, length: 3))
         harness.press("d", .command, keyCode: 2)
         #expect(textView.occurrenceTerm == "cat")
+        #expect(textView.occurrenceWholeWord == false)
+        #expect(textView.occurrenceAdded == [
+            NSRange(location: 0, length: 3), NSRange(location: 3, length: 3),
+        ])
         #expect(textView.occurrenceSelectionHistory.count == 1)
-        #expect(textView.selectedRange() == NSRange(location: 3, length: 3))
+        // Adjacent cats are two logical matches but one AppKit-selected span.
+        #expect(textView.selectedRange() == NSRange(location: 0, length: 6))
         let staleCount = try #require(harness.undoRegistrationCount)
-        // A snapshot that no longer matches must not restore this addition.
-        // Affinity alone changes; this is a real external selection restatement.
-        textView.setSelectedRanges([NSValue(range: NSRange(location: 3, length: 3))], affinity: .upstream, stillSelecting: false)
+        // Affinity alone changes; this real restatement ends the entire
+        // occurrence session and invalidates the exact step, not just history.
+        textView.setSelectedRanges([NSValue(range: NSRange(location: 0, length: 6))], affinity: .upstream, stillSelecting: false)
+        #expect(textView.selectedRanges.map(\.rangeValue) == [NSRange(location: 0, length: 6)])
         #expect(textView.multiSelectionSnapshot.affinity == .upstream)
-        #expect(textView.occurrenceTerm == "cat")
+        #expect(textView.multiSelectionSnapshot.usesNativeRanges == false)
+        #expect(textView.occurrenceTerm == nil)
+        #expect(textView.occurrenceAdded.isEmpty)
+        #expect(textView.occurrenceRestartSeed == nil)
         #expect(textView.occurrenceSelectionHistory.isEmpty)
         harness.press("u", .command, keyCode: 32)
         #expect(textView.string == "catcat")
         #expect(textView.occurrenceTerm == nil)
         #expect(textView.occurrenceAdded.isEmpty)
-        #expect(textView.selectedRange() == NSRange(location: 3, length: 0))
+        #expect(textView.occurrenceRestartSeed == nil)
+        #expect(textView.selectedRanges.map(\.rangeValue) == [NSRange(location: 0, length: 6)])
+        #expect(textView.multiSelectionSnapshot.affinity == .upstream)
         #expect(textView.occurrenceSelectionHistory.isEmpty)
         #expect(harness.undoRegistrationCount == staleCount)
         #expect(textView.undoManager?.canUndo == false)
@@ -289,7 +300,9 @@ struct OccurrenceEditorTests {
         textView.setSelectedRange(NSRange(location: 0, length: 3))
         harness.press("d", .command, keyCode: 2)
         #expect(textView.occurrenceWholeWord == false)
-        #expect(textView.occurrenceAdded == [NSRange(location: 12, length: 3)])
+        #expect(textView.occurrenceAdded == [
+            NSRange(location: 0, length: 3), NSRange(location: 12, length: 3),
+        ])
         // Equal-width replacement preserves these exact ranges. The retained
         // cat12 survives outside the future merged cat0/dog/cat3 range.
         harness.model.text = "dogcatdogxxxcat"
@@ -338,9 +351,9 @@ struct OccurrenceEditorTests {
         let harness = NativeEditorHarness(text: original, debugManagedInputHistory: true)
         defer { harness.teardown() }
         let textView = try harness.focus()
-        // Acquire cat0, then Add Next: genuine substring occurrence history.
-        textView.setSelectedRange(NSRange(location: 0, length: 0))
-        harness.press("d", .command, keyCode: 2)
+        // A nonempty selection establishes substring mode, then Add Next
+        // genuinely acquires the next cat and records an occurrence session.
+        textView.setSelectedRange(NSRange(location: 0, length: 3))
         harness.press("d", .command, keyCode: 2)
         harness.model.text = replacement
         harness.update()

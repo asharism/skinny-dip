@@ -383,7 +383,14 @@ extension NativeEditorTextView {
             of: seed.term, wholeWord: seed.wholeWord, in: string
         ).map { NSRange(location: $0.lowerBound, length: $0.count) })
         let current = selections.map(\.range).filter { matches.contains($0) }
-        return current.isEmpty ? nil : current
+        guard !current.isEmpty else { return nil }
+        // Native ranges are document-sorted; logical occurrence order is not.
+        // Keep the surviving wrapped addition last so Undo then Add Next still
+        // searches from the same cursor rather than AppKit's first range.
+        if matches.contains(seed.additionCursor), current.contains(seed.additionCursor) {
+            return current.filter { $0 != seed.additionCursor } + [seed.additionCursor]
+        }
+        return current
     }
 
     private func editorStateForOccurrences(_ range: NSRange) -> EditorState {

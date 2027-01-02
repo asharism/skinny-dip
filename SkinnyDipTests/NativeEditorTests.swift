@@ -377,10 +377,12 @@ struct NativeEditorTests {
         let harness = NativeEditorHarness(text: "cat123cat", debugManagedInputHistory: true)
         defer { harness.teardown() }
         let textView = try harness.focus()
-        textView.setSelectedRange(NSRange(location: 0, length: 6))
+        textView.setSelectedRange(NSRange(location: 0, length: 3))
         harness.press("d", .command, keyCode: 2)
         #expect(textView.occurrenceWholeWord == false)
-        #expect(textView.occurrenceAdded == [NSRange(location: 6, length: 3)])
+        #expect(textView.occurrenceAdded == [
+            NSRange(location: 0, length: 3), NSRange(location: 6, length: 3),
+        ])
         harness.model.text = "catcatdog"
         harness.update()
         let count = try #require(harness.undoRegistrationCount)
@@ -413,6 +415,64 @@ struct NativeEditorTests {
         #expect(textView.multiExtras.isEmpty)
         #expect(textView.occurrenceTerm == "cat")
         #expect(textView.occurrenceSelectionHistory.isEmpty)
+        #expect(harness.undoRegistrationCount == count)
+    }
+
+    @Test func occurrenceRestartUndoRetainsAWrappedLogicalCursor() throws {
+        let harness = NativeEditorHarness(text: "cat one cat", debugManagedInputHistory: true)
+        defer { harness.teardown() }
+        let textView = try harness.focus()
+        textView.setSelectedRange(NSRange(location: 8, length: 3))
+        harness.press("d", .command, keyCode: 2)
+        #expect(textView.occurrenceWholeWord == false)
+        #expect(textView.occurrenceAdded == [
+            NSRange(location: 8, length: 3), NSRange(location: 0, length: 3),
+        ])
+        #expect(textView.selectedRanges.map(\.rangeValue) == [
+            NSRange(location: 0, length: 3), NSRange(location: 8, length: 3),
+        ])
+        // The replacement grows from 11 to 15 UTF-16 units. Offset-only
+        // mapping keeps {0,3} and {8,3} in bounds; logical addition order still
+        // ends in cat0, reached by wrapping from the initially selected cat8.
+        harness.model.text = "cat cat cat cat"
+        harness.update()
+        let count = try #require(harness.undoRegistrationCount)
+        #expect(textView.string == "cat cat cat cat")
+        #expect(textView.selectedRanges.map(\.rangeValue) == [
+            NSRange(location: 0, length: 3), NSRange(location: 8, length: 3),
+        ])
+        #expect(textView.occurrenceTerm == nil)
+        #expect(textView.occurrenceAdded.isEmpty)
+        #expect(textView.occurrenceRestartSeed?.term == "cat")
+        #expect(textView.occurrenceRestartSeed?.wholeWord == false)
+        #expect(textView.occurrenceRestartSeed?.additionCursor == NSRange(location: 0, length: 3))
+        #expect(textView.occurrenceSelectionHistory.isEmpty)
+        harness.press("d", .command, keyCode: 2)
+        #expect(textView.occurrenceRestartSeed == nil)
+        #expect(textView.occurrenceAdded == [
+            NSRange(location: 8, length: 3), NSRange(location: 0, length: 3),
+            NSRange(location: 4, length: 3),
+        ])
+        #expect(textView.selectedRanges.map(\.rangeValue) == [
+            NSRange(location: 0, length: 3), NSRange(location: 4, length: 3),
+            NSRange(location: 8, length: 3),
+        ])
+        harness.press("u", .command, keyCode: 32)
+        #expect(textView.occurrenceAdded == [
+            NSRange(location: 8, length: 3), NSRange(location: 0, length: 3),
+        ])
+        #expect(textView.occurrenceAdded.last == NSRange(location: 0, length: 3))
+        #expect(textView.selectedRanges.map(\.rangeValue) == [
+            NSRange(location: 0, length: 3), NSRange(location: 8, length: 3),
+        ])
+        harness.press("d", .command, keyCode: 2)
+        #expect(textView.occurrenceAdded.last == NSRange(location: 4, length: 3))
+        #expect(textView.selectedRanges.map(\.rangeValue) == [
+            NSRange(location: 0, length: 3), NSRange(location: 4, length: 3),
+            NSRange(location: 8, length: 3),
+        ])
+        #expect(textView.string == "cat cat cat cat")
+        #expect(textView.occurrenceSelectionHistory.count == 1)
         #expect(harness.undoRegistrationCount == count)
     }
 
