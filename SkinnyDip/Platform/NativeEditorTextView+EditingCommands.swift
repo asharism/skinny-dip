@@ -132,13 +132,16 @@ extension NativeEditorTextView {
     }
 
     private func markedBacktickDestinations(_ edit: TextEdit) -> Set<NSRange> {
-        Set(edit.spans.filter { $0.range.isEmpty && $0.replacement.isEmpty }.compactMap { span in
-            // The MarkdownCore skip's destination is exactly one UTF-16 unit
-            // beyond its span. Other Core edits have nonempty replacements.
-            edit.selections.first { $0.lowerBound == span.range.lowerBound + 1 }.map {
-                NSRange(location: $0.lowerBound, length: $0.count)
-            }
-        })
+        var delta = 0
+        let destinations = edit.spans.compactMap { span -> NSRange? in
+            defer { delta += span.replacement.utf16.count - span.range.count }
+            guard span.range.isEmpty && span.replacement.isEmpty else { return nil }
+            let offset = span.range.lowerBound + delta
+            let matches = edit.selections.filter { $0.lowerBound >= offset }
+            guard matches.count == 1, let match = matches.first else { return nil }
+            return NSRange(location: match.lowerBound, length: match.count)
+        }
+        return Set(destinations)
     }
 
     private func backtickEdit(

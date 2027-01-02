@@ -707,23 +707,6 @@ extension NativeEditorTextView {
         let requested = ranges.map(\.rangeValue)
         guard !requested.isEmpty else { return }
 
-        if multiApplying, occurrenceApplying,
-           markedKeyboardBacktickEvent == .owned,
-           let accepted = pendingMarkedBacktick, accepted.markerOnly {
-            // A nonempty marker can arrive through AppKit's primary-readback
-            // setter. It is still selection-only: preserve custom markers and
-            // never merge/reclassify them as occurrence selections. The caller
-            // verifies the complete destination immediately afterward.
-            let markers = requested.filter { accepted.markerDestinations.contains($0) }
-            if !markers.isEmpty {
-                super.setSelectedRanges(
-                    markers.map { NSValue(range: $0) },
-                    affinity: affinity, stillSelecting: stillSelecting
-                )
-            }
-            return
-        }
-
         if let logical = logicalOccurrenceSnapshot(for: requested, affinity: affinity) {
             performOccurrenceNativeRestatement(
                 logical, requested: requested, affinity: affinity, stillSelecting: stillSelecting
@@ -748,15 +731,17 @@ extension NativeEditorTextView {
                 requested.allSatisfy { $0.length > 0 } &&
                 current.allSatisfy { $0.range.length > 0 } &&
                 requested.count == Set(requested).count &&
+                requested.count == selectedRanges.count &&
                 current.count == Set(current.map(\.range)).count &&
-                Set(requested) == Set(current.map(\.range))
+                Set(requested) == Set(current.map(\.range)) &&
+                multiExtras.isEmpty
         }
         if unchanged {
             // An identical complete restatement neither replaces semantic
             // identity nor forces an empty-caret collapse.
             return
         }
-        if !multiApplying, !occurrenceApplying {
+        if !occurrenceApplying {
             if affinity != selectionAffinity { clearOccurrenceSelectionHistory() }
             // Invalidate from the original request before a mixed projection.
             occurrenceSelectionOwner = nil
@@ -789,7 +774,7 @@ extension NativeEditorTextView {
 
     override func setSelectedRange(_ range: NSRange, affinity: NSSelectionAffinity, stillSelecting: Bool) {
         let unchanged = occurrenceSelectionsAreUnchanged([(range, true)], affinity: affinity)
-        if !multiApplying, !occurrenceApplying, !unchanged {
+        if !occurrenceApplying, !unchanged {
             if affinity != selectionAffinity { clearOccurrenceSelectionHistory() }
             occurrenceSelectionOwner = nil
             occurrenceSessionEndedByExternalSelection()
@@ -821,17 +806,23 @@ extension NativeEditorTextView {
     ) -> HardLFAffinityProjectionOutcome {
         guard affinity == .upstream, !stillSelecting,
               !correctingHardLFUpstreamAffinity, !hasMarkedText(), !isWritingToolsActive,
-              requested.length == 0, requested.location > 0,
+              requested.length == 0, selectedRange() == requested
+        else { return .notEligible }
+        // Extra carets or non-LF text do not undo an already-correct affinity.
+        if selectionAffinity == .upstream {
+            return selectedRanges.map(\.rangeValue) == [requested] ? .retained : .nativeMismatch
+        }
+        guard requested.location > 0,
               requested.location <= (string as NSString).length,
               (string as NSString).character(at: requested.location - 1) == 0x0A,
-              multiExtras.isEmpty, selectedRanges.map(\.rangeValue) == [requested],
-              selectedRange() == requested
+              multiExtras.isEmpty, selectedRanges.map(\.rangeValue) == [requested]
         else { return .notEligible }
         if !admittingOwnedSnapshot {
             guard !multiApplying, !occurrenceApplying else { return .notEligible }
         }
-        // No history-derived request is substituted for actual native state.
-        if selectionAffinity == .upstream { return .retained }
+        // A selected-range setter already proves correct affinity where it has
+        // one native range. Extra-caret snapshots are checked by their caller.
+        if !admittingOwnedSnapshot, selectionAffinity == .upstream { return .retained }
         guard selectionAffinity == .downstream,
               let layout = textLayoutManager, layout.textSelections.count == 1,
               let content = layout.textContentManager

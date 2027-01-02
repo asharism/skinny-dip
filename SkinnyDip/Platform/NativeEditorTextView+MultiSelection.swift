@@ -181,7 +181,8 @@ extension NativeEditorTextView {
                   selectedRanges.allSatisfy({ $0.rangeValue.length > 0 }),
                   multiExtras.isEmpty, selectionAffinity == snapshot.affinity
             else { return false }
-        } else if skipPrimaryAffinity || markedBacktickSkipsAffinity(for: primary.range) {
+        } else if skipPrimaryAffinity || restoringOccurrencePrimary != nil,
+                  ordered.allSatisfy({ markedBacktickSkipsAffinity(for: $0.range) }) {
             setSelectedRange(primary.range)
             multiExtras = merged.filter { !$0.isPrimary }.map(\.range)
             guard selectedRange() == primary.range,
@@ -190,10 +191,10 @@ extension NativeEditorTextView {
         } else {
             setSelectedRange(primary.range, affinity: snapshot.affinity, stillSelecting: false)
             multiExtras = merged.filter { !$0.isPrimary }.map(\.range)
-            if snapshot.affinity == .upstream && primary.range.length == 0 {
-                // Eligibility and the physical singleton are known before the
-                // correction. Judge its actual result, not a pre-guard that
-                // would make the downstream mismatch impossible to correct.
+            if snapshot.affinity == .upstream && primary.range.length == 0,
+               (selectedRange() != primary.range || selectionAffinity != .upstream) {
+                // A matching range and affinity are already correct, even
+                // when an extra or previous non-LF makes an assist ineligible.
                 guard requestUpstreamHardLFProjectionAfterSetter(
                     range: primary.range, affinity: snapshot.affinity,
                     stillSelecting: false, admittingOwnedSnapshot: true
@@ -240,6 +241,17 @@ extension NativeEditorTextView {
     }
 
     // MARK: One combined edit, one undo step
+
+    struct MultiApplyOutcome {
+        struct Inverse {
+            let spans: [MultiSpan]
+            let undoTarget: MultiSelectionSnapshot
+            let destination: MultiSelectionSnapshot
+        }
+        var changed = false
+        var destinationRestored: Bool?
+        var inverse: Inverse?
+    }
 
     struct MultiSpan {
         var range: NSRange
@@ -302,17 +314,12 @@ extension NativeEditorTextView {
                 )
             }
         }
-        return outcome.changed
-    }
-
-    private struct MultiApplyOutcome {
-        struct Inverse {
-            let spans: [MultiSpan]
-            let undoTarget: MultiSelectionSnapshot
-            let destination: MultiSelectionSnapshot
+        if let acceptedMarkedBacktick {
+            // Text Undo is already registered above. Do not report exact
+            // success for a marked edit whose destination failed readback.
+            return outcome.changed && outcome.destinationRestored == true
         }
-        var changed = false
-        var inverse: Inverse?
+        return outcome.changed
     }
 
     private func performMultiApply(
@@ -403,9 +410,8 @@ extension NativeEditorTextView {
         }
         if markersOnly {
             // Never replace an actual Core skip destination with the prior caret.
-            guard multiRestoreSelections(destination, skipPrimaryAffinity: true),
-                  multiSelectionSnapshotsEqual(multiSelectionSnapshot, destination)
-            else { return outcome }
+            outcome.destinationRestored = multiRestoreSelections(destination, skipPrimaryAffinity: true)
+                && multiSelectionSnapshotsEqual(multiSelectionSnapshot, destination)
             return outcome
         }
         guard let storage = textStorage else { return outcome }
@@ -443,9 +449,8 @@ extension NativeEditorTextView {
                 spans: inverse, undoTarget: redo ?? before, destination: destination
             )
         }
-        guard multiRestoreSelections(destination),
-              multiSelectionSnapshotsEqual(multiSelectionSnapshot, destination)
-        else { return outcome }
+        outcome.destinationRestored = multiRestoreSelections(destination)
+            && multiSelectionSnapshotsEqual(multiSelectionSnapshot, destination)
         return outcome
     }
 

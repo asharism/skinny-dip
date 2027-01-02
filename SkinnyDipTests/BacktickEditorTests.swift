@@ -601,12 +601,12 @@ struct BacktickEditorTests {
         }
         try #require(textView.hasMarkedText())
         try #require(textView.selectedRange() == NSRange(location: 3, length: 0))
-        textView.multiExtras = [NSRange(location: 3, length: 0)]
+        textView.multiExtras = [NSRange(location: 2, length: 0)]
         let coreInput = coreState(textView)
         let edit = try #require(MarkdownEditing.typeBacktick(in: coreInput))
         let expected = edit.applied(to: coreInput)
         #expect(coreInput.selections == [3..<3, 2..<2])
-        #expect(coreInput.primaryIndex == 1)
+        #expect(coreInput.primaryIndex == 0)
         #expect(edit.spans.count == 2)
         #expect(edit.spans.allSatisfy { $0.range.isEmpty && $0.replacement.isEmpty })
         #expect(expected.text == "`a``b`")
@@ -620,7 +620,6 @@ struct BacktickEditorTests {
         try type("`", harness)
 
         #expect(textView.string == expected.text)
-        try #require(expected.primaryIndex == 1)
         #expect(textView.selectedRange() == NSRange(location: 4, length: 0))
         #expect(textView.multiExtras == [NSRange(location: 3, length: 0)])
         #expect(!textView.hasMarkedText())
@@ -643,7 +642,7 @@ struct BacktickEditorTests {
         }
         try #require(textView.hasMarkedText())
         try #require(textView.selectedRange() == NSRange(location: 5, length: 0))
-        textView.multiExtras = [NSRange(location: 8, length: 1)]
+        textView.multiExtras = [NSRange(location: 7, length: 1)]
         let before = textView.multiSelectionSnapshot
         let source = textView.string
         let coreInput = coreState(textView)

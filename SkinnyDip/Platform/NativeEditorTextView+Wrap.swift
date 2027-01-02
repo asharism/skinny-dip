@@ -44,9 +44,8 @@ extension NativeEditorTextView {
                 return
             }
             pendingMarkedBacktick = accepted
-            markedKeyboardBacktickEvent = .pending
-            // AppKit receives no accepted event: only insertText/doCommand
-            // consumes this one retained edit, without reevaluating Core.
+            markedKeyboardBacktickEvent = .owned
+            applyBacktick(accepted.edit, acceptedMarkedBacktick: accepted)
             return
         }
         super.keyDown(with: event)
@@ -62,11 +61,6 @@ extension NativeEditorTextView {
                 return
             case .declined:
                 super.insertText(string, replacementRange: replacementRange)
-                return
-            case .pending:
-                guard let accepted = pendingMarkedBacktick else { return }
-                markedKeyboardBacktickEvent = .owned
-                applyBacktick(accepted.edit, acceptedMarkedBacktick: accepted)
                 return
             case nil:
                 break
@@ -112,15 +106,11 @@ extension NativeEditorTextView {
 
     override func doCommand(by selector: Selector) {
         if selector == #selector(insertText(_:)), markedKeyboardBacktickEvent != nil {
-            guard markedKeyboardBacktickEvent != .declined,
-                  let accepted = pendingMarkedBacktick
-            else {
+            guard markedKeyboardBacktickEvent != .declined else {
                 super.doCommand(by: selector)
                 return
             }
-            guard markedKeyboardBacktickEvent == .pending else { return }
-            markedKeyboardBacktickEvent = .owned
-            applyBacktick(accepted.edit, acceptedMarkedBacktick: accepted)
+            // Core already applied the one accepted event synchronously.
             return
         }
         super.doCommand(by: selector)

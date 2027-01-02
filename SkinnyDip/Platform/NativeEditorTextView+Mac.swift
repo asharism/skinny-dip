@@ -1,6 +1,5 @@
 #if os(macOS)
 enum MarkedKeyboardBacktickEvent {
-    case pending
     case declined
     case owned
 }

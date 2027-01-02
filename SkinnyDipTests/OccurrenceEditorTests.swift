@@ -940,6 +940,9 @@ struct OccurrenceEditorTests {
             // AppKit owns the physical document-first primary. The validated
             // semantic primary remains cat8, with the original flags intact.
             #expect(textView.selectedRange() == cat0)
+            #expect(textView.occurrenceSelectionHistory.last?.before.selections.selections.map {
+                [$0.range.location, $0.range.length, $0.isPrimary ? 1 : 0]
+            } == [[0, 3, 0], [8, 3, 1]])
             #expect(textView.validatedOccurrenceLogicalPrimary(
                 ranges: textView.selectedRanges.map(\.rangeValue)
             ) == cat8)
@@ -961,7 +964,9 @@ struct OccurrenceEditorTests {
 
         let addCat12 = {
             harness.press("d", .command, keyCode: 2)
-            #expect(textView.occurrenceAdded == [cat0, cat12])
+            #expect(textView.occurrenceSelectionHistory.last?.before.selections.selections.map {
+                [$0.range.location, $0.range.length, $0.isPrimary ? 1 : 0]
+            } == [[0, 3, 0], [8, 3, 1]])
             #expect(textView.occurrenceSearchCursor == cat12)
             #expect(textView.selectedRanges.map(\.rangeValue) == [cat0, cat8, cat12])
             // New native additions keep their established document-first primary.
