@@ -814,15 +814,17 @@ struct NativeEditorTests {
         textView.copyClipboardOverride = clipboard
         let recorder = CopyFeedbackRecorder(documentID: id)
 
-        harness.event { textView.cut(nil) }
+        // A no-op command stays outside harness.event's explicit Undo group.
+        // groupsByEvent == false makes an unintended registration detectable.
+        textView.cut(nil)
 
         #expect(clipboard.attempts == 1)
         #expect(clipboard.plainText == draft)
         #expect(recorder.successKinds.isEmpty)
         #expect(recorder.failureMessages == [CopyFailureStatus.message])
         #expect(recorder.failureDocuments == [id])
-        #expect(textView.string == source)
-        #expect(harness.model.text == source)
+        #expect(Data(textView.string.utf8) == Data(source.utf8))
+        #expect(Data(harness.model.text.utf8) == Data(source.utf8))
         #expect(textView.multiSelections.map(\.range) == selectionsBefore.map(\.range))
         #expect(textView.multiSelections.map(\.isPrimary) == selectionsBefore.map(\.isPrimary))
         #expect(textView.selectedRanges.map(\.rangeValue) == appKitSelectionsBefore)
@@ -832,13 +834,14 @@ struct NativeEditorTests {
 
         // These are the prior typing operation, not a deletion or phantom failed-cut step.
         textView.undoManager?.undo()
-        #expect(textView.string == original)
+        #expect(textView.undoManager?.canUndo == false)
+        #expect(Data(textView.string.utf8) == Data(original.utf8))
         harness.coordinator.flushPendingEdit()
-        #expect(harness.model.text == original)
+        #expect(Data(harness.model.text.utf8) == Data(original.utf8))
         textView.undoManager?.redo()
-        #expect(textView.string == source)
+        #expect(Data(textView.string.utf8) == Data(source.utf8))
         harness.coordinator.flushPendingEdit()
-        #expect(harness.model.text == source)
+        #expect(Data(harness.model.text.utf8) == Data(source.utf8))
     }
 
     @Test func servicesWriteSelectionReturnsSuccessAndPreservesMarkdown() {

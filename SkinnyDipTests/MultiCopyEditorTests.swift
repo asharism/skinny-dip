@@ -138,7 +138,9 @@ struct MultiCopyEditorTests {
         textView.copyClipboardOverride = clipboard
         let recorder = CopyFeedbackRecorder(documentID: id)
 
-        harness.event { textView.cut(nil) }
+        // A no-op command stays outside harness.event's explicit Undo group.
+        // groupsByEvent == false makes an unintended registration detectable.
+        textView.cut(nil)
 
         #expect(clipboard.attempts == 1)
         #expect(clipboard.plainText == "cat\ncat")
@@ -157,6 +159,7 @@ struct MultiCopyEditorTests {
 
         // As with a single selection, the earlier typing is still the only Undo step.
         textView.undoManager?.undo()
+        #expect(textView.undoManager?.canUndo == false)
         #expect(textView.string == original)
         harness.coordinator.flushPendingEdit()
         #expect(harness.model.text == original)
