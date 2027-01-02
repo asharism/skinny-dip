@@ -242,6 +242,131 @@ struct ScratchCloseRecoveryTests {
         }
     }
 
+
+    @Test func refusedSelectedTabCloseCannotClearUnflushedLatestSource() async throws {
+        try await withHostedDocumentFixture { fixture in
+            let session = ScratchSession.shared
+            let oldFailures = session.failingScratchSaves
+            defer { session.failingScratchSaves = oldFailures }
+            let host = try await fixture.makeHost(text: "Selected tab A\n")
+            let survivor = try await fixture.makeHost(text: "Surviving other Scratch\n", in: host.window)
+            fixture.select(host)
+            let id = try #require(session.scratchID(for: host.document))
+            Self.setEditor("Selected tab B, newer than A\n", on: host)
+            #expect(session.prepareForClose(window: host.window))
+            let tab = try #require(WindowTabModel.attached(to: host.window))
+
+            session.failingScratchSaves.insert(id)
+            tab.close(ObjectIdentifier(host.window))
+
+            #expect(host.document.windowControllers.isEmpty == false)
+            #expect(host.editor.string == "Selected tab B, newer than A\n")
+            #expect(session.closeRecovery(for: host.window) != nil)
+            fixture.select(survivor)
+            try await Self.waitForRecovery(true, in: host.window)
+            session.failingScratchSaves.remove(id)
+            fixture.select(host)
+            try Self.pressRecoveryButton("Retry Close", in: host.window)
+            #expect(host.document.windowControllers.isEmpty)
+            #expect(try Data(contentsOf: session.store.root.appendingPathComponent("Closed/\(id.uuidString).md")) == Data("Selected tab B, newer than A\n".utf8))
+        }
+    }
+
+    @Test func replacementNativeBindingPublishesPreservedBBeforeRetry() async throws {
+        try await withHostedDocumentFixture { fixture in
+            let session = ScratchSession.shared
+            let oldFailures = session.failingScratchSaves
+            defer { session.failingScratchSaves = oldFailures }
+            let checkpoint = "Preserved binding A\n"
+            let latest = "Preserved binding B Cafe\u{0301}\n"
+            let host = try await fixture.makeHost(text: checkpoint)
+            let id = try #require(session.scratchID(for: host.document))
+            _ = try await fixture.makeHost(text: "Survives replacement retry\n", in: host.window)
+            try await Self.waitForStoredText(checkpoint, id: id)
+            Self.setEditor(latest, on: host)
+            session.failingScratchSaves.insert(id)
+            host.window.closeDocumentWindow()
+            try await Self.waitForRecovery(true, in: host.window)
+            let recovery = try #require(session.closeRecovery(for: host.window))
+            host.window.orderOut(nil)
+
+            // A vacant real Native host still has the older saved Binding. Its
+            // real controller and coordinator must receive failed-close B,
+            // not accept that binding replay as a newer user edit.
+            let replacement = NativeEditorHarness(text: checkpoint)
+            defer { replacement.teardown() }
+            let stored = try #require(session.store.open().first { $0.id == id })
+            session.attach(scratchID: id, text: checkpoint, createdAt: Date(),
+                storedMeta: stored.meta, storedText: stored.text,
+                controller: replacement.controller, source: replacement.source,
+                window: replacement.hostWindow,
+                fileName: nil, suggested: "")
+            // This is the existing Native→Scratch association which ContentView
+            // performs immediately before its Editor body can be constructed.
+            replacement.textView.editorCoordinator?.publishPreservedSource(checkpoint)
+            // Same ordinary Native→Session→Source path, now with the installed
+            // replacement controller rather than an old detached owner.
+            _ = session.noteCommittedEdit(for: replacement.controller, in: replacement.hostWindow, text: checkpoint)
+            for _ in 0..<80 where replacement.model.text != latest {
+                try await Task.sleep(for: .milliseconds(25))
+            }
+            #expect(replacement.model.text == latest)
+            #expect(replacement.textView.string == latest)
+            replacement.textView.insertText("C", replacementRange: NSRange(location: (latest as NSString).length, length: 0))
+            for _ in 0..<80 where replacement.model.text == latest {
+                try await Task.sleep(for: .milliseconds(25))
+            }
+            session.failingScratchSaves.remove(id)
+            for _ in 0..<80 where replacement.model.text != latest + "C" {
+                try await Task.sleep(for: .milliseconds(25))
+            }
+            #expect(replacement.model.text == latest + "C")
+            #expect(replacement.textView.string == latest + "C")
+            for _ in 0..<80 {
+                let stored = try session.store.open().first(where: { $0.id == id })
+                let complete = stored.map { Data($0.text.utf8) == Data((latest + "C").utf8) } == true &&
+                    !session.isUnflushed(replacement.hostWindow)
+                if complete { break }
+                try await Task.sleep(for: .milliseconds(25))
+            }
+            session.retryClose(recovery)
+            #expect(try Data(contentsOf: session.store.root
+                .appendingPathComponent("Closed/\(id.uuidString).md")) == Data((latest + "C").utf8))
+        }
+    }
+
+    @Test func exactCommittedEmptyHostedReopenDoesNotRestoreAnotherActivePair() async throws {
+        try await withHostedDocumentFixture { fixture in
+            let session = ScratchSession.shared
+            let host = try await fixture.makeHost(text: "Exact original hosted Reopen A\n")
+            let survivor = try await fixture.makeHost(text: "Host for empty Reopen\n", in: host.window)
+            let id = try #require(session.scratchID(for: host.document))
+            #expect(session.prepareForClose(window: host.window))
+            session.windowWillClose(host.window)
+            try await Self.waitForRecentlyClosed(id)
+            fixture.select(survivor)
+            #expect(fixture.openSource("", in: survivor.window, command: {
+                session.reopen(id: id, in: survivor.window)
+                return true
+            }))
+            let reopened = try await fixture.waitForSource("")
+            Self.setEditor("Temporary Reopen B\n", on: reopened)
+            try await Self.settleEditor(reopened)
+            Self.setEditor("", on: reopened)
+            session.flush(id: id)
+            try await Self.settleEditor(reopened)
+            // Disposal is still on the real deferred publication frontier.
+            for _ in 0..<80 where session.isUnflushed(reopened.window) {
+                try await Task.sleep(for: .milliseconds(25))
+            }
+            #expect(session.prepareForClose(window: reopened.window))
+            session.windowWillClose(reopened.window)
+            #expect(try session.store.open().contains { $0.id == id } == false)
+            #expect(try session.store.recentlyClosed().contains { $0.id == id } == false)
+            #expect(try session.store.hasUnresolvedReopen(id: id) == false)
+        }
+    }
+
     private static func setEditor(_ text: String, on host: HostedDocument) {
         host.editor.insertText(
             text,

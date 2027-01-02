@@ -622,6 +622,7 @@ struct ContentView: View {
             storedText: document.storedText,
             reopenedFromClosed: document.reopenedFromClosed,
             controller: editor,
+            source: $document.source,
             window: window,
             fileName: isUserFile(fileURL) ? fileURL?.lastPathComponent : nil,
             suggested: computedTitle()

@@ -30,6 +30,28 @@ struct NativeEditorTests {
         #expect(harness.textView.string == "Hello world")
     }
 
+    @Test func canonicallyEquivalentDecomposedEditPublishesAfterDebounce() async throws {
+        let composed = "Café"
+        let decomposed = "Cafe\u{0301}"
+        #expect(composed == decomposed)
+        #expect(Data(composed.utf8) != Data(decomposed.utf8))
+        let harness = NativeEditorHarness(text: composed)
+        defer { harness.teardown() }
+        var reported = ""
+        harness.controller.debugTextObserver = { reported = $0 }
+        harness.textView.setSelectedRange(NSRange(location: 0, length: composed.utf16.count))
+        harness.event {
+            harness.textView.insertText(decomposed, replacementRange: harness.textView.selectedRange())
+        }
+        #expect(reported == decomposed)
+        #expect(harness.model.text == composed)
+        try await harness.waitForBinding { Data($0.text.utf8) == Data(decomposed.utf8) }
+        #expect(harness.coordinator.isBindingSyncPending == false)
+        // Exact native bytes, rather than canonical String equality, reach the
+        // same Binding that ContentView will pass to ScratchSession before close.
+        #expect(harness.model.text.utf8.elementsEqual(decomposed.utf8))
+    }
+
     @Test func previewCopyCanFlushTheSameEditorBeforeReadingSource() {
         let harness = NativeEditorHarness(text: "")
         defer { harness.teardown() }
@@ -1158,6 +1180,9 @@ final class NativeEditorHarness {
     private(set) var textView: NativeEditorTextView!
     private var window: NSWindow?
     var hostWindow: NSWindow { window! }
+    var source: Binding<String> {
+        Binding(get: { self.model.text }, set: { self.model.text = $0 })
+    }
 
     init(text: String, documentID: UUID = UUID()) {
         self.documentID = documentID
@@ -1254,6 +1279,101 @@ final class NativeEditorHarness {
         window = nil
         coordinator = nil
         textView = nil
+    }
+}
+
+@MainActor
+@Suite(.serialized)
+struct CanonicallyEquivalentScratchCloseTests {
+    @Test func acceptedArchiveFaultRetainsItsWindowRecoveryRoute() async throws {
+        try await withHostedDocumentFixture { fixture in
+            let session = ScratchSession.shared
+            let oldFailures = session.failingScratchArchives
+            defer { session.failingScratchArchives = oldFailures }
+            let source = "Exact accepted Source 🟢\n"
+            let host = try await fixture.makeHost(text: source)
+            let id = try #require(session.scratchID(for: host.document))
+            #expect(session.prepareForClose(window: host.window))
+            session.failingScratchArchives.insert(id)
+            // AppKit has accepted the native close. Its retained surfaces must
+            // still resolve the UUID-owned retry after this callback removes
+            // ordinary live-window ownership.
+            session.windowWillClose(host.window)
+            let recovery = try #require(session.closeRecovery(for: host.window))
+            #expect(recovery.scratchID == id)
+            session.failingScratchArchives.remove(id)
+            session.retryClose(recovery)
+            let archived = session.store.root.appendingPathComponent("Closed/\(id.uuidString).md")
+            #expect(try Data(contentsOf: archived) == Data(source.utf8))
+            try await Task.sleep(for: .milliseconds(25))
+            #expect(session.closeRecovery(for: host.window) == nil)
+        }
+    }
+
+    @Test func decomposedOnlyEditSchedulesItsOwnNativeScratchDebounce() async throws {
+        try await withHostedDocumentFixture { fixture in
+            let composed = "Café"
+            let decomposed = "Cafe\u{0301}"
+            #expect(composed == decomposed)
+            #expect(Data(composed.utf8) != Data(decomposed.utf8))
+            let host = try await fixture.makeHost(text: composed)
+            let session = ScratchSession.shared
+            let id = try #require(session.scratchID(for: host.document))
+            var persisted: String?
+            // There must be nothing left for the earlier Source to write.
+            for _ in 0..<150 where persisted != composed || session.isUnflushed(host.window) {
+                try await Task.sleep(for: .milliseconds(20))
+                persisted = try session.store.open().first { $0.id == id }?.text
+            }
+            #expect(persisted.map { Data($0.utf8) } == Data(composed.utf8))
+            #expect(!session.isUnflushed(host.window))
+
+            host.editor.insertText(decomposed,
+                replacementRange: NSRange(location: 0, length: composed.utf16.count))
+            // Do not force a flush or close: a canonically equal Binding echo
+            // cannot schedule ContentView's timer for this exact-byte edit.
+            let deadline = Date().addingTimeInterval(5)
+            while persisted != decomposed || session.isUnflushed(host.window), Date() < deadline {
+                try await Task.sleep(for: .milliseconds(25))
+                persisted = try session.store.open().first { $0.id == id }?.text
+            }
+            #expect(persisted.map { Data($0.utf8) } == Data(decomposed.utf8))
+            #expect(!session.isUnflushed(host.window))
+            host.window.closeDocumentWindow()
+            for _ in 0..<60 {
+                if try session.store.recentlyClosed().contains(where: { $0.id == id }) { break }
+                try await Task.sleep(for: .milliseconds(25))
+            }
+            #expect(try session.store.recentlyClosed().contains(where: { $0.id == id }))
+        }
+    }
+
+    @Test func decomposedDebounceReachesSessionAndAcceptedClose() async throws {
+        try await withHostedDocumentFixture { fixture in
+            let composed = "Café"
+            let decomposed = "Cafe\u{0301}"
+            #expect(composed == decomposed)
+            #expect(Data(composed.utf8) != Data(decomposed.utf8))
+            let host = try await fixture.makeHost(text: composed)
+            let id = try #require(ScratchSession.shared.scratchID(for: host.document))
+            #expect((try? ScratchSession.shared.store.open())?.contains { $0.id == id } == false,
+                "the new Scratch must not have an earlier durable Scratch Task")
+            host.editor.insertText(decomposed,
+                replacementRange: NSRange(location: 0, length: composed.utf16.count))
+            let deadline = Date().addingTimeInterval(5)
+            var persisted = Data(composed.utf8)
+            while persisted != Data(decomposed.utf8), Date() < deadline {
+                try await Task.sleep(for: .milliseconds(25))
+                persisted = (try? ScratchSession.shared.store.open().first { $0.id == id }?.text)
+                    .map { Data($0.utf8) } ?? persisted
+            }
+            #expect(persisted == Data(decomposed.utf8),
+                "the real debounce must reach Session even when canonical String equality suppresses document.onChange")
+            host.window.performClose(nil)
+            let closed = ScratchSession.shared.store.root
+                .appendingPathComponent("Closed/\(id.uuidString).md")
+            #expect(try Data(contentsOf: closed) == Data(decomposed.utf8))
+        }
     }
 }
 #endif

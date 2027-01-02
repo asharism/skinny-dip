@@ -48,7 +48,7 @@ struct NativeEditorView: NSViewRepresentable {
         /// The text the binding last saw from us, so an update that carries it is no echo.
         private var lastEditorText: String
         private var isApplyingRemoteEdit = false
-        private var isBindingSyncPending = false
+        private(set) var isBindingSyncPending = false
         private var debounceTask: Task<Void, Never>?
         private var viewportScheduled = false
         private var lastTextWidth: CGFloat?
@@ -159,7 +159,7 @@ struct NativeEditorView: NSViewRepresentable {
                 gutter.isVisible = parent.showsLineNumbers
                 applyGutterInsets(to: textView)
             }
-            guard let textView, parent.text != lastEditorText, !isBindingSyncPending, !isApplyingRemoteEdit else { return }
+            guard let textView, Data(parent.text.utf8) != Data(lastEditorText.utf8), !isBindingSyncPending, !isApplyingRemoteEdit else { return }
             if ScratchSession.shared.isStaleSaveEcho(parent.text, in: textView.window) {
                 isBindingSyncPending = true
                 DispatchQueue.main.async { [weak self] in
@@ -167,14 +167,26 @@ struct NativeEditorView: NSViewRepresentable {
                     self.isBindingSyncPending = false
                     let current = textView.string
                     self.lastEditorText = current
+                    ScratchSession.shared.noteCommittedEdit(for: textView.editorCoordinator?.parent.controller,
+                in: textView.window, text: current)
                     if self.parent.text != current {
                         self.parent.text = current
-                        ScratchSession.shared.noteCommittedEdit(in: textView.window, text: current)
                     }
                 }
                 return
             }
             replaceAll(with: parent.text, in: textView)
+        }
+
+        /// A preserved failed-close Source installed through the real Native
+        /// binding, not by pretending a binding echo is a user edit.
+        func publishPreservedSource(_ source: String) {
+            debounceTask?.cancel()
+            isBindingSyncPending = false
+            guard textView != nil else { return }
+            replaceAll(with: source, in: textView!)
+            parent.text = source
+            lastEditorText = source
         }
 
         func tearDown() {
@@ -218,7 +230,7 @@ struct NativeEditorView: NSViewRepresentable {
             cancelReflowRestore()
             // Identical reloads are not edits: preserve undo, selection affinity,
             // and the reader's viewport, including an off-screen primary.
-            guard textView.string != text else {
+            guard Data(textView.string.utf8) != Data(text.utf8) else {
                 lastEditorText = text
                 return
             }
@@ -379,10 +391,10 @@ struct NativeEditorView: NSViewRepresentable {
             lastEditorText = newText
             // An undo that lands before the debounce leaves the binding as it was.
             // Marking that schedules an autosave of a file that did not change.
-            if parent.text != newText {
+            if parent.text.utf8.elementsEqual(newText.utf8) == false {
                 parent.text = newText
-                ScratchSession.shared.noteCommittedEdit(in: textView.window, text: newText)
             }
+            ScratchSession.shared.noteCommittedEdit(in: textView.window, text: newText)
             // A SwiftUI binding may not deliver this write to an existing ContentView
             // value until the next update. A copy started now uses the committed Source.
             return newText
@@ -432,9 +444,10 @@ struct NativeEditorView: NSViewRepresentable {
                 // binding already holding the restored text.
                 let current = textView.string
                 self.lastEditorText = current
-                guard self.parent.text != current else { return }
+                guard ScratchSession.shared.noteCommittedEdit(for: textView.editorCoordinator?.parent.controller,
+                in: textView.window, text: current) else { return }
+                guard Data(parent.text.utf8) != Data(current.utf8) else { return }
                 self.parent.text = current
-                ScratchSession.shared.noteCommittedEdit(in: textView.window, text: current)
             }
         }
 

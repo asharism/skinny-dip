@@ -2,6 +2,7 @@
 import AppKit
 import Foundation
 import MarkdownCore
+import SwiftUI
 
 extension Notification.Name {
     static let tabsDidChange = Notification.Name("skinnyDipTabsDidChange")
@@ -17,7 +18,9 @@ final class ScratchSession: ObservableObject {
 
     let store: ScratchStore
     @Published private(set) var recentlyClosed: [(id: UUID, title: String, closedAt: Date)] = []
-    @Published private(set) var unflushed: Set<UUID> = []
+    var unflushed: Set<UUID> = [] {
+        didSet { scheduleStatePublication() }
+    }
 
     private var queue: [Queued] = []
     private var pendingRestore = false
@@ -26,6 +29,7 @@ final class ScratchSession: ObservableObject {
     /// Scratch ids whose saves should fail for a deterministic quit or close.
     /// Only DEBUG tests can nominate a failure; no other disk failures are injected.
     var failingScratchSaves: Set<UUID> = []
+    var failingScratchArchives: Set<UUID> = []
     #endif
     /// Scratch ids `saveAll` could not write on this quit.
     private var failedScratchSaves: Set<UUID> = []
@@ -47,7 +51,7 @@ final class ScratchSession: ObservableObject {
         let admission = ScratchAdmission()
 
         static func == (lhs: Snapshot, rhs: Snapshot) -> Bool {
-            lhs.text == rhs.text && lhs.meta == rhs.meta && lhs.generation == rhs.generation &&
+            Data(lhs.text.utf8) == Data(rhs.text.utf8) && lhs.meta == rhs.meta && lhs.generation == rhs.generation &&
                 lhs.owner == rhs.owner && lhs.admission === rhs.admission
         }
     }
@@ -56,14 +60,35 @@ final class ScratchSession: ObservableObject {
     private var coalescedEdits: [UUID: Snapshot] = [:]
     private var retryTasks: [UUID: Task<Void, Never>] = [:]
     private var attemptedRetries: [UUID: Int] = [:]
+    /// Native byte-exact commits schedule the ordinary debounce here as well;
+    /// canonical String equality elsewhere cannot swallow the only save.
+    private var scratchDebounceTasks: [UUID: Task<Void, Never>] = [:]
     private var pendingReopenFinalization = Set<UUID>()
     private var disposed = Set<UUID>()
-    private var preparedCloses = Set<ObjectIdentifier>()
-    private var refusedCloses = Set<ObjectIdentifier>()
-    /// Recovery belongs to this failed document; another Scratch's close cannot
-    /// overwrite it. The models hold no Markdown or live document.
-    @Published private(set) var closeRecoveries: [ObjectIdentifier: ScratchCloseRecovery] = [:]
+    private struct PreparedClose {
+        let id: UUID
+        let owner: ObjectIdentifier
+        let snapshot: Snapshot
+        var retiresSource = false
+    }
+    private var preparedCloses: [UUID: PreparedClose] = [:]
+    /// Only the receipt of this exact empty Snapshot authorizes retirement.
+    private var retiredCheckpoints: [UUID: Snapshot] = [:]
+    private var refusedCloses = Set<UUID>()
+    /// Recovery belongs to one durable transaction, never to a window address.
+    /// Dictionary changes are immediate for native actions; publication is deferred.
+    private(set) var closeRecoveries: [UUID: ScratchCloseRecovery] = [:] {
+        didSet { scheduleStatePublication() }
+    }
+    private var statePublicationScheduled = false
+    /// IDs of accepted close transactions. No detached Editor participates in retry.
+    private var pendingAcceptedArchives = Set<UUID>()
+    /// The exact durable checkpoint captured before AppKit accepted the close.
+    /// Retry never obtains Source or placement from the detached Editor.
+    private var acceptedArchiveCheckpoints: [UUID: Snapshot] = [:]
     private var didInstallHook = false
+    private var documentIDs: [ObjectIdentifier: UUID] = [:]
+    private var windowObservers: [ObjectIdentifier: NSObjectProtocol] = [:]
 
     struct Queued {
         var id: UUID
@@ -84,6 +109,13 @@ final class ScratchSession: ObservableObject {
         /// Last Source and transaction identity actually read from the Store.
         var storedText: String?
         var storedMeta: ScratchMeta?
+        /// The live owner's original transaction token, independent of the
+        /// one-time disk bytes retained for attachment acknowledgement.
+        var reopeningToken: UUID?
+        /// A moved host must not replay its old binding over refused newer Source.
+        var awaitingPreservedBinding = false
+        /// The real ContentView `$document.source`, supplied by its registration.
+        var source: Binding<String>?
     }
 
     struct OpenDocument {
@@ -116,9 +148,6 @@ final class ScratchSession: ObservableObject {
         typealias PerformClose = @convention(c) (AnyObject, Selector, Any?) -> Void
         let perform = unsafeBitCast(original, to: PerformClose.self)
         let block: @convention(block) (NSWindow, Any?) -> Void = { window, sender in
-            // `performClose` autoreleases the window onto the caller's pool. Drain
-            // that here so a close from outside the event loop does not leave those
-            // autoreleases in the thread's root pool (#123).
             autoreleasepool {
                 if window.tabbingIdentifier == "SkinnyDipDocument",
                    !ScratchSession.shared.prepareForClose(window: window) {
@@ -129,7 +158,35 @@ final class ScratchSession: ObservableObject {
             }
         }
         method_setImplementation(method, imp_implementationWithBlock(block))
+
+        // NSObject.performClose bypasses NSDocument.close. Keep that same
+        // pre-acceptance checkpoint; after quit has begun AppKit may call this
+        // route itself during its unsaved-document review.
+        guard let closeMethod = class_getInstanceMethod(NSDocument.self, #selector(NSDocument.close)) else { return }
+        let closeOriginal = method_getImplementation(closeMethod)
+        typealias CloseDocument = @convention(c) (AnyObject, Selector) -> Void
+        let close = unsafeBitCast(closeOriginal, to: CloseDocument.self)
+        let closeBlock: @convention(block) (NSDocument) -> Void = { document in
+            guard let window = document.windowControllers.compactMap(\.window).first(where: {
+                $0.tabbingIdentifier == "SkinnyDipDocument"
+            }) else {
+                close(document, #selector(NSDocument.close))
+                return
+            }
+            let session = ScratchSession.shared
+            if session.isTerminating {
+                //saveAll did the Store checkpoint and marked failures dirty.
+                //Do not veto AppKit's own review or do a second performClose.
+            } else if !session.prepareForClose(window: window) {
+                NSSound.beep()
+                return
+            }
+            close(document, #selector(NSDocument.close))
+        }
+        method_setImplementation(closeMethod, imp_implementationWithBlock(closeBlock))
     }
+
+
 
     func prepareLaunch() {
         // 0 is the default, and it means NSDocument does no periodic autosave.
@@ -137,6 +194,7 @@ final class ScratchSession: ObservableObject {
         // Document has no file, so the timer fails and asks to save. A saved
         // file is marked edited on each commit and autosaved from there.
         NSDocumentController.shared.autosavingDelay = 0
+        try? store.recoverAcceptedArchives()
         try? store.purgeClosed(olderThan: 30)
         let documents = (try? store.open()) ?? []
         pendingRestore = !documents.isEmpty
@@ -216,106 +274,238 @@ final class ScratchSession: ObservableObject {
         storedText: String? = nil,
         reopenedFromClosed: Bool = false,
         controller: EditorController,
+        source: Binding<String>? = nil,
         window: NSWindow,
         fileName: String?,
         suggested: String
     ) {
         let key = ObjectIdentifier(window)
         openDocuments[key] = OpenDocument(text: text, fileName: fileName, suggested: suggested, scratchID: scratchID)
+        for id in pendingAcceptedArchives where id != scratchID {
+            // An accepted Scratch's durable recovery never follows a recycled
+            // window address, including when this new address accepts B.
+            finishRecoveredArchive(id: id)
+        }
         guard let scratchID else {
             window.isRestorable = true
             return
         }
-        let sameOwner = lives[scratchID]?.window.map(ObjectIdentifier.init) == key
+        let previous = lives[scratchID]
+        let firstAttachment = previous == nil
+        let oldOwner = previous?.window.map(ObjectIdentifier.init)
+        let sameOwner = oldOwner == key
+        var refusedTransfer = false
+        var preserveLatestSource = false
+        if oldOwner != key {
+            preserveLatestSource = preparedCloses[scratchID] != nil ||
+                refusedCloses.contains(scratchID) || closeRecoveries[scratchID] != nil
+            // The failed owner may have died before its replacement attached.
+            // Refusal and its exact Source belong to the UUID, not weak liveness.
+            if preserveLatestSource {
+                refusedCloses.insert(scratchID)
+                refusedTransfer = true
+                recoveryFor(scratchID, window: window).bind(window)
+            }
+        }
+        let newDiskRestoration = firstAttachment && reopenedFromClosed
         if !sameOwner {
-            // Do not let an old attachment move its replacement on close.
+            // A new Editor owns no old snapshot, but its writer remains admitted.
             scratchByWindow = scratchByWindow.filter { $0.value != scratchID }
-            invalidate(scratchID)
             disposed.remove(scratchID)
             acknowledged[scratchID] = nil
         }
-        var live = lives[scratchID] ?? Live(text: text, createdAt: createdAt, controller: controller, window: window)
-        if !sameOwner {
-            live.storedText = storedText
-            live.storedMeta = storedMeta
+        var live = previous ?? Live(text: text, createdAt: createdAt, controller: controller, window: window)
+        if preserveLatestSource {
+            // The replacement's older Binding is not a user edit. Retain B and
+            // keep it unflushed until the real Native wrapper publishes B.
+            live.awaitingPreservedBinding = true
+            unflushed.insert(scratchID)
+        }
+        if firstAttachment, let storedMeta {
+            live.createdAt = storedMeta.createdAt
+            // Second-host adoption retains its original one-shot identity.
+            live.reopeningToken = storedMeta.reopeningToken ?? live.reopeningToken
         }
         let generation = live.generation
-        if let storedMeta, let storedText, !sameOwner {
+        if firstAttachment, let storedMeta, let storedText,
+           store.persistedReceipt(id: scratchID, text: storedText, meta: storedMeta) != nil,
+           !failedScratchSaves.contains(scratchID), !unflushed.contains(scratchID) {
             // Acknowledge the bytes read from Disk, not a newer UI value whose
             // attachment did not happen until after its binding changed.
             acknowledged[scratchID] = Snapshot(text: storedText, meta: storedMeta, generation: generation, owner: key)
         }
-        live.text = text
-        live.controller = controller
-        live.window = window
-        lives[scratchID] = live
-        scratchByWindow[key] = scratchID
-        window.isRestorable = false
-        if reopenedFromClosed, !sameOwner {
-            pendingReopenFinalization.insert(scratchID)
-            Task { @MainActor [weak self] in
-                self?.finishReopenIfOwned(scratchID, owner: key, text: text)
+        if firstAttachment || !sameOwner {
+            // An older binding must never erase preserved failed-close Source.
+            live.text = preserveLatestSource ? previous?.text ?? text : text
+            if preserveLatestSource { openDocuments[key]?.text = live.text }
+            if !firstAttachment {
+                // A replacement attachment is a distinct editor generation,
+                // even when its binding still holds an older Source.
+                live.generation += 1
+                live.storedText = nil
+                live.storedMeta = nil
             }
         }
-        if !sameOwner, !text.isEmpty {
-            // Supplied Source and a moved restore both need a genuine disk write.
+        live.controller = controller
+        if preserveLatestSource { live.source = source }
+        live.window = window
+        if firstAttachment, storedText.map({ Data($0.utf8) }) == Data(text.utf8) {
+            live.storedText = storedText
+            live.storedMeta = storedMeta
+        }
+        if live.storedText == nil { live.storedMeta = nil }
+        live.storedText = nil
+        lives[scratchID] = live
+        if let document = window.windowController?.document as? NSDocument {
+            documentIDs[ObjectIdentifier(document)] = scratchID
+        }
+        scratchByWindow[key] = scratchID
+        if refusedTransfer { unflushed.insert(scratchID) }
+        window.isRestorable = false
+        if live.awaitingPreservedBinding {
+            let source = live.text
+            DispatchQueue.main.async { [weak self, weak controller] in
+                guard let self, var live = self.lives[scratchID],
+                      live.window === window, live.controller === controller,
+                      live.awaitingPreservedBinding else { return }
+                guard let coordinator = controller?.nativeTextView?.editorCoordinator,
+                      let sourceBinding = live.source,
+                      live.window.map(ObjectIdentifier.init) == ObjectIdentifier(window)
+                else { return }
+                // Install the actual ContentView Source before Native authority.
+                sourceBinding.wrappedValue = source
+                coordinator.publishPreservedSource(source)
+                // The wrapper publishes the source binding synchronously. Its
+                // echo is accepted only because it is byte-identical to B.
+                if Data(live.text.utf8) == Data(source.utf8),
+                   Data(sourceBinding.wrappedValue.utf8) == Data(source.utf8) {
+                    live.awaitingPreservedBinding = false
+                    self.lives[scratchID] = live
+                }
+                if var open = self.openDocuments[ObjectIdentifier(window)] {
+                    open.text = source
+                    self.openDocuments[ObjectIdentifier(window)] = open
+                }
+                self.publishTabsChange()
+            }
+        }
+        if windowObservers[key] == nil {
+            windowObservers[key] = NotificationCenter.default.addObserver(
+                forName: NSWindow.willCloseNotification, object: window, queue: .main
+            ) { [weak self] _ in
+                // Capture only the Sendable key; AppKit's Notification is not
+                // Sendable across the observer's isolation boundary.
+                MainActor.assumeIsolated {
+                    self?.noteWindowClosing(key: key)
+                }
+            }
+        }
+        if newDiskRestoration { pendingReopenFinalization.insert(scratchID) }
+        if firstAttachment, pendingAcceptedArchives.contains(scratchID) {
+            dispose(scratchID)
+            finishRecoveredArchive(id: scratchID)
+            return
+        }
+        if firstAttachment { _ = finishReopenIfOwned(scratchID, owner: key, text: text) }
+        if !sameOwner, !live.text.isEmpty, !refusedTransfer {
             let placement = placement(of: window)
-            let needsInitialSave = storedText != text ||
+            let needsInitialSave = !firstAttachment ||
+                storedText.map({ Data($0.utf8) }) != Data(text.utf8) ||
                 storedMeta?.windowIndex != placement.window || storedMeta?.tabIndex != placement.tab
             if needsInitialSave {
                 unflushed.insert(scratchID)
                 Task { @MainActor [weak self] in self?.flush(id: scratchID) }
             }
         }
+        if newDiskRestoration {
+            _ = finishReopenIfOwned(scratchID, owner: key, text: text)
+        }
+        if pendingReopenFinalization.contains(scratchID) { presentReopenRecovery(scratchID) }
     }
 
-    func noteText(scratchID: UUID?, window: NSWindow?, text: String, suggested: String, fileName: String?) {
+    func noteText(scratchID: UUID?, window: NSWindow?, text: String, suggested: String, fileName: String?, unflushed unflushedEdit: Bool = true) {
         if let window {
             openDocuments[ObjectIdentifier(window)] = OpenDocument(
                 text: text, fileName: fileName, suggested: suggested, scratchID: scratchID
             )
         }
         guard let scratchID, var live = lives[scratchID] else { return }
+        // The real Native replacement publishes B with the remote-edit guard.
+        // Only its byte-identical binding echo may finish the handoff; an older
+        // Binding A cannot clear it or remove the failed-close transaction.
+        if live.awaitingPreservedBinding {
+            guard Data(live.text.utf8) == Data(text.utf8), !unflushedEdit else { return }
+            live.awaitingPreservedBinding = false
+            lives[scratchID] = live
+            return
+        }
+        // B's exact binding echo clears this gate. Once the new editor owns
+        // that Source, its later real edits may differ from the binding while
+        // the ordinary native edit is being committed.
+        // A deliberate blank replacement is an edit even though its string is
+        // unchanged. Establish settlement authority before any equality guard.
+        if unflushedEdit { unflushed.insert(scratchID); live.awaitingPreservedBinding = false; lives[scratchID] = live }
         if let window {
             let key = ObjectIdentifier(window)
             guard live.window.map(ObjectIdentifier.init) == key else { return }
-            if live.text != text {
-                // A replayed binding notification is not a new close attempt.
-                preparedCloses.remove(key)
-                refusedCloses.remove(key)
+            if preparedCloses.removeValue(forKey: scratchID) != nil {
+                refusedCloses.remove(scratchID)
             }
         }
-        guard live.text != text else { return }
+        guard Data(live.text.utf8) != Data(text.utf8) else { return }
         live.text = text
+        preparedCloses = preparedCloses.filter { $0.value.id != scratchID }
         live.generation += 1
         lives[scratchID] = live
         unflushed.insert(scratchID)
+        // Newer Source still finishes Reopen using its durable token; the
+        // Store validates the current checkpoint instead of its original text.
     }
 
     private func snapshot(id: UUID, text: String? = nil) -> Snapshot? {
         guard let live = lives[id], let window = live.window else { return nil }
         let placement = placement(of: window)
+        cancelScratchDebounce(id: id)
         return Snapshot(text: text ?? live.text, meta: ScratchMeta(createdAt: live.createdAt,
-            updatedAt: Date(), windowIndex: placement.window, tabIndex: placement.tab),
+            updatedAt: Date(), windowIndex: placement.window, tabIndex: placement.tab,
+            reopeningToken: live.reopeningToken),
             generation: live.generation, owner: ObjectIdentifier(window))
     }
     private func acknowledged(_ snapshot: Snapshot, id: UUID) -> Bool {
-        guard let live = lives[id], let saved = acknowledged[id],
-              live.window.map(ObjectIdentifier.init) == snapshot.owner else { return false }
-        return live.text == snapshot.text && live.generation == snapshot.generation &&
-            saved.text == snapshot.text && saved.generation == snapshot.generation &&
-            saved.owner == snapshot.owner && saved.meta.windowIndex == snapshot.meta.windowIndex &&
-            saved.meta.tabIndex == snapshot.meta.tabIndex
+        guard let live = lives[id], let window = live.window,
+              live.window.map(ObjectIdentifier.init) == snapshot.owner,
+              let saved = acknowledged[id] else { return false }
+        let currentPlacement = placement(of: window)
+        return Data(live.text.utf8) == Data(snapshot.text.utf8) && live.generation == snapshot.generation &&
+            Data(saved.text.utf8) == Data(snapshot.text.utf8) && saved.generation == snapshot.generation &&
+            saved.owner == snapshot.owner &&
+            saved.meta.createdAt == snapshot.meta.createdAt &&
+            saved.meta.windowIndex == snapshot.meta.windowIndex &&
+            saved.meta.tabIndex == snapshot.meta.tabIndex &&
+            snapshot.meta.windowIndex == currentPlacement.window &&
+            snapshot.meta.tabIndex == currentPlacement.tab &&
+            saved.meta.reopeningToken == snapshot.meta.reopeningToken
     }
+    private func bindSaved(_ snapshot: Snapshot, to receipt: ScratchStoreReceipt) -> Snapshot {
+        Snapshot(text: snapshot.text, meta: receipt.meta,
+            generation: snapshot.generation, owner: snapshot.owner)
+    }
+
     private func sameWrite(_ lhs: Snapshot, _ rhs: Snapshot) -> Bool {
-        lhs.text == rhs.text && lhs.generation == rhs.generation && lhs.owner == rhs.owner
+        // Snapshot equality includes generation, owner, placement, full metadata,
+        // and admission identity, not merely text and the public scratch ID.
+        lhs == rhs
     }
     func flush(id: UUID) {
-        guard !isTerminating, !disposed.contains(id), !pendingReopenFinalization.contains(id),
+        guard !isTerminating, !disposed.contains(id), !pendingAcceptedArchives.contains(id),
               let window = lives[id]?.window else { return }
-        guard !refusedCloses.contains(ObjectIdentifier(window)), let snapshot = snapshot(id: id) else { return }
+        guard !refusedCloses.contains(id),
+              preparedCloses[id] == nil,
+              !pendingAcceptedArchives.contains(id), let snapshot = snapshot(id: id) else { return }
         if activeWrites[id] != nil {
-            if !acknowledged(snapshot, id: id) { coalescedEdits[id] = snapshot }
+            // Coalesce the current Source even if placement temporarily repeats.
+            // A stale completion must never remove the replacement write.
+            coalescedEdits[id] = snapshot
             return
         }
         guard !acknowledged(snapshot, id: id) else {
@@ -330,96 +520,225 @@ final class ScratchSession: ObservableObject {
         coalescedEdits.removeValue(forKey: id)?.admission.invalidate()
         start(snapshot, id: id)
     }
+    private func cancelRetry(_ id: UUID) {
+        retryTasks.removeValue(forKey: id)?.cancel()
+    }
     private func start(_ snapshot: Snapshot, id: UUID) {
+        cancelRetry(id)
         activeWrites[id] = snapshot
         #if DEBUG
-        if failingScratchSaves.contains(id) { finish(snapshot, id: id, success: false); return }
+        if failingScratchSaves.contains(id) { finish(snapshot, id: id, receipt: nil); return }
         #endif
         let admission = snapshot.admission
         Task.detached { [store, weak self] in
-            var success = true
-            do { try store.save(id: id, text: snapshot.text, meta: snapshot.meta) {
+            let receipt = try? store.save(id: id, text: snapshot.text, meta: snapshot.meta) {
                 admission.isCurrent
-            } } catch { success = false }
-            await self?.finish(snapshot, id: id, success: success)
+            }
+            await self?.finish(snapshot, id: id, receipt: receipt)
         }
     }
     private func invalidate(_ id: UUID) {
         activeWrites.removeValue(forKey: id)?.admission.invalidate()
         coalescedEdits.removeValue(forKey: id)?.admission.invalidate()
-        retryTasks.removeValue(forKey: id)?.cancel()
+        cancelRetry(id)
     }
     private func recordFailure(id: UUID) {
         unflushed.insert(id)
+        let acceptedArchive = pendingAcceptedArchives.contains(id)
+        if isTerminating { failedScratchSaves.insert(id) } else if !acceptedArchive {
+            // A refused ordinary close invalidates the acknowledgement, but a
+            // Disk error retains the exact checkpoint for its guarded retry.
+            acknowledged[id] = nil
+        }
         guard let window = lives[id]?.window else { return }
         let key = ObjectIdentifier(window)
         // Regular autosave must not replace the explicit Retry Close recovery.
-        guard closeRecoveries[key] == nil, !preparedCloses.contains(key), !isTerminating else { return }
-        let recovery = ScratchCloseRecovery(window: window)
+        guard !isTerminating else { return }
+        let recovery = recoveryFor(id, window: window)
         recovery.noteFailedStore()
-        closeRecoveries[key] = recovery
         let document = window.windowController?.document as? NSDocument
         if document?.isDocumentEdited != true { document?.updateChangeCount(.changeDone) }
     }
     private func ackSnapshot(id: UUID, snapshot: Snapshot) {
-        guard acknowledged(snapshot, id: id) else { return }
-        // Persistent state is recorded now; Editor and object publications wait
-        // one turn so AppKit lifecycle callbacks remain reentrant-safe.
-        unflushed.remove(id)
+        // Persistence is synchronous; SwiftUI/object publication is always
+        // deferred, including during native close and nested quit run loops.
         DispatchQueue.main.async { [weak self] in
             self?.finishAcknowledgement(id: id, snapshot: snapshot)
         }
     }
     private func finishAcknowledgement(id: UUID, snapshot: Snapshot? = nil) {
         guard let snapshot = snapshot ?? self.snapshot(id: id), acknowledged(snapshot, id: id),
-              activeWrites[id] == nil, coalescedEdits[id] == nil else { return }
-        unflushed.remove(id)
-        guard let window = lives[id]?.window else { return }
-        (window.windowController?.document as? NSDocument)?.updateChangeCount(.changeCleared)
-        closeRecoveries.removeValue(forKey: ObjectIdentifier(window))
-        if pendingReopenFinalization.contains(id) {
-            finishReopenIfOwned(id, owner: snapshot.owner, text: snapshot.text)
+              activeWrites[id] == nil, coalescedEdits[id] == nil,
+              lives[id] != nil, !disposed.contains(id),
+              !failedScratchSaves.contains(id) else { return }
+        if pendingReopenFinalization.contains(id) || snapshot.meta.reopeningToken != nil {
+            guard finishReopenIfOwned(id, owner: snapshot.owner, text: snapshot.text) else { return }
         }
+        if isTerminating || disposed.contains(id) { return }
+        unflushed.remove(id)
+        guard let window = lives[id]?.window,
+              ObjectIdentifier(window) == snapshot.owner,
+              !pendingAcceptedArchives.contains(id),
+              !refusedCloses.contains(id) else { return }
+        (window.windowController?.document as? NSDocument)?.updateChangeCount(.changeCleared)
+        clearRecovery(id: id)
         NotificationCenter.default.post(name: .tabsDidChange, object: nil)
     }
-    private func finishReopenIfOwned(_ id: UUID, owner: ObjectIdentifier, text: String) {
-        guard pendingReopenFinalization.contains(id),
-              let snapshot = snapshot(id: id, text: text),
-              snapshot.owner == owner, lives[id]?.text == text,
-              let live = lives[id], live.storedText == text,
-              let storedMeta = live.storedMeta else { return }
-        do {
-            try store.finishReopen(id: id, text: text, committedMeta: storedMeta)
-            pendingReopenFinalization.remove(id)
-        } catch {
-            // Retry on the next close, quit, attachment or interrupted-restore launch.
-            return
+    private func settleRetiredEmpty(_ id: UUID) {
+        // A committed empty Reopen has no Active or Closed pair. This is the
+        // settlement of that durable transition, never pending accepted Close.
+        guard let window = lives[id]?.window else { return }
+        openDocuments[ObjectIdentifier(window)] = nil
+        if let observer = windowObservers.removeValue(forKey: ObjectIdentifier(window)) {
+            NotificationCenter.default.removeObserver(observer)
         }
-        let reopening = ((try? store.recentlyClosed(limit: .max)) ?? []).contains { $0.id == id }
+        settledArchive(id, key: ObjectIdentifier(window))
+        (window.windowController?.document as? NSDocument)?.updateChangeCount(.changeCleared)
+    }
+
+    private func finishReopenIfOwned(_ id: UUID, owner: ObjectIdentifier, text: String) -> Bool {
+        guard pendingReopenFinalization.contains(id),
+              let live = lives[id], Data(live.text.utf8) == Data(text.utf8), live.window.map(ObjectIdentifier.init) == owner,
+              let originalToken = live.reopeningToken
+        else { return false }
+        var isEmptyRetirement = false
+        do {
+            // Reopen may resume after its committed final removed Active's
+            // redundant pair. Authenticate from the original Closed transaction,
+            // then acknowledge the actual persisted nil-token receipt.
+            _ = try store.reopen(id: id)
+            guard let checkpoint = try store.open().first(where: { $0.id == id }),
+                  Data(checkpoint.text.utf8) == Data(text.utf8), checkpoint.reopening,
+                  checkpoint.meta.reopeningToken == originalToken,
+                  checkpoint.meta.archivePending != true else { return false }
+            let receipt = try store.finishReopen(id: id, text: text, committedMeta: checkpoint.meta)
+            isEmptyRetirement = receipt.disposition == .retired
+            pendingReopenFinalization.remove(id)
+            if var live = lives[id], Data(live.text.utf8) == Data(text.utf8),
+               live.window.map(ObjectIdentifier.init) == owner {
+                live.storedText = text
+                live.storedMeta = receipt.meta
+                live.reopeningToken = nil
+                lives[id] = live
+                acknowledged[id] = Snapshot(text: text, meta: receipt.meta,
+                    generation: live.generation, owner: owner)
+            }
+        } catch {
+            // Keep the durable identity and an actionable recovery banner. Do
+            // not turn an unattached/corrupt Reopen into a bulletin-only error.
+            presentReopenRecovery(id)
+            return false
+        }
+        presentReopenRecovery(id, resolved: true)
+        if isEmptyRetirement { settleRetiredEmpty(id) }
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
-            if reopening, self.recentlyClosed.contains(where: { $0.id == id }) { self.refreshClosed() }
+            self.refreshClosed()
             NotificationCenter.default.post(name: .tabsDidChange, object: nil)
         }
+        return true
     }
+    /// Presentation is deferred from close/quit callbacks. Successful
+    /// resolution removes only this ID's non-archive recovery state.
+    private func presentReopenRecovery(_ id: UUID, resolved: Bool = false) {
+        guard lives[id] != nil, !pendingAcceptedArchives.contains(id),
+              preparedCloses[id] == nil else { return }
+        if resolved {
+            guard !pendingReopenFinalization.contains(id) else { return }
+            clearRecovery(id: id)
+        } else {
+            guard pendingReopenFinalization.contains(id), let window = lives[id]?.window else { return }
+            _ = recoveryFor(id, window: window)
+        }
+        publishTabsChange()
+    }
+
+    private func scheduleStatePublication() {
+        guard !statePublicationScheduled else { return }
+        statePublicationScheduled = true
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.statePublicationScheduled = false
+            self.objectWillChange.send()
+        }
+    }
+
+    /// Logical recovery exists before the native callback returns. Only its
+    /// ObservableObject notification waits for the next turn.
+    @discardableResult
+    private func recoveryFor(_ id: UUID, window: NSWindow? = nil) -> ScratchCloseRecovery {
+        let recovery = closeRecoveries[id] ?? ScratchCloseRecovery(window: window ?? lives[id]?.window, scratchID: id)
+        if let window { recovery.bind(window) }
+        closeRecoveries[id] = recovery
+        return recovery
+    }
+
     private func publishTabsChange() {
         DispatchQueue.main.async {
             NotificationCenter.default.post(name: .tabsDidChange, object: nil)
         }
     }
-    private func finish(_ snapshot: Snapshot, id: UUID, success: Bool) {
+
+    /// Disk recovery may finish after the accepted close has detached its window.
+    /// It never writes or replays the detached Editor's Source into the Store.
+    private func finishRecoveredArchive(id: UUID) {
+        cancelScratchDebounce(id: id)
+        guard let accepted = acceptedArchiveCheckpoints[id], pendingAcceptedArchives.contains(id) else { return }
+        do {
+            // The single Store transaction owns this checkpoint from admission
+            // through cleanup. A same-ID final Closed pair is not sufficient.
+            try store.recoverAcceptedArchive(id: id, acceptedText: accepted.text, acceptedMeta: accepted.meta)
+        } catch {
+            // Do no unlocked read-then-close fallback here. That interval could
+            // substitute another transaction after authenticating this one.
+            return
+        }
+        pendingAcceptedArchives.remove(id)
+        acceptedArchiveCheckpoints.removeValue(forKey: id)
+        preparedCloses = preparedCloses.filter { $0.value.id != id }
+        pendingReopenFinalization.remove(id)
+        invalidate(id)
+        coalescedEdits[id] = nil
+        disposed.insert(id)
+        refusedCloses.remove(id)
+        lives[id] = nil
+        acknowledged[id] = nil
+        scratchByWindow = scratchByWindow.filter { $0.value != id }
+        documentIDs = documentIDs.filter { $0.value != id }
+        publishTabsChange()
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.lives[id] == nil else { return }
+            self.unflushed.remove(id)
+            self.clearRecovery(id: id)
+            self.refreshClosed()
+        }
+    }
+
+
+    private func finish(_ snapshot: Snapshot, id: UUID, receipt: ScratchStoreReceipt?) {
         guard let active = activeWrites[id], sameWrite(active, snapshot) else { return }
         activeWrites[id] = nil
-        if success {
+        preparedCloses[id] = nil
+        retiredCheckpoints = retiredCheckpoints.filter { $0.key != id || $0.value == snapshot }
+        if let receipt {
             attemptedRetries.removeValue(forKey: id)
-            acknowledged[id] = snapshot
-            if let next = coalescedEdits.removeValue(forKey: id), !acknowledged(next, id: id) {
+            acknowledged[id] = bindSaved(snapshot, to: receipt)
+            if receipt.disposition == .retired {
+                settleRetiredEmpty(id)
+                publishTabsChange()
+                return
+            }
+            // Successful persistence acknowledges this generation; finishReopen
+            // removes the transaction only after its guarded disk finalization.
+            if let next = coalescedEdits.removeValue(forKey: id), lives[id] != nil, !acknowledged(next, id: id) {
                 start(next, id: id)
             } else {
+                invalidate(id)
                 coalescedEdits[id] = nil
             }
             ackSnapshot(id: id, snapshot: snapshot)
         } else if !snapshot.admission.isCurrent || disposed.contains(id) {
+            invalidate(id)
             coalescedEdits[id] = nil
         } else {
             recordFailure(id: id)
@@ -430,6 +749,7 @@ final class ScratchSession: ObservableObject {
                 try? await Task.sleep(for: .seconds(1))
                 guard !Task.isCancelled, let self else { return }
                 self.retryTasks[id] = nil
+                self.unflushed.insert(id)
                 self.flush(id: id)
             }
         }
@@ -445,11 +765,11 @@ final class ScratchSession: ObservableObject {
             #if DEBUG
             if failingScratchSaves.contains(id) { throw CocoaError(.fileWriteNoPermission) }
             #endif
-            try store.save(id: id, text: snapshot.text, meta: snapshot.meta) {
-                snapshot.admission.invalidate()
-                return true
-            }
-            acknowledged[id] = snapshot
+            let admission = snapshot.admission
+            let receipt = try store.save(id: id, text: snapshot.text, meta: snapshot.meta) { admission.isCurrent }
+            acknowledged[id] = bindSaved(snapshot, to: receipt)
+            if receipt.disposition == .retired { settleRetiredEmpty(id) }
+            failedScratchSaves.remove(id)
             ackSnapshot(id: id, snapshot: snapshot)
             return true
         } catch {
@@ -464,45 +784,59 @@ final class ScratchSession: ObservableObject {
     func prepareForClose(window: NSWindow) -> Bool {
         let key = ObjectIdentifier(window)
         guard window.tabbingIdentifier == "SkinnyDipDocument" || scratchByWindow[key] != nil else { return true }
-        guard preparedCloses.insert(key).inserted else {
-            return closeRecoveries[key] == nil
+        if let id = scratchByWindow[key], let prepared = preparedCloses[id], prepared.owner != key {
+            preparedCloses[id] = nil
         }
-        // This is a new explicit close attempt, not the binding callback after it.
-        if let id = scratchByWindow[key], let live = lives[id],
-           live.window.map(ObjectIdentifier.init) == key {
-            let _ = commitPreparedSource(id: id, window: window)
-            let stored = storeForClose(id: id)
-            guard stored else {
-                refusedCloses.insert(key)
-                if let document = window.windowController?.document as? NSDocument,
-                   !document.isDocumentEdited {
-                    document.updateChangeCount(.changeDone)
-                }
-                let recovery = closeRecoveries[key] ?? ScratchCloseRecovery(window: window)
-                recovery.noteFailedStore()
-                closeRecoveries[key] = recovery
+        if let accepted = scratchByWindow[key], pendingAcceptedArchives.contains(accepted) {
+            finishRecoveredArchive(id: accepted)
+            guard !pendingAcceptedArchives.contains(accepted) else {
+                _ = recoveryFor(accepted, window: window)
                 return false
             }
+            preparedCloses[accepted] = nil
             (window.windowController?.document as? NSDocument)?.updateChangeCount(.changeCleared)
-            if closeRecoveries[key] != nil { closeRecoveries[key] = nil }
             return true
         }
-        // A saved file stays with AppKit's close. Writing it here and then
-        // clearing the change count drops the edit when that write fails.
+        guard let id = scratchByWindow[key], let live = lives[id], live.window === window else { return true }
+        preparedCloses[id] = nil
+        _ = commitPreparedSource(id: id, window: window)
+        guard storeForClose(id: id) else {
+            if disposed.contains(id), !pendingAcceptedArchives.contains(id) {
+                return true
+            }
+            recordFailure(id: id)
+            refusedCloses.insert(id)
+            return false
+        }
+        guard let checkpoint = acknowledged[id],
+              acknowledged(checkpoint, id: id) else {
+            recordFailure(id: id)
+            refusedCloses.insert(id)
+            return false
+        }
+        // This is the exact checkpoint persisted by the close transaction, not
+        // another independently dated sample of the editor's metadata.
+        let preservesEmptyRetirement = retiredCheckpoints[id].map { sameWrite($0, checkpoint) } == true
+        preparedCloses[id] = PreparedClose(id: id, owner: key, snapshot: checkpoint, retiresSource: preservesEmptyRetirement)
+        refusedCloses.remove(id)
+        // The accepted willClose path settles the logical unflushed state. Its
+        // ObservableObject publication remains deferred for blank replacement.
+        (window.windowController?.document as? NSDocument)?.updateChangeCount(.changeCleared)
         return true
     }
 
+
+
     private func commitPreparedSource(id: UUID, window: NSWindow) -> Bool {
-        guard var live = lives[id], live.window === window,
+        guard lives[id]?.window === window || window.windowController?.document == nil else { return false }
+        guard var live = lives[id], live.awaitingPreservedBinding == false,
               let latest = live.controller?.preparedSource(fallback: live.text),
-              latest != live.text else { return false }
+              Data(live.text.utf8) != Data(latest.utf8) else { return false }
         live.text = latest
         live.generation += 1
         lives[id] = live
         unflushed.insert(id)
         let key = ObjectIdentifier(window)
-        preparedCloses.remove(key)
-        refusedCloses.remove(key)
         if var open = openDocuments[key] {
             open.text = latest
             openDocuments[key] = open
@@ -514,16 +848,56 @@ final class ScratchSession: ObservableObject {
     /// after AppKit has actually accepted this close.
     private func storeForClose(id: UUID) -> Bool {
         guard let window = lives[id]?.window else { return false }
-        if pendingReopenFinalization.contains(id) {
-            finishReopenIfOwned(id, owner: ObjectIdentifier(window), text: lives[id]?.text ?? "")
-            guard !pendingReopenFinalization.contains(id) else { return false }
+        // Invalidate old writers even if this generation needs no new save.
+        invalidate(id)
+        guard !pendingAcceptedArchives.contains(id) else { return false }
+        if !pendingReopenFinalization.contains(id) {
+            do {
+                // A damaged journal is still unresolved Source, never evidence
+                // that an empty quit is allowed to discard the original.
+                if try store.hasUnresolvedReopen(id: id) { pendingReopenFinalization.insert(id) }
+            } catch {
+                pendingReopenFinalization.insert(id)
+                presentReopenRecovery(id)
+                return false
+            }
         }
-        guard let snapshot = snapshot(id: id), !acknowledged(snapshot, id: id) else { return true }
-        return storeCheckpoint(snapshot, id: id)
+        // Commit the editor's newest exact Source while its original token is
+        // still authoritative. Finalizing the older journal first would reject
+        // the text mismatch and deadlock a retry after the fault is removed.
+        guard let checkpoint = snapshot(id: id),
+              acknowledged(checkpoint, id: id) || storeCheckpoint(checkpoint, id: id) else { return false }
+        if pendingReopenFinalization.contains(id) {
+            guard finishReopenIfOwned(id, owner: ObjectIdentifier(window), text: checkpoint.text) else {
+                recordFailure(id: id)
+                return false
+            }
+        }
+        return true
     }
 
+
+
+    func retryClose(_ recovery: ScratchCloseRecovery, window: NSWindow? = nil) {
+        guard let id = recovery.scratchID else { (window ?? recovery.window)?.closeDocumentWindow(); return }
+        if pendingAcceptedArchives.contains(id) {
+            finishRecoveredArchive(id: id)
+            guard !pendingAcceptedArchives.contains(id) else {
+                _ = recoveryFor(id, window: window ?? recovery.window)
+                return
+            }
+            // A completed accepted transaction does not reopen a detached owner.
+            if window?.windowController?.document != nil { window?.windowController?.close() }
+            return
+        }
+        guard let window = window ?? recovery.window else { return }
+        guard scratchByWindow[ObjectIdentifier(window)] == id else { return }
+        window.closeDocumentWindow()
+    }
+
+
     func closeRecovery(for window: NSWindow) -> ScratchCloseRecovery? {
-        closeRecoveries[ObjectIdentifier(window)]
+        scratchByWindow[ObjectIdentifier(window)].flatMap { closeRecoveries[$0] }
     }
 
     /// Cancels this window's saved-file autosave while its document is still the
@@ -537,39 +911,157 @@ final class ScratchSession: ObservableObject {
         }
         // Closing a pinned Tab unpins it; quitting closes every window and doesn't.
         PinnedDocuments.shared.windowClosing(window, terminating: isTerminating)
+        if let document = window.windowController?.document as? NSDocument {
+            documentIDs.removeValue(forKey: ObjectIdentifier(document))
+            dropSavedFileAutosaveState(for: document)
+        }
         windowWillClose(window)
+    }
+
+    private func noteWindowClosing(key: ObjectIdentifier) {
+        guard let id = scratchByWindow[key],
+              let window = lives[id]?.window, ObjectIdentifier(window) == key else { return }
+        noteWindowClosing(window)
     }
 
     func windowWillClose(_ window: NSWindow) {
         let key = ObjectIdentifier(window)
-        let prepared = preparedCloses.contains(key)
-        openDocuments[key] = nil
-        refusedCloses.remove(key)
-        preparedCloses.remove(key)
-        if closeRecoveries[key] != nil { closeRecoveries[key] = nil }
-        let id = scratchByWindow.removeValue(forKey: key)
-        let live = id.flatMap { lives[$0] }
-        let hadScratch = id != nil && live != nil
-        if hadScratch, let id {
-            // A direct document.close() does not pass performClose. Commit its
-            // pending Source too, before removing the sole in-memory snapshot.
-            if !prepared { _ = commitPreparedSource(id: id, window: window) }
-            // A failed direct close leaves its previously stored checkpoint active
-            // for launch instead of inventing empty Source or deleting that file.
-            if storeForClose(id: id), !isTerminating, !prepared {
-                try? store.close(id: id)
-            }
+        guard let id = scratchByWindow[key] else { return }
+        guard lives[id]?.window === window else {
+            scratchByWindow.removeValue(forKey: key)
+            if preparedCloses[id]?.owner == key { preparedCloses[id] = nil }
+            return
         }
-        if let id {
-            invalidate(id)
+        let acceptedRecovery = pendingAcceptedArchives.contains(id)
+        if let observer = windowObservers.removeValue(forKey: key) {
+            NotificationCenter.default.removeObserver(observer)
+        }
+        if isTerminating {
+            // This window really closed during AppKit's nested review. A later
+            // cancel must not enumerate it as another ordinary live owner.
+            guard !acceptedRecovery else { return }
+            openDocuments[key] = nil
+            scratchByWindow[key] = nil
+            refusedCloses.remove(id)
+            clearRecovery(id: id)
+            unflushed.remove(id)
+            dispose(id)
             lives[id] = nil
             acknowledged[id] = nil
-            pendingReopenFinalization.remove(id)
+            publishTabsChange()
+            return
         }
+        scratchByWindow.removeValue(forKey: key)
+        if !acceptedRecovery {
+            openDocuments[key] = nil
+            refusedCloses.remove(id)
+            clearRecovery(id: id)
+        }
+        if let prepared = preparedCloses[id], prepared.retiresSource,
+           prepared.owner == key, let live = lives[id], live.window === window,
+           Data(live.text.utf8) == Data(prepared.snapshot.text.utf8),
+           live.generation == prepared.snapshot.generation,
+           acknowledged(prepared.snapshot, id: id) {
+            // Intentional empty was already durably retired. There is no archive
+            // pair to recover, and entering pending acceptance would trap Retry.
+            settledArchive(id, key: key)
+            return
+        }
+        if let prepared = preparedCloses[id], prepared.id == id,
+           prepared.owner == key, let live = lives[id], live.window === window,
+           Data(live.text.utf8) == Data(prepared.snapshot.text.utf8),
+           live.generation == prepared.snapshot.generation {
+            acceptedArchiveCheckpoints[id] = prepared.snapshot
+        } else {
+            guard storeForClose(id: id) else {
+                // AppKit may retain this window after a failed close callback.
+                // Preserve its Scratch identity so retry cannot take the no-ID
+                // fast path and bypass the failed durable checkpoint.
+                scratchByWindow[key] = id
+                preparedCloses[id] = nil
+                refusedCloses.insert(id)
+                _ = recoveryFor(id, window: window)
+                publishTabsChange()
+                return
+            }
+            guard let checkpoint = acknowledged[id], acknowledged(checkpoint, id: id) else {
+                scratchByWindow[key] = id
+                refusedCloses.insert(id)
+                _ = recoveryFor(id, window: window)
+                publishTabsChange()
+                return
+            }
+            acceptedArchiveCheckpoints[id] = checkpoint
+        }
+        do {
+            // The same lock checks accepted source and metadata before archiving.
+            #if DEBUG
+            if failingScratchArchives.contains(id) { throw CocoaError(.fileWriteNoPermission) }
+            #endif
+            guard let accepted = acceptedArchiveCheckpoints[id] else { throw ScratchStoreError.staleWrite }
+            try store.close(id: id, acceptedText: accepted.text, acceptedMeta: accepted.meta)
+            settledArchive(id, key: key)
+        } catch {
+            // AppKit already accepted this close. No live or acknowledgement
+            // map can replay its detached Editor or erase this per-ID retry.
+            invalidatedArchive(id: id, window: window)
+        }
+    }
+
+    private func invalidatedArchive(id: UUID, window: NSWindow) {
+        pendingAcceptedArchives.insert(id)
+        // The UUID retains transaction authority. Keep this window address only
+        // as its UI lookup route; `attach` replaces it for a later real owner.
+        if lives[id]?.window === window {
+            scratchByWindow[ObjectIdentifier(window)] = id
+        }
+        // The durable accepted checkpoint and its ID, not the weak window,
+        // own this retry. Publication follows the callback, not native recovery.
+        _ = recoveryFor(id, window: window)
+        refreshClosedDeferred()
+        publishTabsChange()
+    }
+
+    private func refreshClosedDeferred() {
+        DispatchQueue.main.async { [weak self] in self?.refreshClosed() }
+    }
+
+    /// Logical state changes immediately; ObservableObject publication is deferred.
+    private func clearRecovery(id: UUID) {
+        closeRecoveries.removeValue(forKey: id)
+    }
+
+
+
+    private func dispose(_ id: UUID) {
+        cancelScratchDebounce(id: id)
+        invalidate(id)
+        coalescedEdits[id] = nil
+        preparedCloses = preparedCloses.filter { $0.value.id != id }
+        retiredCheckpoints[id] = nil
+        disposed.insert(id)
+    }
+
+    private func settledArchive(_ id: UUID, key: ObjectIdentifier) {
+        cancelScratchDebounce(id: id)
+        // No detached Editor remains available to save, acknowledge, or replay.
+        invalidate(id)
+        coalescedEdits[id] = nil
+        disposed.insert(id)
+        refusedCloses.remove(id)
+        lives[id] = nil
+        acknowledged[id] = nil
+        scratchByWindow = scratchByWindow.filter { $0.value != id }
+        documentIDs = documentIDs.filter { $0.value != id }
+        pendingAcceptedArchives.remove(id)
+        acceptedArchiveCheckpoints.removeValue(forKey: id)
+        preparedCloses = preparedCloses.filter { $0.value.id != id }
+        pendingReopenFinalization.remove(id)
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
-            if hadScratch, let id, self.unflushed.contains(id) { self.unflushed.remove(id) }
-            if hadScratch { self.refreshClosed() }
+            if self.lives[id] == nil { self.unflushed.remove(id) }
+            self.clearRecovery(id: id)
+            self.refreshClosed()
             NotificationCenter.default.post(name: .tabsDidChange, object: nil)
         }
     }
@@ -588,13 +1080,25 @@ final class ScratchSession: ObservableObject {
     /// change, including one that arrives while an autosave of the previous
     /// change is still writing: AppKit's change-count token is how that save
     /// tells the later edit apart. Untitled documents stay with the scratch store.
-    func noteCommittedEdit(in window: NSWindow?, text: String) {
-        guard let document = window?.windowController?.document as? NSDocument else { return }
-        guard let url = document.fileURL, isUserFile(url) else { return }
+    @discardableResult
+    func noteCommittedEdit(for controller: EditorController? = nil, in window: NSWindow?, text: String) -> Bool {
+        if let window, let id = scratchByWindow[ObjectIdentifier(window)], let live = lives[id] {
+            // A detached commit retains the identity of its controller. It must
+            // not become an edit of a replacement Scratch host at that address.
+            if let controller, live.window !== window || live.controller !== controller { return false }
+            noteText(scratchID: id, window: window, text: text,
+                suggested: openDocuments[ObjectIdentifier(window)]?.suggested ?? "",
+                fileName: openDocuments[ObjectIdentifier(window)]?.fileName, unflushed: true)
+            guard !(lives[id]?.awaitingPreservedBinding ?? false) else { return false }
+            scheduleScratchFlush(id: id)
+            return true
+        }
+        guard let document = window?.windowController?.document as? NSDocument else { return false }
+        guard let url = document.fileURL, isUserFile(url) else { return false }
         document.updateChangeCount(.changeDone)
         // A draft of a real file stays edited until quit. Autosaving it while it
         // is still a draft writes the previous checkpoint back.
-        guard !document.isDraft else { return }
+        guard !document.isDraft else { return false }
         let key = ObjectIdentifier(document)
         // The text the file had when it opened is a save too: a sync client can
         // replay it right after our first autosave.
@@ -613,6 +1117,7 @@ final class ScratchSession: ObservableObject {
             let wroteText = self.latestCommittedText[key] ?? text
             self.autosaveUserFile(document, key: key, wroteText: wroteText, retryingConflict: false)
         }
+        return true
     }
 
     /// Whether a binding change is a sync client replaying an older autosave.
@@ -670,13 +1175,34 @@ final class ScratchSession: ObservableObject {
     /// scratch flushes and Recently Closed; both apply again.
     func resumeAfterCancelledQuit() {
         isTerminating = false
-        // A scratch debounce that expired during the review returned without
-        // writing. Send anything the store does not already have.
-        let saved = Dictionary(uniqueKeysWithValues: ((try? store.open()) ?? []).map { ($0.id, $0.text) })
-        for (id, live) in lives where (saved[id] ?? "") != live.text {
+        for id in failedScratchSaves {
+            invalidate(id)
+            acknowledged[id] = nil
+            preparedCloses = preparedCloses.filter { $0.value.id != id }
+            unflushed.insert(id)
+        }
+        for id in failedScratchSaves where lives[id]?.window != nil {
             flush(id: id)
         }
+        // This failed quit checkpoint cannot suppress a later successful write
+        // or make a binding replay clear the document's change count.
+        failedScratchSaves.removeAll()
+        unflushed = unflushed.filter { lives[$0] != nil }
+        for id in pendingAcceptedArchives { finishRecoveredArchive(id: id) }
+        for (id, live) in lives where live.window != nil {
+            guard let checkpoint = snapshot(id: id) else { continue }
+            if acknowledged(checkpoint, id: id) {
+                DispatchQueue.main.async { [weak self] in
+                    self?.finishAcknowledgement(id: id, snapshot: checkpoint)
+                }
+            } else {
+                unflushed.insert(id)
+                flush(id: id)
+            }
+        }
     }
+
+
 
     /// An untitled document's change count. Scratch text is stored by us, so
     /// AppKit must not also try to autosave it. A quit in progress leaves the
@@ -685,20 +1211,39 @@ final class ScratchSession: ObservableObject {
     func clearUntitledEdits(of document: NSDocument) {
         guard !isTerminating else { return }
         guard document.fileURL == nil else { return }
-        guard !unflushed.contains(scratchID(for: document) ?? UUID()) else { return }
+        guard let id = scratchID(for: document) else { return }
+        guard !unflushed.contains(id), !failedScratchSaves.contains(id) else { return }
         // The native binding commit can arrive after the failed performClose.
         // It cannot turn the preserved document into a false Saved state.
         guard !document.windowControllers.contains(where: { controller in
             guard let window = controller.window else { return false }
-            return closeRecoveries[ObjectIdentifier(window)] != nil
+            return scratchByWindow[ObjectIdentifier(window)].flatMap { closeRecoveries[$0] } != nil
         }) else { return }
         document.updateChangeCount(.changeCleared)
     }
 
+    /// Supplies a recovered draft's Source only at the explicit quit adoption
+    /// boundary; it never fabricates acknowledgement from an owner or metadata.
+    func scratchText(for document: NSDocument) -> String? {
+        guard let id = scratchID(for: document) else { return nil }
+        return try? store.open().first(where: { $0.id == id })?.text
+    }
+
     func scratchID(for document: NSDocument) -> UUID? {
-        for window in document.windowControllers.compactMap(\.window) {
-            if let id = scratchByWindow[ObjectIdentifier(window)] { return id }
+        // Resolve through real window ownership first. A detached document or
+        // one saved as a user file no longer owns its former Scratch identity.
+        guard document.fileURL == nil || document.isDraft else {
+            documentIDs.removeValue(forKey: ObjectIdentifier(document))
+            return nil
         }
+        for controller in document.windowControllers {
+            guard let window = controller.window, window.windowController?.document === document,
+                  let id = scratchByWindow[ObjectIdentifier(window)] else { continue }
+            let key = ObjectIdentifier(document)
+            documentIDs[key] = id
+            return id
+        }
+        documentIDs.removeValue(forKey: ObjectIdentifier(document))
         return nil
     }
 
@@ -739,6 +1284,26 @@ final class ScratchSession: ObservableObject {
         }
     }
 
+    private func scheduleScratchFlush(id: UUID) {
+        scratchDebounceTasks[id]?.cancel()
+        scratchDebounceTasks[id] = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 1_000_000_000)
+            guard !Task.isCancelled, let self else { return }
+            self.scratchDebounceTasks[id] = nil
+            guard !self.isTerminating else { return }
+            self.flush(id: id)
+            if let window = self.lives[id]?.window,
+               let document = window.windowController?.document as? NSDocument {
+                self.clearUntitledEdits(of: document)
+            }
+            self.publishTabsChange()
+        }
+    }
+
+    private func cancelScratchDebounce(id: UUID) {
+        scratchDebounceTasks.removeValue(forKey: id)?.cancel()
+    }
+
     /// What AppKit would write. Nil when the document cannot produce a wrapper.
     private func snapshotText(of document: NSDocument) -> String? {
         guard let type = document.fileType,
@@ -751,16 +1316,40 @@ final class ScratchSession: ObservableObject {
     /// Writes every Scratch Document with its placement, the way quit does.
     func saveAll() {
         failedScratchSaves.removeAll()
-        finishPendingReopens()
+        // Each normal checkpoint below is persisted before Reopen finalization.
+        // Accepted closes belong to durable archive reconciliation, even when
+        // AppKit keeps a window alive during a failed/cancelled quit. Neither
+        // their detached text nor blank placeholders may re-enter Store saves.
+        for id in pendingAcceptedArchives { finishRecoveredArchive(id: id) }
         for (id, live) in lives {
+            guard !pendingAcceptedArchives.contains(id) else { continue }
+            let document = live.window?.windowController?.document as? NSDocument
+            // AppKit owns saved files; do not let an incidental Scratch identity
+            // turn their native autosaves into writes to the Scratch Store.
+            if let document, document.fileURL != nil, !document.isDraft { continue }
             guard let snapshot = snapshot(id: id, text: live.text) else {
                 failedScratchSaves.insert(id)
+                document?.updateChangeCount(.changeDone)
                 continue
             }
+            // Persist the latest exact checkpoint before retiring the original.
+            // In particular intentional empty must still remove its Active pair
+            // through the Store, rather than acknowledging memory alone.
             if storeCheckpoint(snapshot, id: id) {
-                (live.window?.windowController?.document as? NSDocument)?.updateChangeCount(.changeCleared)
+                if live.reopeningToken != nil || pendingReopenFinalization.contains(id) {
+                    guard let liveWindow = live.window,
+                          finishReopenIfOwned(id, owner: ObjectIdentifier(liveWindow), text: live.text)
+                    else {
+                        failedScratchSaves.insert(id)
+                        unflushed.insert(id)
+                        document?.updateChangeCount(.changeDone)
+                        continue
+                    }
+                }
+                document?.updateChangeCount(.changeCleared)
             } else {
                 failedScratchSaves.insert(id)
+                document?.updateChangeCount(.changeDone)
             }
         }
     }
@@ -776,6 +1365,12 @@ final class ScratchSession: ObservableObject {
     private func preserveDrafts() {
         for document in NSDocumentController.shared.documents where document.isDraft {
             guard let text = text(of: document) else {
+                if let window = document.windowControllers.compactMap(\.window).first,
+                   let id = scratchByWindow[ObjectIdentifier(window)] {
+                    failedScratchSaves.insert(id)
+                    acknowledged[id] = nil
+                    unflushed.insert(id)
+                }
                 document.updateChangeCount(.changeDone)
                 continue
             }
@@ -786,6 +1381,7 @@ final class ScratchSession: ObservableObject {
                 continue
             }
             if let scratchID {
+                guard !failedScratchSaves.contains(scratchID) else { continue }
                 if scratchHasCurrentText(scratchID, text: text) {
                     // A temporary or missing URL must not stay attached, or the
                     // next edit autosaves there and ⌘S treats it as the file.
@@ -848,7 +1444,7 @@ final class ScratchSession: ObservableObject {
     private func finishPendingReopens() {
         for id in pendingReopenFinalization {
             guard let live = lives[id], let window = live.window else { continue }
-            finishReopenIfOwned(id, owner: ObjectIdentifier(window), text: live.text)
+            _ = finishReopenIfOwned(id, owner: ObjectIdentifier(window), text: live.text)
         }
     }
 
@@ -902,11 +1498,24 @@ final class ScratchSession: ObservableObject {
     }
 
     private func scratchHasCurrentText(_ id: UUID, text: String) -> Bool {
-        if failedScratchSaves.contains(id) { return false }
-        let saved = (try? store.open())?.first { $0.id == id }
-        if text.isEmpty { return saved == nil }
-        return saved?.text == text
+        guard !failedScratchSaves.contains(id) else { return false }
+        if pendingAcceptedArchives.contains(id) { return false }
+        if text.isEmpty {
+            guard (try? store.hasUnresolvedReopen(id: id)) == false else { return false }
+            if let checkpoint = snapshot(id: id, text: text) {
+                return acknowledged(checkpoint, id: id)
+            }
+            // No live checkpoint is an intentionally empty scratch only after
+            // any existing Reopen journal has been proved readable above.
+            return lives[id] == nil
+        }
+        guard let document = try? store.open().first(where: { $0.id == id }),
+              let checkpoint = snapshot(id: id, text: text),
+              acknowledged(checkpoint, id: id) else { return false }
+        return Data(document.text.utf8) == Data(text.utf8)
     }
+
+
 
     private func flushEditors() {
         for window in NSApp.windows {
@@ -918,7 +1527,8 @@ final class ScratchSession: ObservableObject {
                 open.text = text
                 openDocuments[key] = open
             }
-            if let id = scratchByWindow[key], var live = lives[id], live.text != text {
+            if let id = scratchByWindow[key], var live = lives[id],
+               Data(live.text.utf8) != Data(text.utf8) {
                 live.text = text
                 live.generation += 1
                 lives[id] = live
@@ -989,14 +1599,21 @@ final class ScratchSession: ObservableObject {
     func discardScratch(id: UUID) {
         pendingReopenFinalization.remove(id)
         invalidate(id)
+        if var live = lives[id] {
+            live.storedText = live.text
+            live.storedMeta = nil
+            live.reopeningToken = nil
+            lives[id] = live
+        }
         disposed.insert(id)
+        documentIDs = documentIDs.filter { $0.value != id }
         acknowledged[id] = nil
         try? store.discard(id: id)
         lives[id] = nil
         unflushed.remove(id)
         if let affected = scratchByWindow.first(where: { $0.value == id })?.key,
            let window = NSApp.windows.first(where: { ObjectIdentifier($0) == affected }) {
-            closeRecoveries[ObjectIdentifier(window)] = nil
+            clearRecovery(id: id)
         }
         scratchByWindow = scratchByWindow.filter { $0.value != id }
     }
@@ -1009,9 +1626,13 @@ final class ScratchSession: ObservableObject {
     /// The ordinary menu command uses AppKit's key window. Lifecycle tests can
     /// name their real surviving native host without requiring foreground activation.
     func reopen(id: UUID, in host: NSWindow? = nil) {
+        // The existing live owner may have newer unsaved Source. A second menu
+        // Reopen must not reattach that ID and replace it with older disk bytes.
+        guard lives[id] == nil else { return }
         guard let restored = try? store.reopen(id: id) else { return }
         queue.append(Queued(id: id, text: restored.text, meta: restored.meta,
-            storedMeta: restored.meta, storedText: restored.text, reopenedFromClosed: true, pinnedTitle: nil))
+            storedMeta: restored.meta, storedText: restored.text,
+            reopenedFromClosed: restored.meta.reopeningToken != nil, pinnedTitle: nil))
         DocumentTabs.newDocument(in: host ?? NSApp.keyWindow)
         NotificationCenter.default.post(name: .tabsDidChange, object: nil)
     }

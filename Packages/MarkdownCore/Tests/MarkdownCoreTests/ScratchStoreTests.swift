@@ -69,6 +69,133 @@ struct ScratchStoreTests {
         #expect(try store.recentlyClosed().isEmpty)
     }
 
+    @Test func newerCheckpointCanFinishAfterTheOriginalMarkdownCommit() throws {
+        let id = UUID()
+        let (store, root) = try makeStore()
+        let createdAt = Date(timeIntervalSince1970: 10)
+        try store.save(id: id, text: "Original", meta: meta(createdAt, window: 0, tab: 0))
+        try store.close(id: id)
+        let staged = try store.reopen(id: id)
+        let closedMarkdown = root.appendingPathComponent("Closed/\(id.uuidString).md")
+        let reached = TestFlag()
+        let interrupted = ScratchStore(root: root, now: Date.init) { source, destination in
+            try moveReplacing(source: source, destination: destination)
+            if source == closedMarkdown { reached.value = true; throw CocoaError(.fileWriteUnknown) }
+        }
+        #expect(throws: CocoaError(.fileWriteUnknown)) {
+            try interrupted.finishReopen(id: id, text: staged.text, committedMeta: staged.meta)
+        }
+        #expect(reached.value, "The original Markdown committed before the interruption")
+        var newerMeta = staged.meta
+        newerMeta.updatedAt = Date(timeIntervalSince1970: 100)
+        newerMeta.windowIndex = 3
+        newerMeta.tabIndex = 4
+        try store.save(id: id, text: "Newer durable Source", meta: newerMeta)
+        let active = try #require(ScratchStore(root: root).open().first)
+        #expect(active.meta.createdAt == createdAt)
+        #expect(active.reopening)
+        #expect(active.meta.reopeningToken == staged.meta.reopeningToken)
+        try store.finishReopen(id: id, text: active.text, committedMeta: active.meta)
+        let finished = try #require(store.open().first)
+        #expect(finished.text == "Newer durable Source")
+        #expect(!finished.reopening)
+        #expect(finished.meta.windowIndex == 3 && finished.meta.tabIndex == 4)
+        #expect(try store.recentlyClosed().isEmpty)
+    }
+
+    @Test func reopenFinalizerRejectsMissingOrWrongTokensAfterMarkdownCommit() throws {
+        let id = UUID()
+        let (store, root) = try makeStore()
+        try store.save(id: id, text: "Original", meta: meta(Date(), window: 0, tab: 0))
+        try store.close(id: id)
+        let staged = try store.reopen(id: id)
+        let closedMarkdown = root.appendingPathComponent("Closed/\(id.uuidString).md")
+        let reached = TestFlag()
+        let interrupted = ScratchStore(root: root, now: Date.init) { source, destination in
+            try moveReplacing(source: source, destination: destination)
+            if source == closedMarkdown { reached.value = true; throw CocoaError(.fileWriteUnknown) }
+        }
+        #expect(throws: CocoaError(.fileWriteUnknown)) {
+            try interrupted.finishReopen(id: id, text: staged.text, committedMeta: staged.meta)
+        }
+        #expect(reached.value, "The original Markdown committed before the interruption")
+        var newerMeta = staged.meta
+        newerMeta.updatedAt = Date(timeIntervalSince1970: 100)
+        newerMeta.windowIndex = 3
+        newerMeta.tabIndex = 4
+        try store.save(id: id, text: "Newer durable Source", meta: newerMeta)
+        let active = try #require(ScratchStore(root: root).open().first)
+        #expect(active.meta.createdAt == staged.meta.createdAt)
+        #expect(active.reopening)
+        #expect(active.meta.reopeningToken == staged.meta.reopeningToken)
+        var missing = active.meta
+        missing.reopeningToken = nil
+        #expect(throws: ScratchStoreError.staleWrite) {
+            try store.finishReopen(id: id, text: active.text, committedMeta: missing)
+        }
+        var wrong = active.meta
+        wrong.reopeningToken = UUID()
+        #expect(throws: ScratchStoreError.staleWrite) {
+            try store.finishReopen(id: id, text: active.text, committedMeta: wrong)
+        }
+        try store.finishReopen(id: id, text: active.text, committedMeta: active.meta)
+        #expect(try store.open().first?.text == "Newer durable Source")
+        #expect(try store.open().first?.reopening == false)
+    }
+
+    @Test func corruptReopenProvenancePreventsClosedPurge() throws {
+        let old = Date(timeIntervalSince1970: 10)
+        let (store, root) = try makeStore(now: old)
+        let id = UUID()
+        try store.save(id: id, text: "Old but not authorized for deletion", meta: meta(old, window: 0, tab: 0))
+        try store.close(id: id)
+        let provenance = root.appendingPathComponent("Closed/\(id.uuidString).json.reopening")
+        try Data("unreadable provenance".utf8).write(to: provenance)
+        let purging = ScratchStore(root: root) { old.addingTimeInterval(40 * 24 * 60 * 60) }
+        try purging.purgeClosed()
+        #expect(try purging.recentlyClosed().map(\.id) == [id])
+        #expect(try Data(contentsOf: provenance) == Data("unreadable provenance".utf8))
+    }
+
+    @Test func reopenClearsAnIncompleteAcceptedArchive() throws {
+        let id = UUID()
+        let (store, root) = try makeStore()
+        try store.save(id: id, text: "Still an accepted close", meta: meta(Date(), window: 0, tab: 0))
+        try store.close(id: id)
+        let sidecar = root.appendingPathComponent("Closed/\(id.uuidString).json")
+        var pending = try JSONDecoder.scratch.decode(ScratchMeta.self, from: Data(contentsOf: sidecar))
+        pending.archivePending = true
+        try JSONEncoder.scratch.encode(pending).write(to: sidecar)
+        let reopened = try store.reopen(id: id)
+        #expect(reopened.meta.archivePending == nil)
+        #expect(reopened.meta.reopeningToken != nil)
+        #expect(throws: ScratchStoreError.staleWrite) {
+            try store.recoverAcceptedArchive(id: id)
+        }
+        #expect(try store.open().map(\.text) == ["Still an accepted close"])
+    }
+
+    @Test func emptyReopenCheckpointCanFinishFromANewStore() throws {
+        let id = UUID()
+        let (store, root) = try makeStore()
+        try store.save(id: id, text: "Original empty Reopen Source", meta: meta(Date(timeIntervalSince1970: 10), window: 2, tab: 3))
+        try store.close(id: id)
+        let staged = try store.reopen(id: id)
+        try store.save(id: id, text: "", meta: staged.meta)
+
+        // Restoration must discover the empty transaction itself, not rely on
+        // metadata retained by the test or by the old in-memory Session.
+        let recoveredStore = ScratchStore(root: root)
+        let recovered = try #require(recoveredStore.open().first)
+        #expect(recovered.text.isEmpty)
+        #expect(recovered.reopening)
+        #expect(recovered.meta.reopeningToken == staged.meta.reopeningToken)
+        #expect(recovered.meta.windowIndex == 2 && recovered.meta.tabIndex == 3)
+        try recoveredStore.finishReopen(id: id, text: recovered.text, committedMeta: recovered.meta)
+        #expect(try recoveredStore.open().isEmpty)
+        #expect(try recoveredStore.recentlyClosed().isEmpty)
+    }
+
     @Test func reopenMovesTheFileBackAndASecondReopenThrows() throws {
         let (store, root) = try makeStore()
         let id = UUID()
@@ -78,8 +205,12 @@ struct ScratchStoreTests {
         #expect(restored.text == "back")
         #expect(restored.meta.closedAt == nil)
         #expect(restored.meta.windowIndex == 2)
+        #expect(FileManager.default.fileExists(atPath: root.appendingPathComponent("\(id.uuidString).json").path))
         try store.finishReopen(id: id, text: restored.text, committedMeta: restored.meta)
         #expect(try store.recentlyClosed().isEmpty)
+        #expect(!FileManager.default.fileExists(atPath: root.appendingPathComponent("Closed/\(id.uuidString).md").path))
+        #expect(FileManager.default.fileExists(atPath: root.appendingPathComponent("\(id.uuidString).json").path))
+        #expect(FileManager.default.fileExists(atPath: root.appendingPathComponent("\(id.uuidString).md").path))
         #expect(FileManager.default.fileExists(atPath: root.appendingPathComponent("\(id.uuidString).md").path))
         #expect(throws: ScratchStoreError.notFound) {
             try store.reopen(id: id)
@@ -100,7 +231,7 @@ struct ScratchStoreTests {
         try Data("occupant".utf8).write(to: blockedTemporarySidecar.appendingPathComponent("occupant"))
         defer { _ = try? FileManager.default.removeItem(at: blockedTemporarySidecar) }
 
-        #expect(throws: (any Error).self) { try stagedStore.reopen(id: id) }
+        #expect(throws: CocoaError.self) { try stagedStore.reopen(id: id) }
         #expect(try stagedStore.open().isEmpty)
         #expect(try String(contentsOf: closed.appendingPathComponent("\(id.uuidString).md"), encoding: .utf8) == text)
         #expect(try Data(contentsOf: closed.appendingPathComponent("\(id.uuidString).json")) == originalClosedSidecar)
@@ -119,6 +250,7 @@ struct ScratchStoreTests {
                 try FileManager.default.moveItem(at: source, to: destination)
             }
         }
+        // The interrupted half-staged Reopen resumes its durable token.
         let restored = try store.reopen(id: id)
         #expect(restored.text == text)
         #expect(restored.meta.windowIndex == 2)
@@ -127,7 +259,7 @@ struct ScratchStoreTests {
         #expect(restored.meta.closedAt == nil)
         #expect(try store.recentlyClosed().map(\.id) == [id])
 
-        #expect(throws: (any Error).self) {
+        #expect(throws: CocoaError(.fileWriteUnknown)) {
             try store.finishReopen(id: id, text: text, committedMeta: restored.meta)
         }
         #expect(try store.open().map(\.text) == [text])
@@ -144,7 +276,7 @@ struct ScratchStoreTests {
         #expect(try relaunched.recentlyClosed().isEmpty)
     }
 
-    @Test func interruptedCommitSidecarRetainsClosedBytesAndCanFinishAfterRelaunch() throws {
+    @Test func blockedMarkdownBeforeCommitSidecarRetainsClosedBytesAndCanFinishAfterRelaunch() throws {
         let id = UUID()
         let text = "# Preserve the original Reopen Source\nBody\n"
         let (store, root) = try makeStore()
@@ -160,7 +292,7 @@ struct ScratchStoreTests {
             try moveReplacing(source: source, destination: destination)
         }
 
-        #expect(throws: (any Error).self) {
+        #expect(throws: CocoaError(.fileWriteUnknown)) {
             try interrupted.finishReopen(id: id, text: text, committedMeta: restored.meta)
         }
         #expect(try String(contentsOf: closed.appendingPathComponent("\(id.uuidString).md"), encoding: .utf8) == text)
@@ -204,7 +336,7 @@ struct ScratchStoreTests {
             try moveReplacing(source: source, destination: destination)
         }
 
-        #expect(throws: (any Error).self) {
+        #expect(throws: CocoaError(.fileWriteUnknown)) {
             try interrupted.finishReopen(id: id, text: text, committedMeta: restored.meta)
         }
         #expect(try String(contentsOf: closed.appendingPathComponent("\(id.uuidString).md"), encoding: .utf8) == text)
@@ -235,7 +367,7 @@ struct ScratchStoreTests {
                 throw CocoaError(.fileWriteUnknown)
             }
         }
-        #expect(throws: (any Error).self) {
+        #expect(throws: CocoaError(.fileWriteUnknown)) {
             try interrupted.finishReopen(id: id, text: text, committedMeta: restored.meta)
         }
         #expect(!FileManager.default.fileExists(atPath: closedMarkdown.path))
@@ -256,6 +388,417 @@ struct ScratchStoreTests {
         #expect(!FileManager.default.fileExists(atPath: committedMarkdown.path))
     }
 
+    @Test func interruptionAtEachRealCommitBoundaryResumesWithOriginalIdentity() throws {
+        for boundary in ["Markdown", "Active"] {
+            let id = UUID()
+            let text = "The exact Source across commit stages"
+            let (store, root) = try makeStore()
+            try store.save(id: id, text: text, meta: meta(Date(timeIntervalSince1970: 10), window: 2, tab: 1))
+            try store.close(id: id)
+            let closed = root.appendingPathComponent("Closed", isDirectory: true)
+            let closedMarkdown = closed.appendingPathComponent("\(id.uuidString).md")
+            let committedMarkdown = root.appendingPathComponent("\(id.uuidString).reopened")
+            let activeSidecar = root.appendingPathComponent("\(id.uuidString).json")
+            let restored = try store.reopen(id: id)
+            let reachedCommit = TestFlag()
+            let interrupted: ScratchStore
+            if boundary == "Markdown" {
+                interrupted = ScratchStore(root: root, now: Date.init, move: { source, destination in
+                    try moveReplacing(source: source, destination: destination)
+                    guard source == closedMarkdown && destination == committedMarkdown else { return }
+                    reachedCommit.value = true
+                    throw CocoaError(.fileWriteUnknown)
+                })
+            } else {
+                interrupted = ScratchStore(root: root)
+                interrupted.atomicWriteHook = { data, url in
+                    let decoded = try? JSONDecoder.scratch.decode(ScratchMeta.self, from: data)
+                    guard url == activeSidecar && decoded?.reopeningToken == nil && decoded != nil else {
+                        try data.write(to: url, options: .atomic)
+                        return
+                    }
+                    let temporary = url.appendingPathExtension("tmp")
+                    try data.write(to: temporary, options: .atomic)
+                    try moveReplacing(source: temporary, destination: url)
+                    reachedCommit.value = true
+                    throw CocoaError(.fileWriteUnknown)
+                }
+            }
+            do {
+                try interrupted.finishReopen(id: id, text: text, committedMeta: restored.meta)
+                Issue.record("Expected an interruption after the named commit")
+            } catch {
+                // Foundation may report replacement-move uncertainty after
+                // publishing the exact target bytes; the assertion below
+                // refuses any fixture whose named write was never committed.
+            }
+            #expect(reachedCommit.value, "Reached the actual \(boundary) commit")
+            #expect(try Data(contentsOf: committedMarkdown) == Data(text.utf8))
+            #expect(!FileManager.default.fileExists(atPath: closedMarkdown.path))
+            if boundary == "Active" {
+                let final = try JSONDecoder.scratch.decode(ScratchMeta.self, from: Data(contentsOf: activeSidecar))
+                #expect(final.reopeningToken == nil && final.closedAt == nil)
+            }
+            let journalURL = closed.appendingPathComponent("\(id.uuidString).json.reopening")
+            let journal = try JSONDecoder().decode(RecoveryJournalProbe.self, from: Data(contentsOf: journalURL))
+            #expect(journal.activeFinalSidecarCommitted == false,
+                    "The injected interruption precedes the post-Active-commit journal write")
+            #expect(journal.finalSource == Data(text.utf8))
+            #expect(FileManager.default.fileExists(atPath: journalURL.path))
+
+            let recovered = try #require(ScratchStore(root: root).open().first)
+            #expect(recovered.text == text && recovered.reopening)
+            #expect(recovered.meta.reopeningToken == restored.meta.reopeningToken)
+            let relaunched = ScratchStore(root: root)
+            try relaunched.finishReopen(id: id, text: text, committedMeta: recovered.meta)
+            #expect(try relaunched.open().first?.reopening == false)
+            #expect(try relaunched.open().first?.text == text)
+            #expect(!FileManager.default.fileExists(atPath: journalURL.path))
+            #expect(!FileManager.default.fileExists(atPath: committedMarkdown.path))
+        }
+    }
+
+    @Test func newerCheckpointRetainsItsRecoveryIdentityUntilFinalization() throws {
+        let id = UUID()
+        let (store, root) = try makeStore()
+        let initial = Date(timeIntervalSince1970: 10)
+        try store.save(id: id, text: "Original closed Source", meta: meta(initial, window: 1, tab: 1))
+        try store.close(id: id)
+        let reopened = try store.reopen(id: id)
+        let recoveryFile = root.appendingPathComponent("Closed/\(id.uuidString).json.reopening")
+        #expect(FileManager.default.fileExists(atPath: recoveryFile.path))
+        let closedSidecar = root.appendingPathComponent("Closed/\(id.uuidString).json")
+        let firstCommit = TestFlag()
+        let writer = ScratchStore(root: root, now: Date.init,
+            move: moveReplacing, cleanup: { url in
+                if url == closedSidecar {
+                    try FileManager.default.removeItem(at: url)
+                    firstCommit.value = true
+                    throw CocoaError(.fileWriteUnknown)
+                }
+                try FileManager.default.removeItem(at: url)
+            })
+        #expect(throws: CocoaError(.fileWriteUnknown)) {
+            try writer.finishReopen(id: id, text: reopened.text, committedMeta: reopened.meta)
+        }
+        #expect(firstCommit.value, "Closed witness was actually removed")
+        #expect(!FileManager.default.fileExists(atPath: closedSidecar.path))
+        let afterCleanup = try #require(ScratchStore(root: root).open().first)
+        #expect(afterCleanup.reopening)
+        #expect(afterCleanup.meta.reopeningToken == reopened.meta.reopeningToken)
+        let newer = Date(timeIntervalSince1970: 100)
+        var newerCheckpoint = reopened.meta
+        newerCheckpoint.updatedAt = newer
+        newerCheckpoint.windowIndex = 3
+        newerCheckpoint.tabIndex = 4
+        try writer.save(id: id, text: "Newer persisted Source", meta: newerCheckpoint)
+        #expect(FileManager.default.fileExists(atPath: recoveryFile.path), "Cleanup must retain recovery for the interrupted finalization")
+        let activeSidecar = root.appendingPathComponent("\(id.uuidString).json")
+        let secondCommit = TestFlag()
+        let interrupted = ScratchStore(root: root)
+        interrupted.atomicWriteHook = { data, url in
+            let final = (try? JSONDecoder.scratch.decode(ScratchMeta.self, from: data))?.reopeningToken == nil
+            if url == activeSidecar, final {
+                let temporary = url.appendingPathExtension("tmp")
+                try data.write(to: temporary)
+                try moveReplacing(source: temporary, destination: url)
+                secondCommit.value = true
+                throw CocoaError(.fileWriteUnknown)
+            }
+            try data.write(to: url, options: .atomic)
+        }
+        #expect(throws: CocoaError(.fileWriteUnknown)) {
+            let durable = try #require(writer.open().first(where: { $0.id == id }))
+        try interrupted.finishReopen(id: id, text: durable.text, committedMeta: durable.meta)
+        }
+        #expect(secondCommit.value)
+        let activeFinal = try Data(contentsOf: activeSidecar)
+        #expect(!FileManager.default.fileExists(atPath: closedSidecar.path),
+                "Active committed before its redundant Closed witness")
+        #expect(try JSONDecoder.scratch.decode(ScratchMeta.self, from: activeFinal).reopeningToken == nil)
+        #expect(try JSONDecoder.scratch.decode(ScratchMeta.self, from: activeFinal).updatedAt == newer)
+        #expect(try Data(contentsOf: root.appendingPathComponent("\(id.uuidString).reopened")) == Data("Original closed Source".utf8),
+                "The held original remains byte-identical until final settlement")
+        let recovered = try #require(ScratchStore(root: root).open().first)
+        #expect(recovered.text == "Newer persisted Source")
+        #expect(recovered.meta.updatedAt == newer)
+        #expect(recovered.meta.windowIndex == 3 && recovered.meta.tabIndex == 4)
+        #expect(recovered.reopening)
+        #expect(recovered.meta.reopeningToken == reopened.meta.reopeningToken)
+        let resumed = ScratchStore(root: root)
+        try resumed.finishReopen(id: id, text: recovered.text, committedMeta: recovered.meta)
+        #expect(try resumed.open().first?.text == "Newer persisted Source")
+        #expect(try resumed.open().first?.reopening == false)
+    }
+
+    @Test func newerSaveAdvancesCommittedFinalWithoutStrippingItsToken() throws {
+        let id = UUID()
+        let (store, root) = try makeStore()
+        try store.save(id: id, text: "Original", meta: meta(Date(timeIntervalSince1970: 10), window: 1, tab: 2))
+        try store.close(id: id)
+        let staged = try store.reopen(id: id)
+        var newer = staged.meta
+        newer.updatedAt = Date(timeIntervalSince1970: 100)
+        newer.windowIndex = 3
+        newer.tabIndex = 4
+        try store.save(id: id, text: "Newer durable checkpoint", meta: newer)
+        let durable = try #require(store.open().first(where: { $0.id == id }))
+        #expect(durable.text == "Newer durable checkpoint")
+        let activeSidecar = root.appendingPathComponent("\(id.uuidString).json")
+        let reached = TestFlag()
+        let interrupted = ScratchStore(root: root)
+        interrupted.atomicWriteHook = { data, url in
+            let decoded = try? JSONDecoder.scratch.decode(ScratchMeta.self, from: data)
+            if url == activeSidecar, decoded != nil, decoded?.reopeningToken == nil {
+                let temporary = url.appendingPathExtension("tmp")
+                try data.write(to: temporary, options: .atomic)
+                try moveReplacing(source: temporary, destination: activeSidecar)
+                reached.value = true
+                throw CocoaError(.fileWriteUnknown)
+            }
+            try data.write(to: url, options: .atomic)
+        }
+        #expect(throws: CocoaError(.fileWriteUnknown)) {
+            try interrupted.finishReopen(id: id, text: durable.text, committedMeta: durable.meta)
+        }
+        #expect(reached.value, "The nil-token Active Sidecar committed before the interruption")
+        let activeAfterInterruption = try #require(ScratchStore(root: root).open().first)
+        #expect(activeAfterInterruption.meta.reopeningToken == staged.meta.reopeningToken)
+        #expect(activeAfterInterruption.reopening)
+        #expect(activeAfterInterruption.text == "Newer durable checkpoint")
+        #expect(activeAfterInterruption.meta.windowIndex == 3 && activeAfterInterruption.meta.tabIndex == 4)
+
+        let relaunched = ScratchStore(root: root)
+        var next = activeAfterInterruption.meta
+        next.updatedAt = Date(timeIntervalSince1970: 200)
+        next.windowIndex = 5
+        next.tabIndex = 6
+        try relaunched.save(id: id, text: "After the interruption", meta: next)
+        let owned = try #require(relaunched.open().first)
+        #expect(owned.reopening)
+        #expect(owned.meta.reopeningToken == staged.meta.reopeningToken)
+        try relaunched.finishReopen(id: id, text: "After the interruption", committedMeta: owned.meta)
+        let finished = try #require(relaunched.open().first)
+        #expect(!finished.reopening)
+        #expect(finished.meta.reopeningToken == nil)
+        #expect(finished.meta.windowIndex == 5 && finished.meta.tabIndex == 6)
+        #expect(finished.text == "After the interruption")
+    }
+
+    @Test func ordinarySaveAfterCommittedFinalCannotStripRecoveredToken() throws {
+        let id = UUID()
+        let (store, root) = try makeStore()
+        try store.save(id: id, text: "Exact Source", meta: meta(Date(timeIntervalSince1970: 10), window: 0, tab: 0))
+        try store.close(id: id)
+        let staged = try store.reopen(id: id)
+        let activeSidecar = root.appendingPathComponent("\(id.uuidString).json")
+        let reached = TestFlag()
+        let interrupted = ScratchStore(root: root)
+        interrupted.atomicWriteHook = { data, url in
+            let decoded = try? JSONDecoder.scratch.decode(ScratchMeta.self, from: data)
+            let isFinal = decoded?.reopeningToken == nil && decoded != nil
+            if url == activeSidecar, isFinal {
+                let commitProof = activeSidecar.appendingPathExtension("tmp")
+                try data.write(to: commitProof)
+                try moveReplacing(source: commitProof, destination: activeSidecar)
+                reached.value = true
+                throw CocoaError(.fileWriteUnknown)
+            }
+            try data.write(to: url, options: .atomic)
+        }
+        #expect(throws: CocoaError(.fileWriteUnknown)) {
+            try interrupted.finishReopen(id: id, text: staged.text, committedMeta: staged.meta)
+        }
+        #expect(reached.value, "The nil-token Active Sidecar really committed")
+        #expect(try JSONDecoder.scratch.decode(ScratchMeta.self, from: Data(contentsOf: activeSidecar)).reopeningToken == nil)
+        let relaunched = ScratchStore(root: root)
+        let recovered = try #require(relaunched.open().first)
+        #expect(recovered.reopening)
+        #expect(recovered.meta.reopeningToken == staged.meta.reopeningToken)
+        var newer = recovered.meta
+        newer.updatedAt = Date(timeIntervalSince1970: 200)
+        newer.windowIndex = 5
+        try relaunched.save(id: id, text: "Newer live edit", meta: newer)
+        let retained = try #require(relaunched.open().first)
+        #expect(retained.reopening)
+        #expect(retained.meta.reopeningToken == staged.meta.reopeningToken)
+        try relaunched.finishReopen(id: id, text: retained.text, committedMeta: retained.meta)
+        #expect(try relaunched.open().first?.reopening == false)
+        // Mismatched previous commit Sidecars are not ownership. Relaunching
+        // again must not invent a reopening token and veto ordinary close.
+        try ScratchStore(root: root).close(id: id)
+        #expect(try ScratchStore(root: root).open().isEmpty)
+    }
+
+    @Test func uncommittedNilTokenReplacementCannotAuthorizeReopenCompletion() throws {
+        let id = UUID()
+        let (store, root) = try makeStore()
+        try store.save(id: id, text: "Preserved Closed Source", meta: meta(Date(timeIntervalSince1970: 10), window: 0, tab: 0))
+        try store.close(id: id)
+        let staged = try store.reopen(id: id)
+        var uncommitted = staged.meta
+        uncommitted.reopeningToken = nil
+        let activeSidecar = root.appendingPathComponent("\(id.uuidString).json")
+        try JSONEncoder.scratch.encode(uncommitted).write(to: activeSidecar)
+        #expect(throws: ScratchStoreError.staleWrite) {
+            try store.finishReopen(id: id, text: staged.text, committedMeta: uncommitted)
+        }
+        var originalCallerWithNilToken = staged.meta
+        originalCallerWithNilToken.reopeningToken = nil
+        #expect(throws: ScratchStoreError.staleWrite) {
+            try store.finishReopen(id: id, text: staged.text, committedMeta: originalCallerWithNilToken)
+        }
+        // No durable active-final commit has happened yet; even reattaching
+        // the original caller token cannot bless this unmarked nil-token file.
+        #expect(throws: ScratchStoreError.staleWrite) {
+            try store.finishReopen(id: id, text: staged.text, committedMeta: staged.meta)
+        }
+        #expect(throws: ScratchStoreError.staleWrite) { _ = try store.reopen(id: id) }
+        #expect(throws: ScratchStoreError.staleWrite) { _ = try store.reopen(id: id) }
+    }
+
+    @Test func unresolvedReopenVetoesRawArchiveInsteadOfDeletingOriginals() throws {
+        let id = UUID()
+        let (store, root) = try makeStore()
+        try store.save(id: id, text: "Kept original", meta: meta(Date(timeIntervalSince1970: 10), window: 0, tab: 0))
+        try store.close(id: id)
+        _ = try store.reopen(id: id)
+        let closed = root.appendingPathComponent("Closed/\(id.uuidString).md")
+        let checkpoint = root.appendingPathComponent("Closed/\(id.uuidString).json.reopening")
+        let original = try Data(contentsOf: closed)
+        #expect(throws: ScratchStoreError.staleWrite) { try store.close(id: id) }
+        #expect(try Data(contentsOf: closed) == original)
+        #expect(FileManager.default.fileExists(atPath: checkpoint.path))
+        #expect(try ScratchStore(root: root).recentlyClosed().map(\.id) == [id])
+    }
+
+    @Test func unreadableReopenRecordIsNotDiscardedByRestore() throws {
+        let (store, root) = try makeStore()
+        let id = UUID()
+        try store.save(id: id, text: "Preserve both copies", meta: meta(Date(), window: 1, tab: 2))
+        try store.close(id: id)
+        _ = try store.reopen(id: id)
+        let transaction = root.appendingPathComponent("Closed/\(id.uuidString).json.reopening")
+        let before = try Data(contentsOf: root.appendingPathComponent("Closed/\(id.uuidString).md"))
+        try Data("not a transaction".utf8).write(to: transaction)
+        let restored = try #require(ScratchStore(root: root).open().first)
+        #expect(restored.text == "Preserve both copies")
+        #expect(FileManager.default.fileExists(atPath: transaction.path), "Unreadable provenance is not absence")
+        #expect(try Data(contentsOf: root.appendingPathComponent("Closed/\(id.uuidString).md")) == before)
+    }
+
+    @Test func finalSidecarSurvivesCommittedCopyCleanupInterruption() throws {
+        let id = UUID()
+        let (store, root) = try makeStore()
+        try store.save(id: id, text: "Final active Source", meta: meta(Date(), window: 0, tab: 0))
+        try store.close(id: id)
+        let reopened = try store.reopen(id: id)
+        let committed = root.appendingPathComponent("\(id.uuidString).reopened")
+        let reached = TestFlag()
+        let interrupted = ScratchStore(root: root, now: Date.init, move: moveReplacing) { url in
+            try FileManager.default.removeItem(at: url)
+            if url == committed { reached.value = true; throw CocoaError(.fileWriteUnknown) }
+        }
+        #expect(throws: CocoaError(.fileWriteUnknown)) {
+            try interrupted.finishReopen(id: id, text: reopened.text, committedMeta: reopened.meta)
+        }
+        #expect(reached.value)
+        #expect(!FileManager.default.fileExists(atPath: committed.path))
+        let recovered = try #require(ScratchStore(root: root).open().first)
+        // The token retirement committed before the scratch copy cleanup failed.
+        // Its active document is complete, not a new transaction to authorize.
+        #expect(recovered.reopening, "Only the durable committed-final proof may recover its owner")
+        #expect(recovered.meta.reopeningToken == reopened.meta.reopeningToken)
+        #expect(recovered.meta.updatedAt == reopened.meta.updatedAt)
+        #expect(reached.value)
+        #expect(recovered.text == "Final active Source")
+        // Cleanup can be retried, but a retired token cannot authorize another
+        // finalizer or delete a Source committed under different ownership.
+        let resumed = ScratchStore(root: root)
+        try resumed.finishReopen(id: id, text: recovered.text, committedMeta: recovered.meta)
+        #expect(!FileManager.default.fileExists(atPath: committed.path))
+        #expect(throws: ScratchStoreError.staleWrite) {
+            try resumed.finishReopen(id: id, text: reopened.text, committedMeta: reopened.meta)
+        }
+        #expect(try resumed.open().first?.text == "Final active Source")
+    }
+
+    @Test func missingClosedMetadataDoesNotHideReopenProvenance() throws {
+        let id = UUID()
+        let (store, root) = try makeStore()
+        try store.save(id: id, text: "Exact Source", meta: meta(Date(), window: 2, tab: 3))
+        try store.close(id: id)
+        _ = try store.reopen(id: id)
+        try FileManager.default.removeItem(at: root.appendingPathComponent("Closed/\(id.uuidString).json"))
+        let recovered = try #require(ScratchStore(root: root).open().first)
+        #expect(recovered.reopening)
+        #expect(recovered.text == "Exact Source")
+        let resumed = ScratchStore(root: root)
+        try resumed.finishReopen(id: id, text: recovered.text, committedMeta: recovered.meta)
+        #expect(try resumed.open().first?.reopening == false)
+    }
+
+    @Test func committedFinalizerRejectsMissingActiveProofWithoutWritingCallerText() throws {
+        let id = UUID()
+        let (store, root) = try makeStore()
+        try store.save(id: id, text: "Original held Source", meta: meta(Date(timeIntervalSince1970: 10), window: 0, tab: 0))
+        try store.close(id: id)
+        let staged = try store.reopen(id: id)
+        let activeSidecar = root.appendingPathComponent("\(id.uuidString).json")
+        let activeMarkdown = root.appendingPathComponent("\(id.uuidString).md")
+        let held = root.appendingPathComponent("\(id.uuidString).reopened")
+        let interrupted = ScratchStore(root: root)
+        interrupted.atomicWriteHook = { data, url in
+            let final = (try? JSONDecoder.scratch.decode(ScratchMeta.self, from: data))?.reopeningToken == nil
+            if url == activeSidecar, final {
+                try data.write(to: activeSidecar, options: .atomic)
+                throw CocoaError(.fileWriteUnknown)
+            }
+            try data.write(to: url, options: .atomic)
+        }
+        #expect(throws: CocoaError(.fileWriteUnknown)) {
+            try interrupted.finishReopen(id: id, text: staged.text, committedMeta: staged.meta)
+        }
+        try FileManager.default.removeItem(at: activeSidecar)
+        try FileManager.default.removeItem(at: activeMarkdown)
+        let original = try Data(contentsOf: held)
+        #expect(throws: ScratchStoreError.staleWrite) {
+            try store.finishReopen(id: id, text: "Unproved caller Source", committedMeta: staged.meta)
+        }
+        #expect(!FileManager.default.fileExists(atPath: activeSidecar.path))
+        #expect(!FileManager.default.fileExists(atPath: activeMarkdown.path))
+        #expect(try Data(contentsOf: held) == original)
+    }
+
+    @Test func precommitFinalizerRejectsOrdinaryMarkdownAndIncompleteOriginalProvenance() throws {
+        for damage in ["Markdown", "Original"] {
+            let id = UUID()
+            let (store, root) = try makeStore()
+            try store.save(id: id, text: "Original", meta: meta(Date(timeIntervalSince1970: 10), window: 0, tab: 0))
+            try store.close(id: id)
+            let staged = try store.reopen(id: id)
+            let sidecar = root.appendingPathComponent("\(id.uuidString).json")
+            let markdown = root.appendingPathComponent("\(id.uuidString).md")
+            let closed = root.appendingPathComponent("Closed/\(id.uuidString).md")
+            let closedMetadata = root.appendingPathComponent("Closed/\(id.uuidString).json")
+            if damage == "Original" {
+                try FileManager.default.removeItem(at: closed)
+            } else {
+                try Data("not the authenticated original".utf8).write(to: closed)
+            }
+            try Data("ordinary Markdown is not Proof".utf8).write(to: markdown)
+            try FileManager.default.removeItem(at: sidecar)
+            // These substitutions must reach the finalizer's original-source
+            // mutation refusal, not disappear inside a lenient read-back path.
+            #expect(throws: ScratchStoreError.staleWrite) {
+                try store.finishReopen(id: id, text: staged.text, committedMeta: staged.meta)
+            }
+            #expect(!FileManager.default.fileExists(atPath: sidecar.path))
+            #expect(try Data(contentsOf: markdown) == Data("ordinary Markdown is not Proof".utf8))
+            #expect(FileManager.default.fileExists(atPath: closedMetadata.path))
+        }
+    }
+
     @Test func reopenNeverOverwritesAnActiveScratchWithLaterEdits() throws {
         let (store, root) = try makeStore()
         let id = UUID()
@@ -270,7 +813,7 @@ struct ScratchStoreTests {
         try FileManager.default.createDirectory(at: closed, withIntermediateDirectories: true)
         try Data("closed text".utf8).write(to: closed.appendingPathComponent("\(id.uuidString).md"))
 
-        #expect(throws: (any Error).self) { try store.reopen(id: id) }
+        #expect(throws: ScratchStoreError.alreadyOpen) { _ = try store.reopen(id: id) }
         #expect(try store.open().map(\.text) == ["later active text"])
         #expect(try String(contentsOf: closed.appendingPathComponent("\(id.uuidString).md"), encoding: .utf8) == "closed text")
         for name in ["md", "json"] {
@@ -280,13 +823,188 @@ struct ScratchStoreTests {
         #expect(try store.reopen(id: id).text == "closed text")
     }
 
+    @Test func acceptedArchiveRecoversEachCommittedBoundaryWithoutChangingSource() throws {
+        for phase in ["beforeMove", "afterMove", "afterFinalSidecar"] {
+            let id = UUID()
+            let text = "Accepted close Source"
+            let (store, root) = try makeStore()
+            try store.save(id: id, text: text, meta: meta(Date(timeIntervalSince1970: 10), window: 2, tab: 3))
+            let closed = root.appendingPathComponent("Closed/\(id.uuidString).md")
+            let active = root.appendingPathComponent("\(id.uuidString).md")
+            let staged = root.appendingPathComponent("Closed/\(id.uuidString).md.pending")
+            let committed = TestFlag()
+            let interrupted = ScratchStore(root: root, now: Date.init, move: { source, destination in
+                let acceptedMove = source == active && destination == closed
+                if phase == "beforeMove" && acceptedMove {
+                    committed.value = true
+                    throw CocoaError(.fileWriteUnknown)
+                }
+                try moveReplacing(source: source, destination: destination)
+                if phase == "afterMove" && acceptedMove {
+                    committed.value = true
+                    throw CocoaError(.fileWriteUnknown)
+                }
+            }, cleanup: { url in
+                try FileManager.default.removeItem(at: url)
+            })
+            interrupted.atomicWriteHook = { data, url in
+                let decoded = try? JSONDecoder.scratch.decode(ScratchMeta.self, from: data)
+                if phase == "afterFinalSidecar",
+                    url == root.appendingPathComponent("Closed/\(id.uuidString).json"),
+                    decoded?.archivePending != true, decoded?.closedAt != nil {
+                    let temporary = url.appendingPathExtension("tmp")
+                    try data.write(to: temporary, options: .atomic)
+                    try moveReplacing(source: temporary, destination: url)
+                    committed.value = true
+                    throw CocoaError(.fileWriteUnknown)
+                }
+                try data.write(to: url, options: .atomic)
+            }
+            #expect(throws: CocoaError(.fileWriteUnknown)) {
+                try interrupted.close(id: id)
+            }
+            #expect(committed.value)
+            if phase == "afterMove" || phase == "afterFinalSidecar" {
+                #expect(!FileManager.default.fileExists(atPath: active.path), "Phase \(phase) must have committed its Markdown move")
+                #expect(try String(contentsOf: closed, encoding: .utf8) == text, "Phase \(phase) must retain its accepted bytes")
+            } else {
+                // The Closed pending Sidecar commits before the Markdown move.
+                // Its committed staging copy, not arbitrary Active text, owns
+                // recovery of this interruption.
+                #expect(try String(contentsOf: active, encoding: .utf8) == text)
+                #expect(try String(contentsOf: staged, encoding: .utf8) == text)
+                #expect(!FileManager.default.fileExists(atPath: closed.path))
+            }
+            let relaunched = ScratchStore(root: root)
+            try relaunched.recoverAcceptedArchives()
+            #expect(try relaunched.open().isEmpty)
+            #expect(try relaunched.recentlyClosed().map(\.title) == ["Accepted close Source"])
+            #expect(try String(contentsOf: closed, encoding: .utf8) == text)
+            #expect(try ScratchStore(root: root).recentlyClosed().count == 1)
+        }
+    }
+
+    @Test func archiveRecoveryNeverOverwritesASurvivingDifferentActiveSource() throws {
+        let id = UUID()
+        let (store, root) = try makeStore()
+        try store.save(id: id, text: "Closed checkpoint", meta: meta(Date(), window: 0, tab: 0))
+        let active = root.appendingPathComponent("\(id.uuidString).md")
+        let committed = TestFlag()
+        let interrupted = ScratchStore(root: root, now: Date.init) { source, destination in
+            try moveReplacing(source: source, destination: destination)
+            if source == active { committed.value = true; throw CocoaError(.fileWriteUnknown) }
+        }
+        #expect(throws: CocoaError(.fileWriteUnknown)) { try interrupted.close(id: id) }
+        #expect(committed.value)
+        #expect(!FileManager.default.fileExists(atPath: active.path))
+        // Model an unrelated replacement's files, not an ordinary Store save:
+        // accepted-close ownership correctly refuses store.save at this boundary.
+        var replacement = meta(Date(), window: 1, tab: 0)
+        replacement.updatedAt = Date()
+        try Data("New different active Source".utf8).write(to: active)
+        try JSONEncoder.scratch.encode(replacement)
+            .write(to: root.appendingPathComponent("\(id.uuidString).json"))
+        #expect(throws: ScratchStoreError.staleWrite) {
+            try ScratchStore(root: root).recoverAcceptedArchives()
+        }
+        #expect(try store.open().map(\.text) == ["New different active Source"])
+        #expect(try store.recentlyClosed().isEmpty)
+        #expect(try String(contentsOf: root.appendingPathComponent("Closed/\(id.uuidString).md"), encoding: .utf8) == "Closed checkpoint")
+    }
+
+    @Test func archiveRecoveryRequiresValidCurrentActiveIdentity() throws {
+        for damage in ["newer", "laterSameIdentity", "corrupt", "missing"] {
+            let id = UUID()
+            let (store, root) = try makeStore()
+            let original = meta(Date(timeIntervalSince1970: 10), window: 0, tab: 0)
+            try store.save(id: id, text: "Same bytes", meta: original)
+            let activeSidecar = root.appendingPathComponent("\(id.uuidString).json")
+            let moveReached = TestFlag()
+            let interrupted = ScratchStore(root: root, now: Date.init) { source, destination in
+                if source == root.appendingPathComponent("\(id.uuidString).md") {
+                    moveReached.value = true
+                    throw CocoaError(.fileWriteUnknown)
+                }
+                try moveReplacing(source: source, destination: destination)
+            }
+            #expect(throws: CocoaError(.fileWriteUnknown)) { try interrupted.close(id: id) }
+            #expect(moveReached.value)
+            let pendingSidecar = try Data(contentsOf: root.appendingPathComponent("Closed/\(id.uuidString).json"))
+            try Data("Current different Source".utf8).write(to: root.appendingPathComponent("\(id.uuidString).md"))
+            switch damage {
+            case "newer":
+                let newer = meta(Date(timeIntervalSince1970: 100), window: 2, tab: 4)
+                try JSONEncoder.scratch.encode(newer).write(to: activeSidecar)
+            case "laterSameIdentity":
+                var later = original
+                later.updatedAt = Date(timeIntervalSince1970: 100)
+                try JSONEncoder.scratch.encode(later).write(to: activeSidecar)
+            case "corrupt":
+                try Data("{".utf8).write(to: activeSidecar)
+            default:
+                try FileManager.default.removeItem(at: activeSidecar)
+            }
+            let relaunched = ScratchStore(root: root)
+            if damage == "corrupt" {
+                #expect(throws: ScratchStoreError.staleWrite) { try relaunched.recoverAcceptedArchives() }
+            } else {
+                #expect(throws: ScratchStoreError.staleWrite) { try relaunched.recoverAcceptedArchives() }
+            }
+            #expect(try relaunched.open().map(\.text) == ["Current different Source"])
+            #expect(try relaunched.recentlyClosed().isEmpty)
+            #expect(try String(contentsOf: root.appendingPathComponent("\(id.uuidString).md"), encoding: .utf8) == "Current different Source")
+            // The durable pending checkpoint, not merely the old identity,
+            // is the exact authority needed to resume this interrupted close.
+            try pendingSidecar.write(to: activeSidecar)
+            try Data(contentsOf: root.appendingPathComponent("Closed/\(id.uuidString).md.pending"))
+                .write(to: root.appendingPathComponent("\(id.uuidString).md"))
+            try relaunched.recoverAcceptedArchives()
+            #expect(try relaunched.open().isEmpty)
+            #expect(try relaunched.recentlyClosed().count == 1)
+        }
+    }
+
+    @Test func oneDamagedArchiveDoesNotSuppressAnother() throws {
+        let (store, root) = try makeStore()
+        let damaged = UUID()
+        let healthy = UUID()
+        let original = meta(Date(timeIntervalSince1970: 10), window: 0, tab: 0)
+        for id in [damaged, healthy] {
+            try store.save(id: id, text: id == damaged ? "Damaged" : "Healthy", meta: original)
+            let active = root.appendingPathComponent("\(id.uuidString).md")
+            let failing = ScratchStore(root: root, now: Date.init) { source, destination in
+                if source == active { throw CocoaError(.fileWriteUnknown) }
+                try moveReplacing(source: source, destination: destination)
+            }
+            #expect(throws: CocoaError(.fileWriteUnknown)) { try failing.close(id: id) }
+        }
+        try Data("{".utf8).write(to: root.appendingPathComponent("\(damaged.uuidString).json"))
+        let relaunched = ScratchStore(root: root)
+        #expect(throws: ScratchStoreError.staleWrite) { try relaunched.recoverAcceptedArchives() }
+        #expect(try relaunched.recentlyClosed().map(\.title) == ["Healthy"], "A corrupt peer cannot hide a healthy pending archive from bulk recovery")
+        #expect(try relaunched.open().map(\.text) == ["Damaged"])
+        #expect(!FileManager.default.fileExists(atPath: root.appendingPathComponent("\(healthy.uuidString).md").path))
+        try Data(contentsOf: root.appendingPathComponent("Closed/\(damaged.uuidString).json"))
+            .write(to: root.appendingPathComponent("\(damaged.uuidString).json"))
+        try relaunched.recoverAcceptedArchives()
+        #expect(try relaunched.open().isEmpty)
+    }
+
+    private func originalSidecar(in root: URL, id: UUID, base: ScratchMeta) throws -> Data {
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .secondsSince1970
+        return try encoder.encode(base)
+    }
+
     @Test func closeInvalidatesAnActuallyAdmittedStaleWriter() throws {
         let (store, _) = try makeStore()
         let id = UUID()
         let gate = TestFlag()
+        gate.value = true
         let admitted = DispatchSemaphore(value: 0)
         let proceed = DispatchSemaphore(value: 0)
         let writerFinished = DispatchSemaphore(value: 0)
+        let closerFinished = DispatchSemaphore(value: 0)
         let writerError = TestError()
         let writer = Thread {
             do {
@@ -316,11 +1034,13 @@ struct ScratchStoreTests {
             } catch {
                 closeError.error = error
             }
+            closerFinished.signal()
         }
         closer.start()
         #expect(invalidated.wait(timeout: .now() + 5) == .success)
         proceed.signal()
         #expect(writerFinished.wait(timeout: .now() + 5) == .success)
+        #expect(closerFinished.wait(timeout: .now() + 5) == .success)
         #expect(closeError.error == nil)
         let error = try #require(writerError.error)
         #expect(throws: ScratchStoreError.staleWrite) { throw error }
@@ -328,31 +1048,221 @@ struct ScratchStoreTests {
         #expect(try store.recentlyClosed().map(\.title) == ["newest Source"])
     }
 
+    @Test func closeInvalidatesAnAlreadyAdmittedWriterThatHasNotTakenTheStoreLock() throws {
+        let (store, _) = try makeStore()
+        let id = UUID()
+        try store.save(id: id, text: "newest checkpoint", meta: meta(Date(), window: 1, tab: 1))
+        let current = TestFlag()
+        current.value = true
+        let admitted = DispatchSemaphore(value: 0)
+        let proceed = DispatchSemaphore(value: 0)
+        store.beforeSaveLock = {
+            admitted.signal()
+            proceed.wait()
+        }
+        let finished = DispatchSemaphore(value: 0)
+        let writerError = TestError()
+        let writer = Thread {
+            do {
+                try store.save(id: id, text: "stale admitted writer", meta: meta(Date(), window: 4, tab: 4)) {
+                    current.value
+                }
+            } catch { writerError.error = error }
+            finished.signal()
+        }
+        writer.start()
+        #expect(admitted.wait(timeout: .now() + 5) == .success)
+
+        // This is exactly the production close path, not an epoch-advancing
+        // test-only overload. The writer already passed admission before waiting.
+        try store.close(id: id)
+        store.beforeSaveLock = nil
+        proceed.signal()
+        #expect(finished.wait(timeout: .now() + 5) == .success)
+        let error = try #require(writerError.error)
+        #expect(throws: ScratchStoreError.staleWrite) { throw error }
+        #expect(current.value, "The Store's admitted epoch, not a short-circuited predicate, rejects this write")
+        #expect(try store.open().isEmpty)
+        #expect(try store.recentlyClosed().map(\.title) == ["newest checkpoint"])
+    }
+
     @Test func checkpointCloseExpiresOlderWritersAndAFailedCloseKeepsTheNewestActive() throws {
         let (store, root) = try makeStore()
         let id = UUID()
         let closed = root.appendingPathComponent("Closed", isDirectory: true)
-        let blocked = closed.appendingPathComponent("\(id.uuidString).json.tmp", isDirectory: true)
+        let reached = TestFlag()
         try store.save(id: id, text: "old checkpoint", meta: meta(Date(), window: 0, tab: 0))
-        try FileManager.default.createDirectory(at: blocked, withIntermediateDirectories: true)
-        try Data("occupant".utf8).write(to: blocked.appendingPathComponent("occupant"))
-        defer { _ = try? FileManager.default.removeItem(at: blocked) }
-
-        #expect(throws: (any Error).self) {
-            try store.close(id: id, text: "newest source", meta: meta(Date(), window: 2, tab: 3)) { true }
+        let failing = ScratchStore(root: root, now: Date.init) { source, destination in
+            guard destination == closed.appendingPathComponent("\(id.uuidString).json") else {
+                try moveReplacing(source: source, destination: destination)
+                return
+            }
+            reached.value = true
+            throw CocoaError(.fileWriteUnknown)
         }
-        #expect(try store.open().map(\.text) == ["newest source"])
-        #expect(try store.open().first?.meta.windowIndex == 2)
-        #expect(try store.open().first?.meta.tabIndex == 3)
+
+        #expect(throws: CocoaError(.fileWriteUnknown)) {
+            try failing.close(id: id, text: "newest source", meta: meta(Date(), window: 2, tab: 3)) { true }
+        }
+        #expect(reached.value, "Reached the accepted Closed Sidecar commit")
+        // Preserve the authenticated pending checkpoint, not an open document.
+        #expect(try ScratchStore(root: root).open().isEmpty)
+        #expect(try ScratchStore(root: root).open().first?.meta.windowIndex == nil)
+        #expect(try ScratchStore(root: root).open().first?.meta.tabIndex == nil)
         #expect(try store.recentlyClosed().isEmpty)
 
-        try FileManager.default.removeItem(at: blocked)
         try store.close(id: id, text: "newest source", meta: meta(Date(), window: 2, tab: 3)) { true }
         #expect(throws: ScratchStoreError.staleWrite) {
             try store.save(id: id, text: "stale write", meta: meta(Date(), window: 2, tab: 3)) { false }
         }
         #expect(try store.open().isEmpty)
         #expect(try store.recentlyClosed().map(\.title) == ["newest source"])
+    }
+
+    @Test func orphanArchiveStagingCannotVetoAProductionClose() throws {
+        let id = UUID()
+        let (store, root) = try makeStore()
+        let activeSidecar = root.appendingPathComponent("\(id.uuidString).json")
+        let staged = root.appendingPathComponent("Closed/\(id.uuidString).md.pending")
+        try store.save(id: id, text: "Accepted Source", meta: meta(Date(timeIntervalSince1970: 10), window: 0, tab: 0))
+        let interrupted = ScratchStore(root: root)
+        interrupted.atomicWriteHook = { data, url in
+            let decoded = try? JSONDecoder.scratch.decode(ScratchMeta.self, from: data)
+            if url == activeSidecar, decoded?.archivePending == true {
+                throw CocoaError(.fileWriteUnknown)
+            }
+            try data.write(to: url, options: .atomic)
+        }
+        #expect(throws: CocoaError(.fileWriteUnknown)) { try interrupted.close(id: id) }
+        #expect(try Data(contentsOf: staged) == Data("Accepted Source".utf8))
+        #expect(try Data(contentsOf: root.appendingPathComponent("\(id.uuidString).md")) == Data("Accepted Source".utf8))
+        // No marker gives this staging copy ownership. The production close path
+        // must clear the redundant copy instead of refusing forever.
+        try store.close(id: id)
+        #expect(!FileManager.default.fileExists(atPath: staged.path))
+        #expect(try store.open().isEmpty)
+        #expect(try store.recentlyClosed().map(\.title) == ["Accepted Source"])
+    }
+
+    @Test func completedArchiveWithOrphanStagingFinishesFromTheProductionPath() throws {
+        let id = UUID()
+        let (store, root) = try makeStore()
+        let staged = root.appendingPathComponent("Closed/\(id.uuidString).md.pending")
+        try store.save(id: id, text: "Exact accepted Source", meta: meta(Date(timeIntervalSince1970: 10), window: 1, tab: 0))
+        let reached = TestFlag()
+        let interrupted = ScratchStore(root: root, now: Date.init,
+            move: moveReplacing, cleanup: { url in
+                if url == root.appendingPathComponent("\(id.uuidString).json") {
+                    try FileManager.default.removeItem(at: url)
+                    reached.value = true
+                    throw CocoaError(.fileWriteUnknown)
+                }
+                try FileManager.default.removeItem(at: url)
+            })
+        #expect(throws: CocoaError(.fileWriteUnknown)) { try interrupted.close(id: id) }
+        #expect(reached.value, "Active Sidecar removal and final Closed commit already happened")
+        #expect(!FileManager.default.fileExists(atPath: root.appendingPathComponent("\(id.uuidString).json").path))
+        #expect(try Data(contentsOf: staged) == Data("Exact accepted Source".utf8))
+        // An exact redundant Active copy can exist before post-commit cleanup.
+        try Data("Exact accepted Source".utf8).write(to: root.appendingPathComponent("\(id.uuidString).md"))
+        let relaunched = ScratchStore(root: root)
+        try relaunched.recoverAcceptedArchives()
+        #expect(try relaunched.open().isEmpty)
+        #expect(try relaunched.recentlyClosed().map(\.title) == ["Exact accepted Source"])
+        #expect(!FileManager.default.fileExists(atPath: root.appendingPathComponent("\(id.uuidString).md").path))
+        #expect(!FileManager.default.fileExists(atPath: staged.path))
+        let reopened = try relaunched.reopen(id: id)
+        try relaunched.finishReopen(id: id, text: reopened.text, committedMeta: reopened.meta)
+        try relaunched.close(id: id)
+        #expect(try relaunched.recentlyClosed().map(\.title) == ["Exact accepted Source"])
+    }
+
+    @Test func archiveRecoveryRejectsCanonicallyEquivalentButDifferentSourceBytes() throws {
+        let id = UUID()
+        let (store, root) = try makeStore()
+        let canonical = "Caf\u{00e9}"
+        let decomposed = "Cafe\u{0301}"
+        #expect(canonical == decomposed, "The fixture must distinguish Swift canonical equality from byte identity")
+        #expect(Data(canonical.utf8) != Data(decomposed.utf8))
+        try store.save(id: id, text: canonical, meta: meta(Date(timeIntervalSince1970: 10), window: 0, tab: 0))
+        let active = root.appendingPathComponent("\(id.uuidString).md")
+        let failing = ScratchStore(root: root, now: Date.init) { source, destination in
+            if source == active { throw CocoaError(.fileWriteUnknown) }
+            try moveReplacing(source: source, destination: destination)
+        }
+        #expect(throws: CocoaError(.fileWriteUnknown)) { try failing.close(id: id) }
+        let staged = root.appendingPathComponent("Closed/\(id.uuidString).md.pending")
+        try Data(decomposed.utf8).write(to: staged)
+        #expect(throws: ScratchStoreError.staleWrite) {
+            try ScratchStore(root: root).recoverAcceptedArchives()
+        }
+        #expect(try Data(contentsOf: active) == Data(canonical.utf8))
+        #expect(try Data(contentsOf: staged) == Data(decomposed.utf8))
+    }
+
+    @Test func committedNilTokenReplacementNeedsExactSourceWitness() throws {
+        let id = UUID()
+        let (store, root) = try makeStore()
+        try store.save(id: id, text: "Original Source", meta: meta(Date(timeIntervalSince1970: 10), window: 0, tab: 0))
+        try store.close(id: id)
+        let staged = try store.reopen(id: id)
+        let activeSidecar = root.appendingPathComponent("\(id.uuidString).json")
+        let interrupted = ScratchStore(root: root)
+        interrupted.atomicWriteHook = { data, url in
+            let final = (try? JSONDecoder.scratch.decode(ScratchMeta.self, from: data))?.reopeningToken == nil
+            if url == activeSidecar, final {
+                let temporary = url.appendingPathExtension("tmp")
+                try data.write(to: temporary)
+                try moveReplacing(source: temporary, destination: url)
+                throw CocoaError(.fileWriteUnknown)
+            }
+            try data.write(to: url, options: .atomic)
+        }
+        #expect(throws: CocoaError(.fileWriteUnknown)) {
+            try interrupted.finishReopen(id: id, text: staged.text, committedMeta: staged.meta)
+        }
+        let closedFinal = root.appendingPathComponent("Closed/\(id.uuidString).json")
+        try Data(contentsOf: closedFinal).write(to: activeSidecar)
+        try Data("Unrelated replacement".utf8).write(to: root.appendingPathComponent("\(id.uuidString).md"))
+        let relaunched = ScratchStore(root: root)
+        let active = try #require(relaunched.open().first)
+        #expect(!active.reopening, "Matching metadata and a Closed witness cannot bless unrelated Source")
+        #expect(throws: ScratchStoreError.staleWrite) {
+            try relaunched.finishReopen(id: id, text: "Original Source", committedMeta: staged.meta)
+        }
+        #expect(try Data(contentsOf: root.appendingPathComponent("\(id.uuidString).md")) == Data("Unrelated replacement".utf8))
+        #expect(try Data(contentsOf: root.appendingPathComponent("\(id.uuidString).reopened")) == Data("Original Source".utf8))
+    }
+
+    @Test func committedEmptyReopenResumesAfterActiveSidecarCleanup() throws {
+        let id = UUID()
+        let (store, root) = try makeStore()
+        try store.save(id: id, text: "Original", meta: meta(Date(timeIntervalSince1970: 10), window: 0, tab: 0))
+        try store.close(id: id)
+        let staged = try store.reopen(id: id)
+        try store.save(id: id, text: "", meta: staged.meta)
+        let activeSidecar = root.appendingPathComponent("\(id.uuidString).json")
+        let reached = TestFlag()
+        let interrupted = ScratchStore(root: root, now: Date.init,
+            move: moveReplacing, cleanup: { url in
+                if url == activeSidecar {
+                    try FileManager.default.removeItem(at: url)
+                    reached.value = true
+                    throw CocoaError(.fileWriteUnknown)
+                }
+                try FileManager.default.removeItem(at: url)
+            })
+        #expect(throws: CocoaError(.fileWriteUnknown)) {
+            try interrupted.finishReopen(id: id, text: "", committedMeta: staged.meta)
+        }
+        #expect(reached.value)
+        let relaunched = ScratchStore(root: root)
+        let restored = try #require(relaunched.open().first)
+        #expect(restored.text.isEmpty && restored.reopening)
+        #expect(restored.meta.reopeningToken == staged.meta.reopeningToken)
+        try relaunched.finishReopen(id: id, text: "", committedMeta: restored.meta)
+        #expect(try relaunched.open().isEmpty)
+        #expect(!FileManager.default.fileExists(atPath: root.appendingPathComponent("Closed/\(id.uuidString).json.reopening").path))
     }
 
     @Test func purgeClosedRemovesOnlyOldEntries() throws {
@@ -374,7 +1284,7 @@ struct ScratchStoreTests {
     }
 
     @Test func discardRemovesOpenAndClosedCopies() throws {
-        let (store, _) = try makeStore()
+        let (store, root) = try makeStore()
         let id = UUID()
         try store.save(id: id, text: "gone", meta: meta(Date(timeIntervalSince1970: 10), window: 0, tab: 0))
         try store.discard(id: id)
@@ -382,9 +1292,11 @@ struct ScratchStoreTests {
         #expect(try store.recentlyClosed().isEmpty)
         try store.save(id: id, text: "gone", meta: meta(Date(timeIntervalSince1970: 10), window: 0, tab: 0))
         try store.close(id: id)
+        _ = try store.reopen(id: id)
         try store.discard(id: id)
         #expect(try store.recentlyClosed().isEmpty)
-        #expect(try store.recentlyClosed().isEmpty)
+        let remaining = try FileManager.default.contentsOfDirectory(atPath: root.path)
+        #expect(remaining.allSatisfy { !$0.contains(id.uuidString) })
     }
 
     @Test func corruptSidecarStillReturnsTheText() throws {
@@ -398,7 +1310,49 @@ struct ScratchStoreTests {
         #expect(opened[0].text == "readable")
         #expect(opened[0].meta.windowIndex == 0)
         #expect(opened[0].meta.tabIndex == 0)
-        #expect(opened[0].meta.createdAt == clock)
+        let modified = try FileManager.default.attributesOfItem(
+            atPath: root.appendingPathComponent("\(id.uuidString).md").path
+        )[.modificationDate] as? Date
+        #expect(opened[0].meta.createdAt == modified)
+        var repaired = opened[0].meta
+        repaired.updatedAt = modified?.addingTimeInterval(1) ?? clock
+        try store.save(id: id, text: "readable edited", meta: repaired)
+        let reread = try #require(store.open().first)
+        #expect(reread.text == "readable edited")
+        #expect(reread.meta.windowIndex == 0)
+    }
+
+    @Test func corruptSidecarRepairCannotDisplaceNewSourceOrAcceptedArchive() throws {
+        let (store, root) = try makeStore()
+        let id = UUID()
+        let markdown = root.appendingPathComponent("\(id.uuidString).md")
+        try store.save(id: id, text: "recovered A", meta: meta(Date(), window: 2, tab: 1))
+        let damagedSidecar = root.appendingPathComponent("\(id.uuidString).json")
+        try Data("{".utf8).write(to: damagedSidecar)
+        let opened = try #require(store.open().first)
+        try Data("other B".utf8).write(to: markdown)
+        #expect(throws: ScratchStoreError.staleWrite) {
+            try store.save(id: id, text: "edit A", meta: opened.meta)
+        }
+        #expect(try String(contentsOf: markdown, encoding: .utf8) == "other B")
+        #expect(try Data(contentsOf: damagedSidecar) == Data("{".utf8))
+
+        try Data(opened.text.utf8).write(to: markdown)
+        var pending = opened.meta
+        pending.archivePending = true
+        let closed = root.appendingPathComponent("Closed", isDirectory: true)
+        try FileManager.default.createDirectory(at: closed, withIntermediateDirectories: true)
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .secondsSince1970
+        encoder.outputFormatting = [.sortedKeys]
+        try encoder.encode(pending).write(to: closed.appendingPathComponent("\(id.uuidString).json"))
+        try Data(opened.text.utf8).write(to: closed.appendingPathComponent("\(id.uuidString).md.pending"))
+        // Active metadata remains corrupt; the durable pending Closed identity
+        // and its exact staging still prevent an unowned recovery from saving.
+        #expect(throws: ScratchStoreError.staleWrite) {
+            try store.save(id: id, text: "edit A", meta: opened.meta)
+        }
+        #expect(try Data(contentsOf: root.appendingPathComponent("Closed/\(id.uuidString).md.pending")) == Data(opened.text.utf8))
     }
 
     @Test func missingMarkdownIsSkipped() throws {
@@ -417,7 +1371,150 @@ struct ScratchStoreTests {
         #expect(meta.tabIndex == 3)
     }
 
-    private func makeStore(
+    @Test func acceptedCloseRequiresExactSourceAndMetadataIncludingMissingMarkdown() throws {
+        let (store, root) = try makeStore()
+        let id = UUID()
+        let md = root.appendingPathComponent("\(id.uuidString).md")
+        let sidecar = root.appendingPathComponent("\(id.uuidString).json")
+        let proposed = meta(Date(), window: 1, tab: 2)
+        try store.save(id: id, text: "exact A", meta: proposed)
+        // Production closes the exact decoded checkpoint, not the caller's
+        // pre-serialization subsecond Date (persisted dates use seconds).
+        let accepted = try #require(store.open().first?.meta)
+        try Data("replacement B".utf8).write(to: md)
+        #expect(throws: ScratchStoreError.staleWrite) {
+            try store.close(id: id, acceptedText: "exact A", acceptedMeta: accepted)
+        }
+        #expect(try Data(contentsOf: md) == Data("replacement B".utf8))
+        #expect(try store.recentlyClosed().isEmpty)
+        var other = accepted
+        other.updatedAt = accepted.updatedAt.addingTimeInterval(30)
+        other.tabIndex += 1
+        try JSONEncoder.scratch.encode(other).write(to: sidecar)
+        try Data("exact A".utf8).write(to: md)
+        #expect(throws: ScratchStoreError.staleWrite) {
+            try store.close(id: id, acceptedText: "exact A", acceptedMeta: accepted)
+        }
+        try FileManager.default.removeItem(at: md)
+        #expect(throws: ScratchStoreError.staleWrite) {
+            try store.close(id: id, acceptedText: "exact A", acceptedMeta: accepted)
+        }
+        #expect(try store.recentlyClosed().isEmpty)
+        try store.save(id: id, text: "exact A", meta: accepted)
+        try store.close(id: id, acceptedText: "exact A", acceptedMeta: accepted)
+        #expect(try store.recentlyClosed().map(\.id) == [id])
+    }
+
+    @Test func acceptedRetryCannotSettleAnotherFinalArchive() throws {
+        let (store, _) = try makeStore()
+        let id = UUID()
+        let accepted = meta(Date(), window: 1, tab: 1)
+        try store.save(id: id, text: "accepted A", meta: accepted)
+        var other = accepted
+        other.updatedAt = accepted.updatedAt.addingTimeInterval(30)
+        other.windowIndex = 6
+        try store.save(id: id, text: "closed B", meta: other)
+        try store.close(id: id)
+        #expect(throws: ScratchStoreError.staleWrite) {
+            try store.recoverAcceptedArchive(id: id, acceptedText: "accepted A", acceptedMeta: accepted)
+        }
+        #expect(try store.recentlyClosed().map(\.title) == ["closed B"])
+    }
+
+    @Test func intactOriginalDoesNotOverwriteDifferentActiveWithoutMetadata() throws {
+        let (store, root) = try makeStore()
+        let id = UUID()
+        try store.save(id: id, text: "owned original", meta: meta(Date(), window: 2, tab: 0))
+        try store.close(id: id)
+        _ = try store.reopen(id: id)
+        let active = root.appendingPathComponent("\(id.uuidString).md")
+        try FileManager.default.removeItem(at: root.appendingPathComponent("\(id.uuidString).json"))
+        try Data("unrelated surviving B".utf8).write(to: active)
+        #expect(throws: ScratchStoreError.staleWrite) { try store.reopen(id: id) }
+        #expect(try Data(contentsOf: active) == Data("unrelated surviving B".utf8))
+        #expect(try Data(contentsOf: root.appendingPathComponent("Closed/\(id.uuidString).md")) == Data("owned original".utf8))
+    }
+
+    @Test func initialActiveMarkdownFailureCanRetryTheSameReopen() throws {
+        let (store, root) = try makeStore()
+        let id = UUID()
+        let source = root.appendingPathComponent("\(id.uuidString).md")
+        try store.save(id: id, text: "original nonempty", meta: meta(Date(), window: 0, tab: 0))
+        try store.close(id: id)
+        let failing = ScratchStore(root: root)
+        let committedSidecar = TestFlag()
+        failing.atomicWriteHook = { data, url in
+            if url == root.appendingPathComponent("\(id.uuidString).json") { committedSidecar.value = true }
+            if url == source {
+                #expect(committedSidecar.value)
+                throw CocoaError(.fileWriteUnknown)
+            }
+            try data.write(to: url, options: .atomic)
+        }
+        #expect(throws: CocoaError.self) { try failing.reopen(id: id) }
+        #expect(committedSidecar.value)
+        #expect(!FileManager.default.fileExists(atPath: source.path))
+        let retry = ScratchStore(root: root)
+        let initial = try retry.reopen(id: id)
+        #expect(initial.text == "original nonempty")
+        try retry.finishReopen(id: id, text: initial.text, committedMeta: initial.meta)
+        #expect(try retry.open().first?.reopening == false)
+    }
+
+    @Test func genuineLegacyJournalAdoptsOnlyTheCompleteOriginalPair() throws {
+        let (store, root) = try makeStore()
+        let id = UUID()
+        try store.save(id: id, text: "legacy original", meta: meta(Date(), window: 0, tab: 0))
+        try store.close(id: id)
+        _ = try store.reopen(id: id)
+        let transaction = root.appendingPathComponent("Closed/\(id.uuidString).json.reopening")
+        var journal = try #require(JSONSerialization.jsonObject(with: Data(contentsOf: transaction)) as? [String: Any])
+        for field in ["originalSource", "activeFinalSidecarCommitted", "closedSidecarCleanupCommitted", "emptyCheckpoint"] {
+            journal.removeValue(forKey: field)
+        }
+        try JSONSerialization.data(withJSONObject: journal).write(to: transaction)
+        let legacy = ScratchStore(root: root)
+        let staged = try #require(legacy.open().first)
+        #expect(staged.reopening)
+        try legacy.finishReopen(id: id, text: staged.text, committedMeta: staged.meta)
+        #expect(try legacy.open().first?.reopening == false)
+        #expect(try legacy.open().first?.text == "legacy original")
+    }
+
+    @Test func acceptedRecoverySettlementInvalidatesAnActuallyAdmittedWriter() throws {
+        let (store, _) = try makeStore()
+        let id = UUID()
+        let proposed = meta(Date(), window: 0, tab: 0)
+        try store.save(id: id, text: "newest", meta: proposed)
+        let accepted = try #require(store.open().first?.meta)
+        try store.markArchivePending(id: id)
+        let entered = DispatchSemaphore(value: 0)
+        let proceed = DispatchSemaphore(value: 0)
+        let finished = DispatchSemaphore(value: 0)
+        let failure = TestError()
+        let predicate = TestFlag()
+        predicate.value = true
+        store.beforeSaveLock = {
+            entered.signal()
+            proceed.wait()
+            predicate.value = false
+        }
+        Thread {
+            do { try store.save(id: id, text: "stale", meta: accepted) { predicate.value } }
+            catch { failure.error = error }
+            finished.signal()
+        }.start()
+        #expect(entered.wait(timeout: .now() + 5) == .success)
+        try store.recoverAcceptedArchive(id: id, acceptedText: "newest", acceptedMeta: accepted)
+        store.beforeSaveLock = nil
+        proceed.signal()
+        #expect(finished.wait(timeout: .now() + 5) == .success)
+        #expect(throws: ScratchStoreError.staleWrite) { throw try #require(failure.error) }
+        #expect(try store.open().isEmpty)
+        #expect(try store.recentlyClosed().map(\.title) == ["newest"])
+    }
+
+    func makeStore(
         now: Date = Date(timeIntervalSince1970: 1_700_000_000),
         clock: (@Sendable () -> Date)? = nil
     ) throws -> (ScratchStore, URL) {
@@ -431,10 +1528,27 @@ struct ScratchStoreTests {
         try ScratchStore(root: root).open().first { $0.id == id }
     }
 
-    private func meta(_ date: Date, window: Int, tab: Int) -> ScratchMeta {
+    func meta(_ date: Date, window: Int, tab: Int) -> ScratchMeta {
         ScratchMeta(createdAt: date, updatedAt: date, windowIndex: window, tabIndex: tab)
     }
 
+}
+
+private extension JSONEncoder {
+    static var scratch: JSONEncoder {
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .secondsSince1970
+        encoder.outputFormatting = [.sortedKeys]
+        return encoder
+    }
+}
+
+private extension JSONDecoder {
+    static var scratch: JSONDecoder {
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .secondsSince1970
+        return decoder
+    }
 }
 
 private func moveReplacing(source: URL, destination: URL) throws {
@@ -446,9 +1560,367 @@ private func moveReplacing(source: URL, destination: URL) throws {
     }
 }
 
+private struct RecoveryJournalProbe: Decodable {
+    let activeFinalSidecarCommitted: Bool
+    let finalSource: Data?
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        activeFinalSidecarCommitted = try container.decodeIfPresent(Bool.self, forKey: .activeFinalSidecarCommitted) ?? false
+        if let source = try container.decodeIfPresent(String.self, forKey: .finalSource) {
+            finalSource = Data(base64Encoded: source)
+        } else {
+            finalSource = nil
+        }
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case activeFinalSidecarCommitted
+        case finalSource
+    }
+}
+
+@Suite(.serialized)
+struct ScratchTransitionRootTests {
+    private func makeStore() throws -> (ScratchStore, URL) {
+        try ScratchStoreTests().makeStore()
+    }
+
+    private func meta(_ date: Date) -> ScratchMeta {
+        ScratchStoreTests().meta(date, window: 0, tab: 0)
+    }
+
+    @Test func ordinaryReaderPreservesIdentityThenAdmitsTheNextCheckpoint() throws {
+        let (initial, root) = try makeStore()
+        let id = UUID(), unrelated = UUID()
+        let original = ScratchMeta(createdAt: Date(timeIntervalSince1970: 10.25),
+            updatedAt: Date(timeIntervalSince1970: 11.75), windowIndex: 3, tabIndex: 2)
+        try initial.save(id: unrelated, text: "Other placement", meta: ScratchMeta(
+            createdAt: Date(timeIntervalSince1970: 8), updatedAt: Date(timeIntervalSince1970: 8),
+            windowIndex: 3, tabIndex: 3))
+        try initial.save(id: id, text: "e\u{65}\u{301} original A\n", meta: original)
+        let committed = try JSONDecoder.scratch.decode(ScratchMeta.self,
+            from: Data(contentsOf: root.appendingPathComponent("\(id.uuidString).json")))
+
+        // A new Store is the process boundary. This is an ordinary active
+        // document, not an incomplete Reopen or an archive identity witness.
+        let reader = ScratchStore(root: root)
+        let restored = try #require(reader.open().first { $0.id == id })
+        #expect(Data(restored.text.utf8) == Data("e\u{65}\u{301} original A\n".utf8))
+        #expect(restored.meta == committed)
+        #expect(!restored.reopening)
+        #expect(try reader.open().map(\.id) == [id, unrelated])
+        var newer = restored.meta
+        newer.updatedAt = Date(timeIntervalSince1970: 20)
+        let receipt = try reader.save(id: id, text: "edited B", meta: newer)
+        #expect(receipt.meta == newer)
+
+        let finalReader = ScratchStore(root: root)
+        let final = try #require(finalReader.open().first { $0.id == id })
+        #expect(final.text == "edited B")
+        #expect(final.meta == newer)
+        #expect(!final.reopening)
+        try finalReader.close(id: id, acceptedText: final.text, acceptedMeta: final.meta)
+        #expect(try finalReader.recentlyClosed().map(\.id) == [id])
+    }
+
+    @Test func exactAcceptedRetryResumesPreMarkerAndCompletedArchive() throws {
+        let id = UUID()
+        let (store, root) = try makeStore()
+        try store.save(id: id, text: "Exact accepted A\n", meta: meta(Date(timeIntervalSince1970: 91)))
+        let accepted = try #require(store.open().first)
+        let gated = TestFlag()
+        let pending = ScratchStore(root: root, now: Date.init)
+        pending.atomicWriteHook = { data, url in
+            if !gated.value { gated.value = true; throw CocoaError(.fileWriteUnknown) }
+            try data.write(to: url, options: .atomic)
+        }
+        #expect(throws: CocoaError(.fileWriteUnknown)) {
+            try pending.close(id: id, acceptedText: accepted.text, acceptedMeta: accepted.meta)
+        }
+        try store.recoverAcceptedArchive(id: id, acceptedText: accepted.text, acceptedMeta: accepted.meta)
+        let closed = root.appendingPathComponent("Closed/\(id.uuidString).json")
+        let first = try Data(contentsOf: closed)
+        #expect(first.isEmpty == false)
+        try store.recoverAcceptedArchive(id: id, acceptedText: accepted.text, acceptedMeta: accepted.meta)
+        #expect(try Data(contentsOf: closed) == first)
+        #expect(try String(contentsOf: root.appendingPathComponent("Closed/\(id.uuidString).md"), encoding: .utf8) == accepted.text)
+    }
+
+    @Test func pendingAcceptedArchiveRejectsAnEmptyReplacement() throws {
+        let id = UUID()
+        let (store, root) = try makeStore()
+        try store.save(id: id, text: "Accepted nonempty A\n", meta: meta(Date(timeIntervalSince1970: 92)))
+        let accepted = try #require(store.open().first)
+        try store.markArchivePending(id: id)
+        try Data().write(to: root.appendingPathComponent("\(id.uuidString).md"))
+        #expect(throws: ScratchStoreError.staleWrite) {
+            try store.close(id: id, acceptedText: accepted.text, acceptedMeta: accepted.meta)
+        }
+        try store.recoverAcceptedArchive(id: id, acceptedText: accepted.text, acceptedMeta: accepted.meta)
+        #expect(try store.recentlyClosed().map(\.title) == ["Accepted nonempty A"])
+    }
+
+    @Test func legacyJournalDefaultsAndGenuineHalfStagedMenuRetry() throws {
+        let id = UUID()
+        let (store, root) = try makeStore()
+        try store.save(id: id, text: "Legacy original\n", meta: meta(Date(timeIntervalSince1970: 93)))
+        try store.close(id: id)
+        _ = try store.reopen(id: id)
+        let journal = root.appendingPathComponent("Closed/\(id.uuidString).json.reopening")
+        var legacy = try #require(JSONSerialization.jsonObject(with: Data(contentsOf: journal)) as? [String: Any])
+        for field in ["originalSource", "finalSidecar", "finalSource", "activeFinalSidecarCommitted", "closedSidecarCleanupCommitted", "emptyCheckpoint", "failNextJournalWrite"] {
+            legacy.removeValue(forKey: field)
+        }
+        try JSONSerialization.data(withJSONObject: legacy).write(to: journal)
+        // The actual legacy setup stopped after its Active JSON commit.
+        try FileManager.default.removeItem(at: root.appendingPathComponent("\(id.uuidString).md"))
+        #expect(try ScratchStore(root: root).hasUnresolvedReopen(id: id))
+        let retry = try ScratchStore(root: root).reopen(id: id)
+        #expect(retry.text == "Legacy original\n")
+        try ScratchStore(root: root).finishReopen(id: id, text: retry.text, committedMeta: retry.meta)
+        #expect(try !store.hasUnresolvedReopen(id: id))
+    }
+
+    @Test func recoveryEpochAloneRejectsAnAdmittedWriterButNotAnotherID() async throws {
+        let id = UUID(), unrelated = UUID()
+        let (store, _) = try makeStore()
+        try store.save(id: id, text: "A", meta: meta(Date(timeIntervalSince1970: 94)))
+        try store.save(id: unrelated, text: "B", meta: meta(Date(timeIntervalSince1970: 94)))
+        let accepted = try #require(store.open().first { $0.id == id })
+        let reached = TestFlag(), release = TestFlag()
+        store.beforeSaveLock = {
+            reached.value = true
+            while !release.value { Thread.sleep(forTimeInterval: 0.001) }
+        }
+        let worker = Task<Error?, Never> {
+            do {
+                try store.save(id: id, text: "Admitted old A", meta: meta(Date(timeIntervalSince1970: 95))) { true }
+                return nil
+            } catch { return error }
+        }
+        while !reached.value { try await Task.sleep(nanoseconds: 1_000_000) }
+        try store.recoverAcceptedArchive(id: id, acceptedText: accepted.text, acceptedMeta: accepted.meta)
+        store.beforeSaveLock = nil
+        release.value = true
+        let failure = try #require(await worker.value)
+        #expect(throws: ScratchStoreError.staleWrite) { throw failure }
+        try store.save(id: unrelated, text: "Independent B", meta: meta(Date(timeIntervalSince1970: 96)))
+        #expect(try store.open().first { $0.id == unrelated }?.text == "Independent B")
+    }
+    @Test func aPredicateChangedAfterAdmissionStillRejectsItsWriter() async throws {
+        let (store, _) = try makeStore()
+        let id = UUID()
+        let accepted = meta(Date(timeIntervalSince1970: 94))
+        try store.save(id: id, text: "A", meta: accepted)
+        let reached = TestFlag(), release = TestFlag(), predicate = TestFlag()
+        predicate.value = true
+        store.beforeSaveLock = {
+            reached.value = true
+            while !release.value { Thread.sleep(forTimeInterval: 0.001) }
+            // This is the same admitted Store epoch; only the owner changed.
+            predicate.value = false
+        }
+        let worker = Task<Error?, Never> {
+            do { try store.save(id: id, text: "B", meta: accepted) { predicate.value }; return nil }
+            catch { return error }
+        }
+        while !reached.value { try await Task.sleep(nanoseconds: 1_000_000) }
+        release.value = true
+        let failure = try #require(await worker.value)
+        #expect(throws: ScratchStoreError.staleWrite) { throw failure }
+        #expect(try store.open().first?.text == "A")
+    }
+
+    @Test(arguments: ["beforeActiveMarkdown", "beforeFinalSidecar", "afterFinalSidecar", "afterMarkdownMove"])
+    func genuineLegacyCommitBoundariesPreserveTheirOriginal(boundary: String) throws {
+        do {
+            let id = UUID()
+            let (store, root) = try makeStore()
+            try store.save(id: id, text: "Legacy original\n", meta: meta(Date(timeIntervalSince1970: 93)))
+            try store.close(id: id)
+            let staged = try store.reopen(id: id)
+            let journal = root.appendingPathComponent("Closed/\(id.uuidString).json.reopening")
+            let active = root.appendingPathComponent("\(id.uuidString).md")
+            let closedMarkdown = root.appendingPathComponent("Closed/\(id.uuidString).md")
+            let closedSidecar = root.appendingPathComponent("Closed/\(id.uuidString).json")
+            if boundary == "beforeActiveMarkdown" { try FileManager.default.removeItem(at: active) }
+            var legacy = try #require(JSONSerialization.jsonObject(with: Data(contentsOf: journal)) as? [String: Any])
+            for field in ["originalSource", "finalSidecar", "finalSource", "activeFinalSidecarCommitted", "closedSidecarCleanupCommitted", "emptyCheckpoint", "failNextJournalWrite"] {
+                legacy.removeValue(forKey: field)
+            }
+            try JSONSerialization.data(withJSONObject: legacy).write(to: journal)
+            if boundary == "afterFinalSidecar" || boundary == "afterMarkdownMove" {
+                var final = staged.meta
+                final.reopeningToken = nil
+                try JSONEncoder.scratch.encode(final).write(to: closedSidecar)
+            }
+            if boundary == "afterMarkdownMove" {
+                try moveReplacing(source: closedMarkdown, destination: root.appendingPathComponent("\(id.uuidString).reopened"))
+            }
+            let relaunched = ScratchStore(root: root)
+            let retry = boundary == "beforeActiveMarkdown" ? try relaunched.reopen(id: id) :
+                (try relaunched.open().first.map { ($0.text, $0.meta) })!
+            #expect(retry.0 == "Legacy original\n")
+            try relaunched.finishReopen(id: id, text: retry.0, committedMeta: retry.1)
+            #expect(try relaunched.open().first?.reopening == false)
+            #expect(!FileManager.default.fileExists(atPath: journal.path))
+        }
+    }
+
+    @Test func genuineLegacyJournalCannotOwnSubstitutedOriginalBytes() throws {
+        for finalSidecar in [false, true] {
+            let id = UUID()
+            let (store, root) = try makeStore()
+            try store.save(id: id, text: "Legacy A\n", meta: meta(Date(timeIntervalSince1970: 93)))
+            try store.close(id: id)
+            let staged = try store.reopen(id: id)
+            let journal = root.appendingPathComponent("Closed/\(id.uuidString).json.reopening")
+            var legacy = try #require(JSONSerialization.jsonObject(with: Data(contentsOf: journal)) as? [String: Any])
+            for field in ["originalSource", "finalSidecar", "finalSource", "activeFinalSidecarCommitted", "closedSidecarCleanupCommitted", "emptyCheckpoint", "failNextJournalWrite"] {
+                legacy.removeValue(forKey: field)
+            }
+            try JSONSerialization.data(withJSONObject: legacy).write(to: journal)
+            if finalSidecar {
+                var final = staged.meta
+                final.reopeningToken = nil
+                try JSONEncoder.scratch.encode(final).write(to: root.appendingPathComponent("Closed/\(id.uuidString).json"))
+            }
+            let source = root.appendingPathComponent("Closed/\(id.uuidString).md")
+            try Data("Unowned substitution B".utf8).write(to: source)
+            #expect(throws: ScratchStoreError.staleWrite) { _ = try ScratchStore(root: root).reopen(id: id) }
+            #expect(try Data(contentsOf: source) == Data("Unowned substitution B".utf8))
+        }
+    }
+
+    @Test func completedEmptyReopenRetiresPairOnlyAfterItsFinalCommits() throws {
+        let id = UUID()
+        let (store, root) = try makeStore()
+        try store.save(id: id, text: "Original A\n", meta: meta(Date(timeIntervalSince1970: 110)))
+        try store.close(id: id)
+        let staged = try store.reopen(id: id)
+        try store.save(id: id, text: "", meta: staged.meta)
+        let interrupted = ScratchStore(root: root)
+        let blocked = TestFlag()
+        let committedFinal = TestFlag()
+        interrupted.atomicWriteHook = { data, url in
+            let isFinal = url == root.appendingPathComponent("\(id.uuidString).json") &&
+                (try? JSONDecoder.scratch.decode(ScratchMeta.self, from: data).reopeningToken) == .some(nil)
+            if isFinal && !blocked.value && !committedFinal.value {
+                committedFinal.value = true
+                try data.write(to: url, options: .atomic)
+                throw CocoaError(.fileWriteUnknown)
+            }
+            try data.write(to: url, options: .atomic)
+        }
+        var newer = try #require(interrupted.open().first?.meta)
+        newer.updatedAt = Date(timeIntervalSince1970: 111)
+        newer = try interrupted.save(id: id, text: "", meta: newer).meta
+        #expect(throws: CocoaError(.fileWriteUnknown)) {
+            try interrupted.finishReopen(id: id, text: "", committedMeta: newer)
+        }
+        #expect(committedFinal.value)
+        #expect(try ScratchStore(root: root).open().first?.text.isEmpty == true)
+        #expect(try ScratchStore(root: root).hasUnresolvedReopen(id: id))
+        blocked.value = true
+        let receipt = try interrupted.finishReopen(id: id, text: "", committedMeta: newer)
+        let retry = ScratchStore(root: root)
+        #expect(receipt.disposition == .retired)
+        #expect(try retry.open().isEmpty)
+        #expect(try retry.recentlyClosed().isEmpty)
+        #expect(try !retry.hasUnresolvedReopen(id: id))
+    }
+
+    @Test func survivingActiveReopenNeverOverwritesOriginalMetadataBeforeProof() throws {
+        let id = UUID()
+        let (store, root) = try makeStore()
+        let original = meta(Date(timeIntervalSince1970: 110))
+        try store.save(id: id, text: "Prefinish A\n", meta: original)
+        try store.close(id: id)
+        let staged = try store.reopen(id: id)
+        let originalSidecar = root.appendingPathComponent("Closed/\(id.uuidString).json")
+        let originalMetadata = try Data(contentsOf: originalSidecar)
+        var admitted = staged.meta
+        admitted.updatedAt = Date(timeIntervalSince1970: 115)
+        try JSONEncoder.scratch.encode(admitted).write(to: root.appendingPathComponent("\(id.uuidString).json"))
+        // This is an exact admitted Source with a successfully newer Active
+        // checkpoint. The Closed Sidecar is still the original identity.
+        try ScratchStore(root: root).save(id: id, text: staged.text, meta: admitted)
+        #expect(try Data(contentsOf: originalSidecar) == originalMetadata)
+        let retry = ScratchStore(root: root)
+        let receipt = try retry.finishReopen(id: id, text: staged.text, committedMeta: admitted)
+        #expect(receipt.disposition == .active)
+        #expect(try retry.open().first?.text == staged.text)
+        #expect(try !retry.hasUnresolvedReopen(id: id))
+    }
+
+    @Test(arguments: [false, true])
+    func redundantClosedSidecarLossAfterAnExactFinalPreservesCompletion(held: Bool) throws {
+        let id = UUID()
+        let (store, root) = try makeStore()
+        try store.save(id: id, text: "Committed final A\n", meta: meta(Date(timeIntervalSince1970: 110)))
+        try store.close(id: id)
+        var staged = try store.reopen(id: id)
+        staged.meta.updatedAt = Date(timeIntervalSince1970: 115)
+        staged.meta = try store.save(id: id, text: staged.text, meta: staged.meta).meta
+        #expect(FileManager.default.fileExists(atPath: root.appendingPathComponent("Closed/\(id.uuidString).md").path), "saved Reopen original before final")
+        #expect(!FileManager.default.fileExists(atPath: root.appendingPathComponent("\(id.uuidString).reopened").path), "no held copy before final")
+        let interrupted = ScratchStore(root: root, now: Date.init,
+            move: { source, destination in
+                try moveReplacing(source: source, destination: destination)
+            }, cleanup: { url in
+                try FileManager.default.removeItem(at: url)
+                if url == root.appendingPathComponent("Closed/\(id.uuidString).json") {
+                    throw CocoaError(.fileWriteUnknown)
+                }
+            })
+        #expect(throws: CocoaError(.fileWriteUnknown)) {
+            try interrupted.finishReopen(id: id, text: staged.text, committedMeta: staged.meta)
+        }
+        #expect(!FileManager.default.fileExists(atPath: root.appendingPathComponent("Closed/\(id.uuidString).json").path), "the original Sidecar must have been removed")
+        #expect(!FileManager.default.fileExists(atPath: root.appendingPathComponent("Closed/\(id.uuidString).md").path), "this original Sidecar-retirement boundary holds the original")
+        // The committed final is durable; only its redundant original Sidecar
+        // was retired. The optional held Source must be the exact original.
+        let retry = ScratchStore(root: root)
+        let reopen = try retry.reopen(id: id)
+        #expect(reopen.text == staged.text)
+        let receipt = try retry.finishReopen(id: id, text: staged.text, committedMeta: reopen.meta)
+        #expect(receipt.disposition == .active)
+        #expect(try retry.open().first?.text == staged.text)
+        #expect(try !retry.hasUnresolvedReopen(id: id))
+    }
+
+    @Test func interruptedNonemptySaveRetainsAnAuthenticatedEmptyCheckpoint() throws {
+        let id = UUID()
+        let (store, root) = try makeStore()
+        try store.save(id: id, text: "Original A", meta: meta(Date(timeIntervalSince1970: 10)))
+        try store.close(id: id)
+        let staged = try store.reopen(id: id)
+        try store.save(id: id, text: "", meta: staged.meta)
+        let interrupted = ScratchStore(root: root)
+        interrupted.atomicWriteHook = { data, url in
+            if url == root.appendingPathComponent("\(id.uuidString).md"),
+               data == Data("Uncommitted B".utf8) { throw CocoaError(.fileWriteUnknown) }
+            try data.write(to: url, options: .atomic)
+        }
+        var newer = staged.meta
+        newer.updatedAt = Date(timeIntervalSince1970: 100)
+        #expect(throws: CocoaError(.fileWriteUnknown)) {
+            try interrupted.save(id: id, text: "Uncommitted B", meta: newer)
+        }
+        let restored = try #require(ScratchStore(root: root).open().first)
+        #expect(restored.text.isEmpty && restored.reopening)
+        let relaunched = ScratchStore(root: root)
+        let retry = try relaunched.reopen(id: id)
+        #expect(retry.text.isEmpty)
+        try relaunched.finishReopen(id: id, text: retry.text, committedMeta: retry.meta)
+        #expect(try relaunched.open().isEmpty)
+    }
+}
+
 private final class TestFlag: @unchecked Sendable {
     private let lock = NSLock()
-    private var stored = true
+    private var stored = false
     var value: Bool {
         get { lock.lock(); defer { lock.unlock() }; return stored }
         set { lock.lock(); stored = newValue; lock.unlock() }

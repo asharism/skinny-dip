@@ -8,10 +8,16 @@ import SwiftUI
 @MainActor
 final class ScratchCloseRecovery: ObservableObject {
     weak var window: NSWindow?
+    let scratchID: UUID?
     @Published private(set) var copied = false
     @Published private(set) var copyFailed = false
 
-    init(window: NSWindow) {
+    init(window: NSWindow? = nil, scratchID: UUID? = nil) {
+        self.window = window
+        self.scratchID = scratchID
+    }
+
+    func bind(_ window: NSWindow) {
         self.window = window
     }
 
@@ -31,7 +37,7 @@ final class ScratchCloseRecovery: ObservableObject {
 
     /// An explicit, bounded attempt through the same actual close preparation.
     func retryClose() {
-        window?.closeDocumentWindow()
+        ScratchSession.shared.retryClose(self)
     }
 }
 
@@ -61,12 +67,6 @@ private struct ScratchCloseRecoveryBanner: NSViewRepresentable {
 
     func makeNSView(context: Context) -> ScratchCloseRecoveryNativeBanner {
         let view = ScratchCloseRecoveryNativeBanner(theme: theme)
-        view.copyAction = { [weak model, markdown] in
-            // Capture only the Source accessor, not self and its native window.
-            guard let model, model.window != nil else { return }
-            model.copyACopy(markdown: markdown())
-        }
-        view.retryAction = { [weak model] in model?.retryClose() }
         update(view)
         return view
     }
@@ -79,6 +79,13 @@ private struct ScratchCloseRecoveryBanner: NSViewRepresentable {
         view.theme = theme
         view.copyFailed = model.copyFailed
         view.copied = model.copied
+        // Models and the actual document window may both change while AppKit
+        // retains this native view. Rebind both existing actions on every update.
+        view.copyAction = { [weak model, markdown] in
+            guard let model, model.window != nil else { return }
+            model.copyACopy(markdown: markdown())
+        }
+        view.retryAction = { [weak model] in model?.retryClose() }
         view.isHidden = model.window !== window
     }
 }
