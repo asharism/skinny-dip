@@ -100,10 +100,10 @@ extension NativeEditorTextView {
         }
     }
 
-    /// AppKit takes the native primary for several nonempty ranges from the
-    /// first supplied range. Only a separately validated occurrence snapshot
-    /// may carry a distinct logical primary; request order and occurrenceAdded
-    /// are not identities. Other snapshots keep their historical primary.
+    /// AppKit exposes a canonical document-first native plural range order.
+    /// Only a separately validated occurrence snapshot may carry a distinct
+    /// logical primary; request order and occurrenceAdded are not identities.
+    /// Other snapshots keep their historical primary.
     /// multiExtras and drawBackground support nonempty spans and empty carets.
     struct MultiSelectionSnapshot {
         var selections: [(range: NSRange, isPrimary: Bool)]
@@ -151,10 +151,14 @@ extension NativeEditorTextView {
         let primary = merged.first(where: { $0.isPrimary }) ?? merged.last ?? (range: NSRange(location: 0, length: 0), isPrimary: true)
         if let proof {
             guard !skipPrimaryAffinity, !hasMarkedText(), !isWritingToolsActive,
-                  proof.source == string, proof.declaredPrimary.length > 0,
+                  proof.source.utf16.elementsEqual(string.utf16), proof.declaredPrimary.length > 0,
                   validateExactOccurrencePrimitiveMembership(snapshot),
                   snapshot.selections.filter(\.isPrimary).map(\.range) == [proof.declaredPrimary]
             else { return false }
+        } else {
+            // A complete native setter keeps physical document-first primary
+            // semantics unless an exact predecessor supplies identity proof.
+            occurrenceSelectionOwner = nil
         }
 
         let wasApplying = multiApplying
@@ -165,24 +169,27 @@ extension NativeEditorTextView {
             occurrenceApplying = wasOccurrenceApplying
             multiApplying = wasApplying
             multiRefreshCarets()
-            if !wasApplying {
+            if !wasApplying && !wasOccurrenceApplying {
                 editorCoordinator?.textViewDidChangeSelection(
                     Notification(name: NSTextView.didChangeSelectionNotification, object: self)
                 )
             }
         }
         if snapshot.usesNativeRanges && merged.allSatisfy({ $0.range.length > 0 }) {
+            let canonical = merged.sorted { $0.range.location < $1.range.location }
+            guard Set(merged.map(\.range)).count == merged.count else { return false }
             setSelectedRanges(
-                merged.sorted { $0.range.location < $1.range.location }.map { NSValue(range: $0.range) },
+                canonical.map { NSValue(range: $0.range) },
                 affinity: snapshot.affinity, stillSelecting: false
             )
             multiExtras = []
-            guard Set(selectedRanges.map(\.rangeValue)) == Set(merged.map(\.range)),
-                  selectedRanges.allSatisfy({ $0.rangeValue.length > 0 }),
-                  multiExtras.isEmpty, selectionAffinity == snapshot.affinity
+            guard selectedRanges.map(\.rangeValue) == canonical.map(\.range),
+                  selectionAffinity == snapshot.affinity
             else { return false }
-        } else if skipPrimaryAffinity || restoringOccurrencePrimary != nil,
-                  ordered.allSatisfy({ markedBacktickSkipsAffinity(for: $0.range) }) {
+        } else if skipPrimaryAffinity,
+                  // Existing ordinary closer skips keep their behavior. The
+                  // marked exception applies only to a Core-proved destination.
+                  (pendingMarkedBacktick == nil || markedBacktickSkipsAffinity(for: primary.range)) {
             setSelectedRange(primary.range)
             multiExtras = merged.filter { !$0.isPrimary }.map(\.range)
             guard selectedRange() == primary.range,
@@ -402,16 +409,28 @@ extension NativeEditorTextView {
             // composition commit ends the mark. Nothing here is a speculative
             // pre-unmark setter. Revalidate source and both live identities.
             unmarkText()
-            guard markedBacktickPreconditionIsCurrent(acceptedMarkedBacktick, unmarked: true),
-                  multiRestoreSelections(acceptedMarkedBacktick.snapshot),
-                  multiSelectionSnapshotsEqual(multiSelectionSnapshot, acceptedMarkedBacktick.snapshot),
-                  markedBacktickPreconditionIsCurrent(acceptedMarkedBacktick, unmarked: true)
+            // Marker-only movement must not impose the old affinity on its
+            // synthetic downstream destinations. Literal edits restore the
+            // captured primary/extras/affinity before their Source mutation.
+            guard markedBacktickPreconditionIsCurrent(acceptedMarkedBacktick),
+                  acceptedMarkedBacktick.markerOnly || multiRestoreSelections(acceptedMarkedBacktick.snapshot)
             else { return outcome }
+            if !acceptedMarkedBacktick.markerOnly {
+                guard multiSelectionSnapshotsEqual(multiSelectionSnapshot, acceptedMarkedBacktick.snapshot),
+                      markedBacktickPreconditionIsCurrent(acceptedMarkedBacktick, unmarked: true)
+                else { return outcome }
+            }
         }
         if markersOnly {
+            // Admission above proves this frame exists for a marker-only edit.
+            guard let acceptedMarkedBacktick else { return outcome }
             // Never replace an actual Core skip destination with the prior caret.
             outcome.destinationRestored = multiRestoreSelections(destination, skipPrimaryAffinity: true)
-                && multiSelectionSnapshotsEqual(multiSelectionSnapshot, destination)
+            guard multiSelections.map(\.range) == destination.selections.map(\.range),
+                  multiSelections.filter(\.isPrimary).map(\.range) == destination.selections.filter(\.isPrimary).map(\.range),
+                  markedBacktickPreconditionIsCurrent(acceptedMarkedBacktick, unmarked: true)
+            else { return outcome }
+            outcome.destinationRestored = true
             return outcome
         }
         guard let storage = textStorage else { return outcome }
@@ -449,8 +468,19 @@ extension NativeEditorTextView {
                 spans: inverse, undoTarget: redo ?? before, destination: destination
             )
         }
-        outcome.destinationRestored = multiRestoreSelections(destination)
-            && multiSelectionSnapshotsEqual(multiSelectionSnapshot, destination)
+        let primaryRange = destination.selections.first(where: \.isPrimary)?.range
+            ?? destination.selections.last?.range
+        let skippingMarkedAffinity = primaryRange.map {
+            acceptedMarkedBacktick?.markerDestinations.contains($0) == true
+        } ?? false
+        outcome.destinationRestored = multiRestoreSelections(
+            destination, skipPrimaryAffinity: skipPrimaryAffinity || skippingMarkedAffinity
+        ) && (skippingMarkedAffinity
+            ? multiSelectionSnapshot.usesNativeRanges == destination.usesNativeRanges
+                && multiSelections.elementsEqual(destination.selections, by: {
+                    $0.range == $1.range && $0.isPrimary == $1.isPrimary
+                })
+            : multiSelectionSnapshotsEqual(multiSelectionSnapshot, destination))
         return outcome
     }
 
@@ -462,6 +492,7 @@ extension NativeEditorTextView {
             ObjectIdentifier($0) == accepted.coordinator
         } == true
         guard string.utf16.elementsEqual(accepted.source.utf16),
+              textStorage?.string.utf16.elementsEqual(accepted.source.utf16) == true,
               storageIsCurrent, coordinatorIsCurrent
         else { return false }
         if unmarked {
@@ -770,7 +801,8 @@ extension NativeEditorTextView {
     /// IME and dictation: collapse to the primary selection first, then let
     /// AppKit own the marked text.
     override func setMarkedText(_ string: Any, selectedRange: NSRange, replacementRange: NSRange) {
-        if !hasMarkedText(), multiSelections.count > 1 { multiCollapse() }
+        if (!hasMarkedText() || markedKeyboardBacktickEvent != .owned || pendingMarkedBacktick == nil),
+           multiSelections.count > 1 { multiCollapse() }
         super.setMarkedText(string, selectedRange: selectedRange, replacementRange: replacementRange)
     }
 

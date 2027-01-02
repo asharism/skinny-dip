@@ -214,8 +214,13 @@ extension NativeEditorTextView {
         if skinnyDipUndoSplitSelectionIfPossible() { return }
         guard !occurrenceAdded.isEmpty else { return }
         if let step = currentOccurrenceSelectionStep(),
-           occurrenceSelectionStatesEqual(occurrenceSelectionState(), step.after),
-           performExactOccurrenceUndo(step, usingSelectAllHistory: occurrenceSelectionHistory.isEmpty) {
+           occurrenceSelectionStatesEqual(occurrenceSelectionState(), step.after) {
+            let replayed = performExactOccurrenceUndo(
+                step, usingSelectAllHistory: occurrenceSelectionHistory.isEmpty
+            )
+            // A matched predecessor that fails physical replay must not be
+            // mistaken for the established mismatched-prefix fallback.
+            guard replayed else { return }
             return
         }
         // No matched exact predecessor: retain b1's established fallback for
@@ -262,74 +267,90 @@ extension NativeEditorTextView {
     }
 
     /// Restore a fully verified command predecessor, independent of AppKit's
-    /// native primary order. No history is consumed before physical validation.
-    func performExactOccurrenceUndo(
+    /// native primary order. A failed physical replay consumes no history.
+    private func performExactOccurrenceUndo(
+        _ step: OccurrenceSelectionStep, usingSelectAllHistory: Bool
+    ) -> Bool {
+        let saved = occurrenceSelectionState()
+        let savedSelection = saved.selections
+        let savedOwner = occurrenceSelectionOwner
+        let savedHistory = occurrenceSelectionHistory
+        let savedSelectAllHistory = occurrenceSelectAllHistory
+        let savedSplitHistory = splitSelectionHistory
+        let wasApplying = occurrenceApplying
+        occurrenceApplying = true
+        defer {
+            occurrenceApplying = wasApplying
+            editorCoordinator?.textViewDidChangeSelection(
+                Notification(name: NSTextView.didChangeSelectionNotification, object: self)
+            )
+        }
+        if replayExactOccurrenceUndo(step, usingSelectAllHistory: usingSelectAllHistory) {
+            return true
+        }
+
+        // A matched predecessor is not a mismatched-prefix fallback. Restore
+        // every physical/session field, including Split's separately retained
+        // record. The nested restorer's coordinator callback is suppressed by
+        // occurrenceApplying, so this one scope cannot invalidate its history.
+        occurrenceSelectionOwner = nil
+        occurrenceTerm = saved.term
+        occurrenceWholeWord = saved.wholeWord
+        occurrenceAdded = saved.added
+        occurrenceSearchCursor = saved.searchCursor
+        _ = multiRestoreSelections(savedSelection)
+            && multiSelectionSnapshotsEqual(multiSelectionSnapshot, savedSelection)
+        if let savedOwner {
+            _ = restoreOccurrenceLogicalPrimary(
+                from: savedSelection, declaredPrimary: savedOwner.primary
+            )
+        }
+        occurrenceSelectionHistory = savedHistory
+        occurrenceSelectAllHistory = savedSelectAllHistory
+        splitSelectionHistory = savedSplitHistory
+        return false
+    }
+
+    private func replayExactOccurrenceUndo(
         _ step: OccurrenceSelectionStep, usingSelectAllHistory: Bool
     ) -> Bool {
         let before = step.before
         let snapshot = before.selections
         guard validateExactOccurrencePrimitiveMembership(snapshot)
         else { return false }
-        let wasApplying = occurrenceApplying
-        let checkpoint = occurrenceSelectionState()
-        let savedHistory = occurrenceSelectionHistory
-        let savedSelectAllHistory = occurrenceSelectAllHistory
-        let savedOwner = occurrenceSelectionOwner
-        let rollback = {
-            self.occurrenceTerm = checkpoint.term
-            self.occurrenceWholeWord = checkpoint.wholeWord
-            self.occurrenceAdded = checkpoint.added
-            self.occurrenceSearchCursor = checkpoint.searchCursor
-            self.occurrenceSelectionOwner = savedOwner
-            self.occurrenceSelectionHistory = savedHistory
-            self.occurrenceSelectAllHistory = savedSelectAllHistory
-            self.occurrenceApplying = wasApplying
-        }
-        occurrenceApplying = true
         let restored: Bool
+        occurrenceTerm = before.term
+        occurrenceWholeWord = before.wholeWord
+        occurrenceAdded = before.added
+        occurrenceSearchCursor = before.searchCursor
         if snapshot.usesNativeRanges {
-            // The ordinary caller proved that its actual state is step.after.
-            // Split may instead have just ended that session; install its saved
-            // primitives before replay instead of demanding nil == saved term.
-            guard let primary = snapshot.selections.first(where: \.isPrimary)?.range
-            else { rollback(); return false }
-            // Restore saved session primitives before physical replay, not a
-            // synthetic one-range lazy Select All predecessor.
-            occurrenceTerm = before.term
-            occurrenceWholeWord = before.wholeWord
-            occurrenceAdded = before.added
-            occurrenceSearchCursor = before.searchCursor
+            // Split may have just cleared this saved session. A nonempty
+            // flagged match and full physical/semantic readback establish its
+            // primary; argument order never supplies that identity.
+            guard let primary = snapshot.selections.first(where: \.isPrimary)?.range,
+                  primary.length > 0
+            else { return false }
             let proof = OccurrenceLogicalPrimaryProof(source: string, declaredPrimary: primary)
             restored = multiRestoreSelections(snapshot, restoringOccurrencePrimary: proof)
-                && selectedRanges.map(\.rangeValue) == snapshot.selections.map(\.range)
+                && multiSelectionSnapshotsEqual(multiSelectionSnapshot, snapshot)
         } else {
-            occurrenceTerm = before.term
-            occurrenceWholeWord = before.wholeWord
-            occurrenceAdded = before.added
-            occurrenceSearchCursor = before.searchCursor
             occurrenceSelectionOwner = nil
             restored = multiRestoreSelections(snapshot, skipPrimaryAffinity: false)
+                && multiSelectionSnapshotsEqual(multiSelectionSnapshot, snapshot)
         }
-        let success = restored
-            && occurrenceTerm == before.term
-            && occurrenceWholeWord == before.wholeWord
-            && occurrenceAdded == before.added
-            && occurrenceSearchCursor == before.searchCursor
-        guard success else {
-            rollback()
-            return false
-        }
+        guard restored,
+              occurrenceTerm == before.term,
+              occurrenceWholeWord == before.wholeWord,
+              occurrenceAdded == before.added,
+              occurrenceSearchCursor == before.searchCursor
+        else { return false }
         if usingSelectAllHistory {
             occurrenceSelectAllHistory = before.added.count > snapshot.selections.count
                 ? occurrenceSelectAllHistory : nil
         } else if !occurrenceSelectionHistory.isEmpty {
             occurrenceSelectionHistory.removeLast()
         }
-        occurrenceApplying = wasApplying
         if let last = before.added.last { scrollRangeToVisible(last) }
-        editorCoordinator?.textViewDidChangeSelection(
-            Notification(name: NSTextView.didChangeSelectionNotification, object: self)
-        )
         return true
     }
 
@@ -351,7 +372,15 @@ extension NativeEditorTextView {
             searchCursor: history.occurrenceSearchCursor
         )
         guard history.occurrenceTerm != nil else {
-            return multiRestoreSelections(history.before, skipPrimaryAffinity: false)
+            let restored = performExactOccurrenceUndo(
+                OccurrenceSelectionStep(before: state, after: occurrenceSelectionState()),
+                usingSelectAllHistory: false
+            )
+            if restored {
+                occurrenceSelectionHistory = savedHistory
+                occurrenceSelectAllHistory = history.occurrenceSelectAllHistory
+            }
+            return restored
         }
         let restored = performExactOccurrenceUndo(
             OccurrenceSelectionStep(
@@ -555,9 +584,11 @@ extension NativeEditorTextView {
     struct LogicalOccurrenceSnapshot {
         let snapshot: MultiSelectionSnapshot
         let source: String
+        let term: String
+        let wholeWord: Bool
     }
 
-    /// Only An exact predecessor saved for this session or the actual complete
+    /// Only an exact predecessor saved for this session or the actual complete
     /// custom-to-native restatement can supply semantic primary identity.
     private func logicalOccurrenceSnapshot(
         for requested: [NSRange], affinity: NSSelectionAffinity
@@ -583,12 +614,12 @@ extension NativeEditorTextView {
             return LogicalOccurrenceSnapshot(
                 snapshot: MultiSelectionSnapshot(
                     selections: current.selections, affinity: affinity, usesNativeRanges: true
-                ), source: string
+                ), source: string, term: occurrenceTerm!, wholeWord: occurrenceWholeWord
             )
         }
         // Only that fully validated current logical selection may promote a
-        // custom-to-native restatement. A later command's history never
-        // authorizes a different request, and request order is not identity.
+        // custom-to-native restatement. The one caller supplies canonical
+        // document order. A later command's history is never authorization.
         return nil
     }
 
@@ -611,11 +642,12 @@ extension NativeEditorTextView {
         multiApplying = wasMultiApplying
         let physical = selectedRanges.map(\.rangeValue)
         let target = restatement.snapshot.selections.map(\.range)
-        guard string == restatement.source,
-              occurrenceTerm != nil,
-              physical.count == target.count,
+            .sorted { $0.location < $1.location }
+        guard string.utf16.elementsEqual(restatement.source.utf16),
+              occurrenceTerm == restatement.term,
+              occurrenceWholeWord == restatement.wholeWord,
+              physical == target,
               physical.count == Set(physical).count,
-              Set(physical) == Set(target),
               multiExtras.isEmpty, selectionAffinity == affinity,
               installOccurrenceLogicalPrimary(
                 from: restatement.snapshot, sameSource: restatement.source
@@ -634,7 +666,7 @@ extension NativeEditorTextView {
         guard let owner = occurrenceSelectionOwner,
               ranges.count > 1, multiExtras.isEmpty,
               owner.term == occurrenceTerm, owner.wholeWord == occurrenceWholeWord,
-              owner.source == string, owner.affinity == selectionAffinity,
+              owner.source.utf16.elementsEqual(string.utf16), owner.affinity == selectionAffinity,
               ranges.count == owner.ranges.count, Set(ranges) == owner.ranges,
               owner.primary.length > 0, owner.ranges.contains(owner.primary)
         else { return nil }
@@ -648,7 +680,7 @@ extension NativeEditorTextView {
         let primary = snapshot.selections.filter(\.isPrimary).map(\.range)
         let actual = selectedRanges.map(\.rangeValue)
         guard let term = occurrenceTerm,
-              (sameSource == nil || sameSource == string),
+              (sameSource == nil || sameSource!.utf16.elementsEqual(string.utf16)),
               snapshot.selections.count > 1,
               snapshot.selections.allSatisfy({ $0.range.length > 0 }),
               primary.count == 1, primary[0].length > 0,
@@ -709,7 +741,8 @@ extension NativeEditorTextView {
 
         if let logical = logicalOccurrenceSnapshot(for: requested, affinity: affinity) {
             performOccurrenceNativeRestatement(
-                logical, requested: requested, affinity: affinity, stillSelecting: stillSelecting
+                logical, requested: requested.sorted { $0.location < $1.location },
+                affinity: affinity, stillSelecting: stillSelecting
             )
             splitSelectionDidMove()
             return
@@ -737,8 +770,17 @@ extension NativeEditorTextView {
                 multiExtras.isEmpty
         }
         if unchanged {
-            // An identical complete restatement neither replaces semantic
-            // identity nor forces an empty-caret collapse.
+            // Preserve the ordinary no-op setter's final commit and marking
+            // cleanup. Occurrence identity only suppresses session invalidation.
+            if !multiApplying { multiBreakTyping() }
+            let wasOccurrenceApplying = occurrenceApplying
+            occurrenceApplying = true
+            super.setSelectedRanges(
+                requested.map { NSValue(range: $0) },
+                affinity: affinity, stillSelecting: stillSelecting
+            )
+            occurrenceApplying = wasOccurrenceApplying
+            splitSelectionDidMove()
             return
         }
         if !occurrenceApplying {

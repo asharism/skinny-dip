@@ -964,6 +964,9 @@ struct OccurrenceEditorTests {
 
         let addCat12 = {
             harness.press("d", .command, keyCode: 2)
+            #expect(textView.occurrenceAdded == [cat0, cat12])
+            // Each Add predecessor retains the validated semantic cat8 even
+            // though the newly written native addition has physical cat0.
             #expect(textView.occurrenceSelectionHistory.last?.before.selections.selections.map {
                 [$0.range.location, $0.range.length, $0.isPrimary ? 1 : 0]
             } == [[0, 3, 0], [8, 3, 1]])
@@ -980,11 +983,11 @@ struct OccurrenceEditorTests {
         }
         addCat12()
 
-        // Exact Undo must restore primary8, not promote document-first cat0.
+        // Exact Undo restores semantic cat8; native primary remains cat0.
         harness.press("u", .command, keyCode: 32)
         assertNativePredecessor()
 
-        // The restored cursor, not native primary8, drives the next addition.
+        // The restored logical cursor, not native primary8, drives the next addition.
         addCat12()
         harness.press("u", .command, keyCode: 32)
         assertNativePredecessor()

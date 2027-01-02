@@ -595,7 +595,7 @@ struct BacktickEditorTests {
         textView.setSelectedRange(NSRange(location: 3, length: 0))
         harness.event {
             textView.setMarkedText(
-                "`", selectedRange: NSRange(location: 1, length: 0),
+                "`", selectedRange: NSRange(location: 0, length: 0),
                 replacementRange: NSRange(location: 3, length: 0)
             )
         }
@@ -605,12 +605,12 @@ struct BacktickEditorTests {
         let coreInput = coreState(textView)
         let edit = try #require(MarkdownEditing.typeBacktick(in: coreInput))
         let expected = edit.applied(to: coreInput)
-        #expect(coreInput.selections == [3..<3, 2..<2])
-        #expect(coreInput.primaryIndex == 0)
+        #expect(coreInput.selections == [2..<2, 4..<4])
+        #expect(coreInput.primaryIndex == 1)
         #expect(edit.spans.count == 2)
         #expect(edit.spans.allSatisfy { $0.range.isEmpty && $0.replacement.isEmpty })
         #expect(expected.text == "`a``b`")
-        #expect(expected.selections == [3..<3, 4..<4])
+        #expect(expected.selections == [3..<3, 5..<5])
         #expect(expected.primaryIndex == 1)
         let registrations = try #require(harness.undoRegistrationCount)
         let proposals = harness.coordinator.nativeLiteralDelegateCallCount
@@ -620,8 +620,8 @@ struct BacktickEditorTests {
         try type("`", harness)
 
         #expect(textView.string == expected.text)
-        #expect(textView.selectedRange() == NSRange(location: 4, length: 0))
-        #expect(textView.multiExtras == [NSRange(location: 3, length: 0)])
+        #expect(textView.selectedRange() == NSRange(location: 3, length: 0))
+        #expect(textView.multiExtras == [NSRange(location: 5, length: 0)])
         #expect(!textView.hasMarkedText())
         #expect(harness.undoRegistrationCount == registrations)
         #expect(harness.coordinator.nativeLiteralDelegateCallCount == proposals)
@@ -649,14 +649,14 @@ struct BacktickEditorTests {
         let edit = try #require(MarkdownEditing.typeBacktick(in: coreInput))
         let expected = edit.applied(to: coreInput)
         #expect(textView.string == "`one`` x")
-        #expect(coreInput.selections == [7..<8, 5..<5])
+        #expect(coreInput.selections == [5..<5, 7..<8])
         #expect(coreInput.primaryIndex == 0)
         #expect(edit.spans.count == 3)
-        #expect(edit.spans.contains { $0.range == 5..<5 && $0.replacement.isEmpty })
+        #expect(edit.spans.contains { $0.range == 6..<6 && $0.replacement.isEmpty })
         #expect(edit.spans.contains { $0.range == 7..<7 && $0.replacement == "`" })
         #expect(edit.spans.contains { $0.range == 8..<8 && $0.replacement == "`" })
         #expect(expected.text == "`one`` `x`")
-        #expect(expected.selections == [8..<9, 6..<6])
+        #expect(expected.selections == [6..<6, 8..<9])
         #expect(expected.primaryIndex == 0)
         let registrations = try #require(harness.undoRegistrationCount)
         let proposals = harness.coordinator.nativeLiteralDelegateCallCount

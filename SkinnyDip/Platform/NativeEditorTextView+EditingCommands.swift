@@ -132,16 +132,20 @@ extension NativeEditorTextView {
     }
 
     private func markedBacktickDestinations(_ edit: TextEdit) -> Set<NSRange> {
+        // A skip span carries its final destination relative to Core's
+        // document-ordered pre-edit spans. Earlier literal insertions shift
+        // that destination, but the marker itself contributes no delta.
         var delta = 0
-        let destinations = edit.spans.compactMap { span -> NSRange? in
-            defer { delta += span.replacement.utf16.count - span.range.count }
-            guard span.range.isEmpty && span.replacement.isEmpty else { return nil }
+        var destinations: Set<NSRange> = []
+        for span in edit.spans {
             let offset = span.range.lowerBound + delta
-            let matches = edit.selections.filter { $0.lowerBound >= offset }
-            guard matches.count == 1, let match = matches.first else { return nil }
-            return NSRange(location: match.lowerBound, length: match.count)
+            if span.range.isEmpty, span.replacement.isEmpty,
+               edit.selections.contains(where: { $0.isEmpty && $0.lowerBound == offset }) {
+                destinations.insert(NSRange(location: offset, length: 0))
+            }
+            delta += span.replacement.utf16.count - span.range.count
         }
-        return Set(destinations)
+        return destinations
     }
 
     private func backtickEdit(
