@@ -223,6 +223,8 @@ extension NativeEditorTextView {
     /// `redo` is the exact output of the edit registered by an inverse. Keeping
     /// it separate from the current caret makes an intervening closer skip a
     /// selection-only move, not an accidental rewrite of the recorded redo.
+    /// The result reports an actual text application, not merely delegate acceptance.
+    @discardableResult
     func multiApply(
         _ spans: [MultiSpan],
         after: [(range: NSRange, isPrimary: Bool)],
@@ -232,7 +234,7 @@ extension NativeEditorTextView {
         usesNativeRanges: Bool? = nil,
         redo: MultiSelectionSnapshot? = nil,
         afterSnapshot: MultiSelectionSnapshot? = nil
-    ) {
+    ) -> Bool {
         let before = multiSelectionSnapshot
         let destination = afterSnapshot ?? MultiSelectionSnapshot(
             selections: after, affinity: before.affinity, usesNativeRanges: usesNativeRanges ?? before.usesNativeRanges
@@ -241,7 +243,7 @@ extension NativeEditorTextView {
         // Do not call shouldChangeText/didChangeText or register an undo step.
         guard !spans.allSatisfy({ $0.range.length == 0 && $0.replacement.isEmpty }) else {
             multiRestoreSelections(destination, skipPrimaryAffinity: true)
-            return
+            return false
         }
         // AppKit adjusts the selection inside shouldChangeText/didChangeText;
         // those internal sets must not break the typing session.
@@ -288,7 +290,7 @@ extension NativeEditorTextView {
         if !coalesce { breakUndoCoalescing() }
         editorCoordinator?.multiSuppressAppKitUndo = false
         allowsUndo = allowedUndo
-        guard changed, allowedUndo, undoable else { return }
+        guard changed, allowedUndo, undoable else { return changed }
         // The inverse spans live in the NEW text: walk ascending, shifting by
         // each earlier span's length delta. Only spans that actually applied.
         var delta = 0
@@ -311,6 +313,7 @@ extension NativeEditorTextView {
                 afterSnapshot: undoTarget
             )
         }
+        return true
     }
 
     // MARK: Typing
@@ -366,15 +369,15 @@ extension NativeEditorTextView {
 
         if let session = multiTypingSession,
            session.currentSelections().elementsEqual(selections, by: { $0.range == $1.range && $0.isPrimary == $1.isPrimary }) {
-            multiApply(spans, after: after, undoable: false, coalesce: true)
+            guard multiApply(spans, after: after, undoable: false, coalesce: true) else { return true }
             for index in session.inserted.indices { session.inserted[index] += text }
             return true
         }
         multiBreakTyping()
         if selections.allSatisfy({ $0.range.length == 0 }) {
             let session = MultiTypingSession(start: selections)
+            guard multiApply(spans, after: after, undoable: false, coalesce: true) else { return true }
             session.inserted = Array(repeating: text, count: selections.count)
-            multiApply(spans, after: after, undoable: false, coalesce: true)
             undoManager?.registerUndo(withTarget: self) { [session] textView in
                 textView.multiBreakTyping()
                 let spans = session.inverseSpans()
@@ -389,7 +392,7 @@ extension NativeEditorTextView {
             }
             multiTypingSession = session
         } else {
-            multiApply(spans, after: after)
+            _ = multiApply(spans, after: after)
         }
         return true
     }

@@ -658,7 +658,7 @@ struct BacktickEditorTests {
 
         // The EOF pair accepts two ticks; the raw range's literal refuses one.
         // All decisions precede any mutation, and a veto owns the whole edit.
-        #expect(harness.coordinator.nativeLiteralDelegateCallCount == 3)
+        #expect(harness.coordinator.nativeLiteralDelegateCallCount == 1)
         #expect(textView.string == original)
         #expect(textView.textStorage?.string == original)
         #expect(textView.multiSelections.map { [$0.range.location, $0.range.length, $0.isPrimary ? 1 : 0] } == [
@@ -670,6 +670,150 @@ struct BacktickEditorTests {
         #expect(textView.selectionAffinity == .upstream)
         #expect(!textView.multiSelectionSnapshot.usesNativeRanges)
         #expect(harness.undoRegistrationCount == registrations)
+        #expect(textView.undoManager?.canUndo == false)
+        try await harness.waitForBinding { $0.text == original }
+        #expect(harness.model.text == original)
+    }
+
+    @Test func refusedFreshMultiCaretLiteralKeepsSnapshotAndCreatesNoTypingHistory() async throws {
+        let original = "a b"
+        let harness = makeHarness(text: original)
+        defer { harness.teardown() }
+        let textView = try harness.focus()
+        let primary = NSRange(location: 1, length: 0)
+        let extra = NSRange(location: 3, length: 0)
+        textView.setSelectedRange(primary, affinity: .upstream, stillSelecting: false)
+        textView.multiExtras = [extra]
+        harness.coordinator.acceptsNativeBacktickForTesting = false
+        let before = textView.multiSelectionSnapshot
+        let registrations = try #require(harness.undoRegistrationCount)
+        let canUndo = textView.undoManager?.canUndo
+        #expect(before.selections.map { [$0.range.location, $0.range.length, $0.isPrimary ? 1 : 0] } == [
+            [1, 0, 1], [3, 0, 0],
+        ])
+        #expect(before.affinity == .upstream)
+        #expect(!before.usesNativeRanges)
+        #expect(canUndo == false)
+        #expect(textView.multiTypingSession == nil)
+
+        try type("`", harness)
+
+        // Neither caret can start a pair: both literal decisions are refused.
+        #expect(harness.coordinator.nativeLiteralDelegateCallCount == 2)
+        #expect(textView.string == original)
+        #expect(textView.textStorage?.string == original)
+        #expect(textView.selectedRange() == primary)
+        #expect(textView.selectedRanges.map(\.rangeValue) == [primary])
+        #expect(textView.multiExtras == [extra])
+        #expect(textView.multiSelectionSnapshot.affinity == .upstream)
+        #expect(!textView.multiSelectionSnapshot.usesNativeRanges)
+        #expect(textView.multiSelections.map { [$0.range.location, $0.range.length, $0.isPrimary ? 1 : 0] } == [
+            [1, 0, 1], [3, 0, 0],
+        ])
+        #expect(harness.undoRegistrationCount == registrations)
+        #expect(textView.undoManager?.canUndo == canUndo)
+        #expect(textView.multiTypingSession == nil)
+        try await harness.waitForBinding { $0.text == original }
+        #expect(harness.model.text == original)
+
+        // Enabling the same delegate permits the exact same two literal edits.
+        // Fresh successful typing creates one coalesced session, not per-caret Undos.
+        harness.coordinator.acceptsNativeBacktickForTesting = true
+        try type("`", harness)
+        #expect(harness.coordinator.nativeLiteralDelegateCallCount == 4)
+        #expect(textView.string == "a` `b`")
+        #expect(carets(textView) == [2, 5])
+        #expect(textView.multiSelections.map(\.isPrimary) == [true, false])
+        #expect(textView.selectionAffinity == .upstream)
+        #expect(!textView.multiSelectionSnapshot.usesNativeRanges)
+        let acceptedRegistrations = try #require(harness.undoRegistrationCount)
+        #expect(acceptedRegistrations == registrations + 1)
+        #expect(textView.undoManager?.canUndo == true)
+        let session = try #require(textView.multiTypingSession)
+        #expect(session.inserted == ["`", "`"])
+
+        try type("`", harness)
+        #expect(textView.string == "a`` ``b``")
+        #expect(carets(textView) == [3, 7])
+        #expect(session.inserted == ["``", "``"])
+        #expect(harness.undoRegistrationCount == acceptedRegistrations)
+        textView.undoManager?.undo()
+        #expect(textView.string == original)
+        #expect(textView.selectedRange() == primary)
+        #expect(textView.multiExtras == [extra])
+        #expect(textView.multiSelections.map(\.isPrimary) == [true, false])
+        #expect(textView.selectionAffinity == .upstream)
+        #expect(!textView.multiSelectionSnapshot.usesNativeRanges)
+        #expect(textView.undoManager?.canUndo == false)
+        try await harness.waitForBinding { $0.text == original }
+        #expect(harness.model.text == original)
+    }
+
+    @Test func refusedMultiCaretLiteralPreservesActiveTypingSessionAndUndo() async throws {
+        let original = "a b"
+        let harness = makeHarness(text: original)
+        defer { harness.teardown() }
+        let textView = try harness.focus()
+        textView.setSelectedRange(NSRange(location: 1, length: 0), affinity: .upstream, stillSelecting: false)
+        textView.multiExtras = [NSRange(location: 3, length: 0)]
+        let registrations = try #require(harness.undoRegistrationCount)
+
+        // Start a literal multi-caret session directly, then veto a literal key
+        // on that identical session. No session content or history may change.
+        harness.event { textView.insertText("`", replacementRange: NSRange(location: 1, length: 0)) }
+        let accepted = "a` `b`"
+        #expect(textView.string == accepted)
+        let session = try #require(textView.multiTypingSession)
+        #expect(session.inserted == ["`", "`"])
+        let acceptedRegistrations = try #require(harness.undoRegistrationCount)
+        #expect(acceptedRegistrations == registrations + 1)
+        #expect(textView.undoManager?.canUndo == true)
+        harness.coordinator.acceptsNativeBacktickForTesting = false
+        let before = textView.multiSelectionSnapshot
+        let selectedRanges = textView.selectedRanges
+        #expect(before.selections.map { [$0.range.location, $0.range.length, $0.isPrimary ? 1 : 0] } == [
+            [2, 0, 1], [5, 0, 0],
+        ])
+        #expect(before.affinity == .upstream)
+        #expect(!before.usesNativeRanges)
+
+        try type("`", harness)
+
+        #expect(harness.coordinator.nativeLiteralDelegateCallCount == 4)
+        #expect(textView.string == accepted)
+        #expect(textView.textStorage?.string == accepted)
+        #expect(textView.selectedRanges == selectedRanges)
+        #expect(textView.multiSelections.map { [$0.range.location, $0.range.length, $0.isPrimary ? 1 : 0] } == [
+            [2, 0, 1], [5, 0, 0],
+        ])
+        #expect(textView.multiSelectionSnapshot.selections.map(\.range) == before.selections.map(\.range))
+        #expect(textView.multiSelectionSnapshot.selections.map(\.isPrimary) == before.selections.map(\.isPrimary))
+        #expect(textView.multiSelectionSnapshot.affinity == before.affinity)
+        #expect(textView.multiSelectionSnapshot.usesNativeRanges == before.usesNativeRanges)
+        #expect(textView.selectionAffinity == .upstream)
+        #expect(textView.multiTypingSession === session)
+        #expect(session.inserted == ["`", "`"])
+        #expect(harness.undoRegistrationCount == acceptedRegistrations)
+        #expect(textView.undoManager?.canUndo == true)
+        try await harness.waitForBinding { $0.text == accepted }
+        #expect(harness.model.text == accepted)
+
+        // The veto must not leak into the previously accepted session.
+        harness.coordinator.acceptsNativeBacktickForTesting = true
+        try type("`", harness)
+        #expect(textView.string == "a`` ``b``")
+        #expect(carets(textView) == [3, 7])
+        #expect(textView.multiSelections.map(\.isPrimary) == [true, false])
+        #expect(session.inserted == ["``", "``"])
+        #expect(harness.undoRegistrationCount == acceptedRegistrations)
+        #expect(textView.undoManager?.canUndo == true)
+        textView.undoManager?.undo()
+        #expect(textView.string == original)
+        #expect(textView.selectedRange() == NSRange(location: 1, length: 0))
+        #expect(textView.multiExtras == [NSRange(location: 3, length: 0)])
+        #expect(textView.multiSelections.map(\.isPrimary) == [true, false])
+        #expect(textView.selectionAffinity == .upstream)
+        #expect(!textView.multiSelectionSnapshot.usesNativeRanges)
         #expect(textView.undoManager?.canUndo == false)
         try await harness.waitForBinding { $0.text == original }
         #expect(harness.model.text == original)
