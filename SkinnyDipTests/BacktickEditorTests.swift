@@ -108,9 +108,19 @@ struct BacktickEditorTests {
         #expect(textView.undoManager?.canUndo == true)
         #expect(textView.selectedRange() == NSRange(location: 1, length: 0))
         textView.undoManager?.undo()
-        #expect(textView.undoManager?.canUndo == false)
+        // Deletion and insertion have distinct undo registrations. The first
+        // Undo restores the pair while leaving the original insertion undoable.
+        #expect(textView.undoManager?.canUndo == true)
         #expect(textView.string == " ``")
         #expect(textView.selectedRange() == NSRange(location: 2, length: 0))
+        #expect(textView.selectionAffinity == affinity)
+        #expect(textView.selectedRanges.map(\.rangeValue) == [NSRange(location: 2, length: 0)])
+        textView.undoManager?.undo()
+        #expect(textView.undoManager?.canUndo == false)
+        #expect(textView.string == " ")
+        #expect(textView.selectedRange() == NSRange(location: 1, length: 0))
+        #expect(textView.selectionAffinity == affinity)
+        #expect(textView.selectedRanges.map(\.rangeValue) == [NSRange(location: 1, length: 0)])
     }
 
     @Test func codeBlockBoundariesStayLiteralThroughNativeInputAndUndo() async throws {

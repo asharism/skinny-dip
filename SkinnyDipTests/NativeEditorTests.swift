@@ -356,6 +356,21 @@ struct NativeEditorTests {
         #expect(textView.occurrenceRestartSeed == nil)
         #expect(textView.undoManager?.canUndo == true)
         #expect(harness.undoRegistrationCount == retainedDogUndoCount)
+        // Undoing the last cat must retain the disjoint non-occurrence dog.
+        // It is still AppKit's first primary; the logical cursor is cat12.
+        harness.press("u", .command, keyCode: 32)
+        #expect(textView.string == "dog cat cat cat cat")
+        #expect(textView.occurrenceAdded == [
+            NSRange(location: 4, length: 3), NSRange(location: 8, length: 3),
+            NSRange(location: 12, length: 3),
+        ])
+        #expect(textView.occurrenceAdded.last == NSRange(location: 12, length: 3))
+        #expect(textView.selectedRanges.map(\.rangeValue) == [
+            NSRange(location: 0, length: 3), NSRange(location: 4, length: 3),
+            NSRange(location: 8, length: 3), NSRange(location: 12, length: 3),
+        ])
+        #expect(textView.selectedRange() == NSRange(location: 0, length: 3))
+        #expect(harness.undoRegistrationCount == retainedDogUndoCount)
     }
 
     @Test func occurrenceRestartRejectsAnExternalSelectionAndUnvalidatedTerm() throws {

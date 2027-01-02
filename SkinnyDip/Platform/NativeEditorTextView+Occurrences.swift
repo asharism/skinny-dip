@@ -146,8 +146,37 @@ extension NativeEditorTextView {
             occurrenceTerm = nil
             setSelectedRange(NSRange(location: removed.location, length: 0))
         } else if multiExtras.isEmpty {
-            let remaining = selectedRanges.map(\.rangeValue).filter { $0 != removed }
-            setSelectedRanges(remaining.map { NSValue(range: $0) }, affinity: .downstream, stillSelecting: false)
+            let before = selectedRanges.map(\.rangeValue)
+            // If AppKit merged the removed match with another occurrence, an
+            // exact-range filter would leave the joined selection untouched.
+            // Rebuild only that affected range from surviving logical matches;
+            // every unrelated native range is retained and generic merging,
+            // snapshots and usesNativeRanges remain the existing owners.
+            if let merged = before.first(where: {
+                $0 != removed && $0.location <= removed.location &&
+                    NSMaxRange($0) >= NSMaxRange(removed)
+            }) {
+                let restored = occurrenceAdded.filter {
+                    $0.location >= merged.location && NSMaxRange($0) <= NSMaxRange(merged)
+                }
+                if !restored.isEmpty {
+                    let unrelated = before.filter { $0 != merged }.map { ($0, false) }
+                    let logical = restored.map { ($0, $0 == occurrenceAdded.last) }
+                    multiSetSelections(unrelated + logical)
+                } else {
+                    // Exact removal is the established non-merged path (also
+                    // handles a removed final match within an unrelated range).
+                    setSelectedRanges(
+                        before.filter { $0 != removed }.map { NSValue(range: $0) },
+                        affinity: .downstream, stillSelecting: false
+                    )
+                }
+            } else {
+                setSelectedRanges(
+                    before.filter { $0 != removed }.map { NSValue(range: $0) },
+                    affinity: .downstream, stillSelecting: false
+                )
+            }
             if let primary = occurrenceAdded.last { scrollRangeToVisible(primary) }
         } else {
             // An exact Split restore can hold a historical primary plus other

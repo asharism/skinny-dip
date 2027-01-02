@@ -209,7 +209,7 @@ struct OccurrenceEditorTests {
     }
 
     @Test func mergedRangesDoNotAddTheSameLogicalOccurrenceAgain() throws {
-        let harness = NativeEditorHarness(text: "catcat")
+        let harness = NativeEditorHarness(text: "catcat", debugManagedInputHistory: true)
         defer { harness.teardown() }
         let textView = try harness.focus()
         textView.setSelectedRange(NSRange(location: 0, length: 3))
@@ -225,6 +225,27 @@ struct OccurrenceEditorTests {
         ])
         #expect(textView.selectedRanges.map(\.rangeValue) == [NSRange(location: 0, length: 6)])
         #expect(textView.string == "catcat")
+        #expect(textView.undoManager?.canUndo == false)
+        let selectionRegistrationCount = try #require(harness.undoRegistrationCount)
+        #expect(selectionRegistrationCount == 0)
+        harness.press("u", .command, keyCode: 32)
+        #expect(textView.string == "catcat")
+        #expect(textView.occurrenceAdded == [NSRange(location: 0, length: 3)])
+        #expect(textView.occurrenceAdded.last == NSRange(location: 0, length: 3))
+        #expect(textView.selectedRanges.map(\.rangeValue) == [NSRange(location: 0, length: 3)])
+        #expect(textView.occurrenceTerm == "cat")
+        #expect(textView.occurrenceRestartSeed == nil)
+        #expect(harness.undoRegistrationCount == selectionRegistrationCount)
+        #expect(textView.undoManager?.canUndo == false)
+        // Once the logical history is empty, retain its established caret and
+        // ended-session semantics, not a native range that no longer exists.
+        harness.press("u", .command, keyCode: 32)
+        #expect(textView.string == "catcat")
+        #expect(textView.occurrenceAdded.isEmpty)
+        #expect(textView.occurrenceTerm == nil)
+        #expect(textView.occurrenceRestartSeed == nil)
+        #expect(textView.selectedRanges.map(\.rangeValue) == [NSRange(location: 0, length: 0)])
+        #expect(harness.undoRegistrationCount == selectionRegistrationCount)
         #expect(textView.undoManager?.canUndo == false)
     }
 
@@ -243,7 +264,7 @@ struct OccurrenceEditorTests {
         #expect(textView.undoManager?.canUndo == true)
         let replacementUndoCount = try #require(harness.undoRegistrationCount)
         // The actual native primary is dog, not a retained cat. Select All
-        // starts that different session and must consume the pending cat seed.
+        // starts that different dog session and consumes the pending cat seed.
         textView.skinnyDipSelectAllOccurrences(nil)
         #expect(textView.occurrenceRestartSeed == nil)
         #expect(textView.occurrenceTerm == "dog")
@@ -321,6 +342,9 @@ struct OccurrenceEditorTests {
         ])
         #expect(textView.string == "cat one cat")
         #expect(harness.undoRegistrationCount == restatementUndoCount)
+        // The entire scenario is selection/session work: no Source or
+        // attributed-string edit, hence no earlier hidden registration either.
+        #expect(textView.undoManager?.canUndo == false)
     }
 
     @Test func singleSetterRangeChangeInvalidatesEvenWithAnUnchangedPrimaryAPIValue() throws {
