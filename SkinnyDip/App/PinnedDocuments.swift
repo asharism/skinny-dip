@@ -82,6 +82,8 @@ final class PinnedDocuments: ObservableObject {
     /// at the left of its strip; an unpinned one to just after them.
     func toggle(_ window: NSWindow) {
         guard let url = fileURL(of: window) else { return }
+        // A repeated Pin Tab command cannot dismiss or bypass its error sheet.
+        guard window.attachedSheet == nil else { return }
         if store.isPinned(url) {
             store.unpin(url)
         } else {

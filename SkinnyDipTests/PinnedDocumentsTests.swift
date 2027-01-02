@@ -13,7 +13,7 @@ extension ScratchSessionIsolation {
 @Suite(.serialized)
 struct PinnedDocumentsTests {
     @Test func closingAPinnedTabUnpinsIt() async throws {
-        try await withPinnedFile { document, window, url, store in
+        try await withPinnedFile { document, window, url, store, _ in
             #expect(PinnedDocuments.shared.isPinned(window))
             ScratchSession.shared.isTerminating = false
             document.close()
@@ -23,7 +23,7 @@ struct PinnedDocumentsTests {
     }
 
     @Test func quittingKeepsThePin() async throws {
-        try await withPinnedFile { document, _, url, store in
+        try await withPinnedFile { document, _, url, store, _ in
             ScratchSession.shared.isTerminating = true
             defer { ScratchSession.shared.isTerminating = false }
             document.close()
@@ -203,18 +203,225 @@ struct PinnedDocumentsTests {
         #expect(PinnedDocuments.pinFailure(unknownCocoa).localizedDescription == "Couldn’t Pin Tab")
     }
 
+    @Test func frontPinFailureShowsAndDismissesAlertBeforeSameCommandRetry() async throws {
+        try await exerciseProductionPinFailure(background: false)
+    }
+
+    @Test func backgroundPinFailureShowsAndDismissesAlertBeforeSameCommandRetry() async throws {
+        try await exerciseProductionPinFailure(background: true)
+    }
+
     // MARK: Helpers
 
+    /// Invokes the production File or context-menu action, not a substituted alert.
+    /// Announcement observations prove emission, not audible VoiceOver output.
+    private func exerciseProductionPinFailure(background: Bool) async throws {
+        let cause: Error = background
+            ? NSError(domain: "PinStoreTests", code: 41)
+            : CocoaError(.fileWriteNoPermission)
+        let bookmarks = ThrowingPinBookmarks()
+        let announcements = UnsafeMutablePointer<[String]>.allocate(capacity: 1)
+        announcements.initialize(to: [])
+        defer {
+            announcements.deinitialize(count: 1)
+            announcements.deallocate()
+        }
+        let notificationName = NSAccessibility.Notification.announcementRequested.rawValue as CFString
+        var accessibilityObserver: AXObserver?
+        #expect(AXObserverCreateWithInfoCallback(ProcessInfo.processInfo.processIdentifier, { _, _, _, info, refcon in
+            guard let refcon,
+                  let text = (info as NSDictionary)[NSAccessibility.NotificationUserInfoKey.announcement.rawValue] as? String else { return }
+            pinAnnouncementLock.withLock {
+                refcon.assumingMemoryBound(to: [String].self).pointee.append(text)
+            }
+        }, &accessibilityObserver) == .success, "AXObserver could not observe Pin Tab's real accessibility emission")
+        let accessibilityObserver = try #require(accessibilityObserver)
+        let application = AXUIElementCreateApplication(ProcessInfo.processInfo.processIdentifier)
+        let source = AXObserverGetRunLoopSource(accessibilityObserver)
+        defer {
+            CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes)
+            AXObserverRemoveNotification(accessibilityObserver, application, notificationName)
+        }
+        #expect(AXObserverAddNotification(accessibilityObserver, application, notificationName, announcements) == .success,
+                "AXObserver could not register the application's announcement notification")
+        CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
+        func emittedAnnouncements() -> [String] {
+            pinAnnouncementLock.withLock { announcements.pointee }
+        }
+        try await withPinnedFile(bookmarks: bookmarks) { _, hostWindow, pinnedURL, store, defaults in
+            let url = try Self.makeFile(background ? "background" : "front")
+            defer { try? FileManager.default.removeItem(at: url) }
+            let document = try await Self.open(url, in: hostWindow, at: background ? 0 : nil)
+            defer { document.close() }
+            let window = try #require(document.windowControllers.first?.window)
+            do {
+                let group = try #require(window.tabGroup)
+                #expect(group === hostWindow.tabGroup)
+                let selected = background ? hostWindow : window
+                group.selectedWindow = selected
+                selected.makeKeyAndOrderFront(nil)
+                #expect(await Self.until { DocumentTabs.frontDocumentTab() === selected })
+                var focusedEditor: NativeEditorTextView?
+                #expect(await Self.until {
+                    focusedEditor = firstHostedView(in: selected)
+                    return focusedEditor != nil
+                })
+                let editor = try #require(focusedEditor)
+                #expect(selected.makeFirstResponder(editor))
+                let focusBefore = selected.firstResponder
+                #expect(focusBefore === editor)
+                PinnedDocuments.shared.scheduleFrontRefresh()
+                #expect(await Self.until { PinnedDocuments.shared.front.isPinned == background })
+                let model = try #require(WindowTabModel.attached(to: hostWindow))
+                let pinsBefore = store.urls
+                let orderBefore = group.windows.map(ObjectIdentifier.init)
+                let urlBefore = document.fileURL
+                #expect(group.selectedWindow === selected)
+                #expect(pinsBefore == [pinnedURL])
+                if background { #expect(orderBefore.first == ObjectIdentifier(window)) }
+                let expectedMessage = background
+                    ? "Couldn’t Pin Tab"
+                    : (cause as NSError).localizedDescription
+                let retryGuidance = "Choose Pin Tab again to retry."
+
+                // File's ShellCommands action calls toggleFront; TabStrip's menu
+                // invokes this shared handler with the shell-attached model.
+                // Menu-item wiring itself is outside this handler-level test.
+                func invokePinTab() {
+                    if background {
+                        model.togglePin(ObjectIdentifier(window))
+                    } else {
+                        PinnedDocuments.shared.toggleFront()
+                    }
+                }
+                func expectUnchangedSelectionAndOrder() {
+                    #expect(store.urls == pinsBefore)
+                    #expect(group.windows.map(ObjectIdentifier.init) == orderBefore)
+                    #expect(group.selectedWindow === selected)
+                    #expect(document.fileURL == urlBefore)
+                }
+
+                bookmarks.error = cause
+                invokePinTab()
+
+                #expect(await Self.until {
+                    guard let sheet = window.attachedSheet else { return false }
+                    return sheet.isVisible && sheet.sheetParent === window
+                }, "the production Pin Tab error sheet did not become visible on its target")
+                let sheet = try #require(window.attachedSheet)
+                #expect(sheet is NSPanel)
+                #expect(sheet.sheetParent === window)
+                #expect(sheet.isVisible)
+                #expect(window.sheets == [sheet])
+                if background { #expect(hostWindow.attachedSheet == nil) }
+                let text = Self.textLabels(in: sheet)
+                #expect(text.contains(expectedMessage))
+                #expect(text.contains(retryGuidance))
+                if !background {
+                    #expect(expectedMessage.contains("permission"))
+                    #expect(expectedMessage != "Couldn’t Pin Tab")
+                    #expect(expectedMessage == CocoaError(.fileWriteNoPermission).localizedDescription)
+                }
+                expectUnchangedSelectionAndOrder()
+                let attempts = bookmarks.requests.count
+
+                // AppKit queues noncritical sheets; it cannot be allowed to repeat
+                // the bookmark attempt or queue a second alert behind the first.
+                if !background { #expect(DocumentTabs.frontDocumentTab() === window) }
+                invokePinTab()
+                #expect(bookmarks.requests.count == attempts)
+                #expect(window.attachedSheet === sheet)
+                #expect(window.sheets == [sheet])
+                expectUnchangedSelectionAndOrder()
+                #expect(await Self.until { !emittedAnnouncements().isEmpty })
+                #expect(emittedAnnouncements() == ["\(expectedMessage) \(retryGuidance)"])
+                let dismissButton: NSButton = try #require(firstHostedView(in: sheet))
+                #expect(dismissButton.isEnabled)
+
+                // Use the real implicit OK control; NSAlert.buttons excludes it.
+                dismissButton.performClick(nil)
+                #expect(await Self.until {
+                    window.attachedSheet == nil && !sheet.isVisible && sheet.sheetParent == nil
+                }, "Pin Tab's real alert control did not finish dismissing its sheet")
+                #expect(window.sheets.isEmpty)
+                #expect(await Self.until { NSApp.keyWindow === selected && selected.firstResponder === focusBefore })
+                expectUnchangedSelectionAndOrder()
+
+                // Only the injected bookmark failure changes. The same production
+                // command performs the persisted retry after the sheet is entirely gone.
+                bookmarks.error = nil
+                invokePinTab()
+                #expect(bookmarks.requests.count == attempts + 1)
+                #expect(store.urls == pinsBefore + [url])
+                #expect(store.isPinned(url))
+                // A new store reads the isolated persisted defaults, not the live array.
+                #expect(try PinStore(defaults: defaults, bookmarks: bookmarks).resolveAll() == pinsBefore + [url])
+                #expect(window.attachedSheet == nil)
+                let targetID = ObjectIdentifier(window)
+                let expectedOrder = [ObjectIdentifier(hostWindow), targetID] + orderBefore.filter {
+                    $0 != ObjectIdentifier(hostWindow) && $0 != targetID
+                }
+                #expect(group.windows.map(ObjectIdentifier.init) == expectedOrder)
+                #expect(group.selectedWindow === window)
+                #expect(emittedAnnouncements().count == 1)
+            } catch {
+                await Self.cleanUpPinErrorSheet(on: window)
+                throw error
+            }
+            await Self.cleanUpPinErrorSheet(on: window)
+        }
+    }
+
+    /// Failure-path cleanup also uses the real control and waits for the sheet
+    /// lifecycle; endSheet is the bounded final fallback for failed dismissal.
+    private static func cleanUpPinErrorSheet(on window: NSWindow) async {
+        guard let sheet = window.attachedSheet else { return }
+        if let button: NSButton = firstHostedView(in: sheet) {
+            button.performClick(nil)
+        } else {
+            Issue.record("Pin Tab's sheet had no OK control during cleanup")
+            window.endSheet(sheet, returnCode: .abort)
+        }
+        if await until({ window.attachedSheet == nil && !sheet.isVisible }) { return }
+        if let remaining = window.attachedSheet {
+            window.endSheet(remaining, returnCode: .abort)
+        }
+        #expect(await until({ window.attachedSheet == nil && !sheet.isVisible }), "Pin Tab's cleanup left an alert attached")
+    }
+
+    private static func textLabels(in window: NSWindow) -> [String] {
+        func find(_ view: NSView) -> [String] {
+            let own = (view as? NSTextField).map { [$0.stringValue] } ?? []
+            return own + view.subviews.flatMap(find)
+        }
+        return window.contentView.map(find)?.filter { !$0.isEmpty } ?? []
+    }
+
+    /// All UI waits are bounded and return a failure instead of passing on timeout.
+    private static func until(_ condition: @escaping () -> Bool, attempts: Int = 500) async -> Bool {
+        for _ in 0..<max(1, attempts) {
+            if condition() { return true }
+            await Task.yield()
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        return condition()
+    }
+
     private func withPinnedFile(
-        _ body: @MainActor (NSDocument, NSWindow, URL, PinStore) async throws -> Void
+        bookmarks: PinBookmarking = PlainBookmarks(),
+        _ body: @MainActor (NSDocument, NSWindow, URL, PinStore, UserDefaults) async throws -> Void
     ) async throws {
-        let store = Self.isolatedStore()
+        let suiteName = "PinnedDocumentsTests-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let store = PinStore(defaults: defaults, bookmarks: bookmarks)
         let previous = PinnedDocuments.shared.store
         PinnedDocuments.shared.store = store
         defer { PinnedDocuments.shared.store = previous }
         let url = try Self.makeFile("pinned\n")
         defer { try? FileManager.default.removeItem(at: url) }
         let document = try await Self.open(url)
+        defer { if !document.windowControllers.isEmpty { document.close() } }
         let window = try #require(document.windowControllers.first?.window)
         // The shell's close observer is what unpins; wait until it is attached.
         for _ in 0..<100 where WindowTabModel.attached(to: window) == nil {
@@ -223,12 +430,23 @@ struct PinnedDocumentsTests {
         #expect(WindowTabModel.attached(to: window) != nil)
         PinnedDocuments.shared.toggle(window)
         #expect(store.isPinned(url))
-        try await body(document, window, url, store)
-        if !document.windowControllers.isEmpty { document.close() }
+        try await body(document, window, url, store, defaults)
     }
 
     private static func isolatedStore() -> PinStore {
         PinStore(defaults: UserDefaults(suiteName: "PinnedDocumentsTests-\(UUID().uuidString)")!, bookmarks: PlainBookmarks())
+    }
+
+    private static func open(_ url: URL, in host: NSWindow, at index: Int?) async throws -> NSDocument {
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<NSDocument, Error>) in
+            DocumentTabs.open([url], in: host, at: index) {
+                if let document = NSDocumentController.shared.document(for: url) {
+                    continuation.resume(returning: document)
+                } else {
+                    continuation.resume(throwing: CocoaError(.fileReadUnknown))
+                }
+            }
+        }
     }
 
     private static func makeFile(_ text: String) throws -> URL {
@@ -251,10 +469,14 @@ struct PinnedDocumentsTests {
 }
 }
 
+private let pinAnnouncementLock = NSLock()
+
 private final class ThrowingPinBookmarks: PinBookmarking {
     var error: Error?
+    private(set) var requests: [URL] = []
 
     func bookmark(for url: URL) throws -> Data {
+        requests.append(url)
         if let error { throw error }
         return Data(url.path.utf8)
     }
