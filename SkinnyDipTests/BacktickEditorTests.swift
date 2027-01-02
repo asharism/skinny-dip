@@ -721,7 +721,7 @@ struct BacktickEditorTests {
         harness.coordinator.acceptsNativeBacktickForTesting = true
         try type("`", harness)
         #expect(harness.coordinator.nativeLiteralDelegateCallCount == 4)
-        #expect(textView.string == "a` `b`")
+        #expect(textView.string == "a` b`")
         #expect(carets(textView) == [2, 5])
         #expect(textView.multiSelections.map(\.isPrimary) == [true, false])
         #expect(textView.selectionAffinity == .upstream)
@@ -733,7 +733,7 @@ struct BacktickEditorTests {
         #expect(session.inserted == ["`", "`"])
 
         try type("`", harness)
-        #expect(textView.string == "a`` ``b``")
+        #expect(textView.string == "a`` b``")
         #expect(carets(textView) == [3, 7])
         #expect(session.inserted == ["``", "``"])
         #expect(harness.undoRegistrationCount == acceptedRegistrations)
@@ -761,7 +761,7 @@ struct BacktickEditorTests {
         // Start a literal multi-caret session directly, then veto a literal key
         // on that identical session. No session content or history may change.
         harness.event { textView.insertText("`", replacementRange: NSRange(location: 1, length: 0)) }
-        let accepted = "a` `b`"
+        let accepted = "a` b`"
         #expect(textView.string == accepted)
         let session = try #require(textView.multiTypingSession)
         #expect(session.inserted == ["`", "`"])
@@ -801,7 +801,7 @@ struct BacktickEditorTests {
         // The veto must not leak into the previously accepted session.
         harness.coordinator.acceptsNativeBacktickForTesting = true
         try type("`", harness)
-        #expect(textView.string == "a`` ``b``")
+        #expect(textView.string == "a`` b``")
         #expect(carets(textView) == [3, 7])
         #expect(textView.multiSelections.map(\.isPrimary) == [true, false])
         #expect(session.inserted == ["``", "``"])
