@@ -44,6 +44,19 @@ struct BacktickTypingTests {
             text: "one two three", selections: [8..<13, 0..<3], primaryIndex: 0
         )))
         #expect(exact.selections[exact.primaryIndex] == 11..<16)
+
+        // A native physical-first three-way wrap preserves whole-word ranges.
+        // The earlier deltas move cats to 1/11/17, never opening delimiters.
+        let physical = EditorState(
+            text: "cat one cat cat", selections: [0..<3, 8..<11, 12..<15], primaryIndex: 0
+        )
+        let physicalEdit = try #require(MarkdownEditing.typeBacktick(in: physical))
+        let physicalAfter = physicalEdit.applied(to: physical)
+        #expect(physicalAfter == EditorState(
+            text: "`cat` one `cat` `cat`",
+            selections: [1..<4, 11..<14, 17..<20], primaryIndex: 0
+        ))
+        #expect(physicalEdit.inverse(from: physical).applied(to: physicalAfter) == physical)
     }
 
     @Test(arguments: [0, 1]) func adjacentCaretSkipAndLiteralCollideOnce(_ primaryIndex: Int) throws {

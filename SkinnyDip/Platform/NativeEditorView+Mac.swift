@@ -234,10 +234,16 @@ struct NativeEditorView: NSViewRepresentable {
             }
             isApplyingRemoteEdit = true
             defer { isApplyingRemoteEdit = false }
-            let before = textView.multiSelectionSnapshot
             let oldText = textView.string
+            let primary = textView.validatedBacktickLogicalPrimary()
+            var before = textView.multiSelectionSnapshot
+            // Give each exact Source its own declaration. The changed Source
+            // uses primary-plus-extras; its exact inverse may restore the old
+            // native plural representation without reviving occurrence ownership.
+            before.logicalPrimaryAfterTextEdit = primary
+            before.textEditSource = primary == nil ? nil : oldText
             let attributes = theme.baseAttributes
-            let after = before.mapped(toUTF16Length: (text as NSString).length)
+            let after = before.mapped(to: text, primary: primary)
             let origin = textView.enclosingScrollView?.contentView.bounds.origin
             guard performReplacement(with: text, attributes: attributes, snapshot: after, in: textView) else { return }
             restoreViewport(origin, in: textView)
@@ -334,9 +340,9 @@ struct NativeEditorView: NSViewRepresentable {
             // external edit or its undo/redo. Never apply that stale viewport.
             cancelReflowRestore()
             textView.multiRestoreAfterExternalReplacement(snapshot)
-            // Offsets are invalidated, but one accepted replacement may hand
-            // the logical term and cursor to Add Next for current-Source
-            // revalidation. A seed has no authority over stale matches.
+            // Snapshot restoration has already installed any valid Source-bound
+            // selection declaration. Clear only the old occurrence owner/session;
+            // restoring old text must not erase its independently proven primary.
             textView.occurrenceSessionEndedByExternalReplacement(seed: occurrenceRestartSeed)
 #if DEBUG
             nativeEditorTrace("REPLACEMENT phase:end currentSource:\(textView.string.debugDescription) modelSource:\(parent.text.debugDescription) range:\(textView.selectedRange()) term:\(textView.occurrenceTerm ?? "nil") added:\(textView.occurrenceAdded)")
@@ -428,6 +434,22 @@ struct NativeEditorView: NSViewRepresentable {
         /// Tests install a refusal here without replacing the real delegate.
         var acceptsExternalReplacement = true
         private(set) var nativeLiteralDelegateCallCount = 0
+        private var debugTextProposalBatchDepth = 0
+        private(set) var debugTextProposalHistory: [[DebugTextProposal]] = []
+        struct DebugTextProposal: Equatable {
+            let range: NSRange
+            let replacement: String
+        }
+        func debugBeginTextProposalBatch() {
+            if debugTextProposalBatchDepth == 0 { debugTextProposalHistory.append([]) }
+            debugTextProposalBatchDepth += 1
+        }
+        func debugEndTextProposalBatch() {
+            debugTextProposalBatchDepth -= 1
+            if debugTextProposalBatchDepth == 0, debugTextProposalHistory.last?.isEmpty == true {
+                debugTextProposalHistory.removeLast()
+            }
+        }
         var acceptsNativeBacktickForTesting = true
 
         /// The editor already owns this delegate; test-only refusal and counting
@@ -437,6 +459,18 @@ struct NativeEditorView: NSViewRepresentable {
             shouldChangeTextIn affectedCharRange: NSRange,
             replacementString: String?
         ) -> Bool {
+            // Record at the same real observation point that admits the edit:
+            // one batch per actual delegate proposal, with its exact range and
+            // replacement, rather than an inferred native or tick counter.
+            let proposal = DebugTextProposal(
+                range: affectedCharRange, replacement: replacementString ?? ""
+            )
+            if debugTextProposalBatchDepth > 0 {
+                debugTextProposalHistory[debugTextProposalHistory.count - 1].append(proposal)
+            } else {
+                // Other real delegate calls remain observable as their own batches.
+                debugTextProposalHistory.append([proposal])
+            }
             if replacementString == "`" {
                 nativeLiteralDelegateCallCount += 1
                 return acceptsNativeBacktickForTesting

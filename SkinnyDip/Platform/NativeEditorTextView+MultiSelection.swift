@@ -123,14 +123,22 @@ extension NativeEditorTextView {
         var logicalPrimaryAfterTextEdit: NSRange?
         var textEditSource: String?
 
-        func mapped(toUTF16Length length: Int) -> Self {
+        func mapped(to source: String, primary: NSRange?) -> Self {
+            let length = (source as NSString).length
             let clamped = selections.map { selection -> (range: NSRange, isPrimary: Bool) in
                 let start = min(max(selection.range.location, 0), length)
                 let end = min(max(NSMaxRange(selection.range), start), length)
                 return (NSRange(location: start, length: end - start), selection.isPrimary)
             }
-            // Mapping to unrelated Source cannot preserve a logical identity.
-            return Self(selections: clamped, affinity: affinity, usesNativeRanges: usesNativeRanges)
+            guard let primary, primary.length > 0 else {
+                return Self(selections: clamped, affinity: affinity, usesNativeRanges: usesNativeRanges)
+            }
+            let start = min(max(primary.location, 0), length)
+            let mapped = NSRange(location: start, length: min(primary.length, length - start))
+            return Self(
+                selections: clamped, affinity: affinity, usesNativeRanges: false,
+                logicalPrimaryAfterTextEdit: mapped, textEditSource: source
+            )
         }
     }
 
@@ -381,8 +389,10 @@ extension NativeEditorTextView {
         preservingBacktickLogicalPrimary: Bool
     ) -> MultiApplyOutcome {
         var before = multiSelectionSnapshot
-        let livePrimary = preservingBacktickLogicalPrimary
-            ? validatedBacktickLogicalPrimary() : nil
+        let preservingBacktickLogicalPrimary = preservingBacktickLogicalPrimary
+            || redo?.logicalPrimaryAfterTextEdit != nil
+            || afterSnapshot?.logicalPrimaryAfterTextEdit != nil
+        let livePrimary = preservingBacktickLogicalPrimary ? validatedBacktickLogicalPrimary() : nil
         if let livePrimary {
             // Read the semantic primary BEFORE ordinary text-change lifecycle
             // cleanup erases its occurrence owner. This is not a session proof.
@@ -401,7 +411,7 @@ extension NativeEditorTextView {
         let markersOnly = spans.allSatisfy(isMarker)
         let logical = destination.selections.filter(\.isPrimary)
         if let livePrimary, afterSnapshot == nil,
-           !markersOnly, logical.count == 1,
+           logical.count == 1,
            logical[0].range != destination.selections.map(\.range).min(by: {
                $0.location < $1.location
            }) {
@@ -468,9 +478,17 @@ extension NativeEditorTextView {
         }
 #endif
 
+#if DEBUG
+        // One synchronous preflight is one proposal batch, including every
+        // refusal. Only the coordinator's real delegate supplies its contents.
+        editorCoordinator?.debugBeginTextProposalBatch()
+#endif
         let accepted = proposals.map {
             shouldChangeText(in: $0.range, replacementString: $0.replacement)
         }
+#if DEBUG
+        editorCoordinator?.debugEndTextProposalBatch()
+#endif
         guard accepted.allSatisfy({ $0 }) else { return outcome }
         if let acceptedMarkedBacktick {
             guard markedBacktickPreconditionIsCurrent(acceptedMarkedBacktick),
@@ -658,9 +676,8 @@ extension NativeEditorTextView {
             }
             multiTypingSession = session
         } else {
-            // Only a proven nonphysical semantic primary opts into a
-            // source-bound literal inverse. Physical-first ordinary native
-            // ranges use the same native null projection as insertion commands.
+            // Physical-first ordinary native ranges use the native projection.
+            // The semantic-primary reader checks the complete snapshot in performMultiApply.
             let beforeSnapshot = preservingBacktickLogicalPrimary
                 ? validatedBacktickLogicalPrimary().map { _ in multiSelectionSnapshot } : nil
             var destination: MultiSelectionSnapshot?
@@ -692,7 +709,7 @@ extension NativeEditorTextView {
                 spans, after: after,
                 usesNativeRanges: destination == nil ? nil : false,
                 afterSnapshot: destination,
-                preservingBacktickLogicalPrimary: preservingBacktickLogicalPrimary
+                preservingBacktickLogicalPrimary: destination != nil || preservingBacktickLogicalPrimary
             )
         }
         return true

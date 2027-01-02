@@ -69,6 +69,9 @@ extension NativeEditorTextView {
     /// match after the primary, wrapping at the end; the new match is primary.
     @objc func skinnyDipAddNextOccurrence(_ sender: Any?) {
         var before = occurrenceSelectionState()
+        let commandEntry = multiSelectionSnapshot
+        let commandEntryPrimary = validatedBacktickLogicalPrimary()
+        let commandEntrySource = string
         let selections = multiSanitizedSelections
         guard let currentPrimary = selections.first(where: { $0.isPrimary })?.range ?? selections.last?.range else { return }
         let continuingSession = occurrenceTerm != nil
@@ -160,7 +163,15 @@ extension NativeEditorTextView {
             existing: existing + coveredMatches,
             in: string
         )
-        else { return }
+        else {
+            if !continuingSession, let commandEntryPrimary {
+                _ = preserveExhaustedAddPrimary(
+                    from: commandEntry, source: commandEntrySource,
+                    declaredPrimary: commandEntryPrimary
+                )
+            }
+            return
+        }
         let added = NSRange(location: next.lowerBound, length: next.count)
         occurrenceAdded.append(added)
         occurrenceSearchCursor = added
@@ -169,6 +180,81 @@ extension NativeEditorTextView {
         occurrenceApplying = false
         recordOccurrenceSelectionStep(from: before)
         scrollRangeToVisible(added)
+    }
+
+    /// An exhausted fresh Add may initialize a term, but it must not replace a
+    /// verified command-entry primary with AppKit's physical first. Nonempty
+    /// custom selections use the existing exact custom-to-native projection;
+    /// no match is added and no selection-history step is recorded.
+    private func preserveExhaustedAddPrimary(
+        from commandEntry: MultiSelectionSnapshot, source: String,
+        declaredPrimary: NSRange
+    ) -> Bool {
+        let current = multiSelectionSnapshot
+        let commandRanges = commandEntry.selections.map(\.range)
+        let currentRanges = selectedRanges.map(\.rangeValue) + multiExtras
+        // Term initialization intentionally retires a text declaration, whose
+        // logical flag otherwise falls back to AppKit's physical first. Compare
+        // the validated entry snapshot with the still-unchanged membership,
+        // never with those newly inferred flags. A custom nonempty entry may
+        // also project to native ranges through the bounded proof below.
+        let currentMembership = currentRanges.count == commandRanges.count
+            && currentRanges.count == Set(currentRanges).count
+            && Set(currentRanges) == Set(commandRanges)
+        let canonicalEntry = multiClampedSelections(commandEntry.selections)
+        let entryMembership = canonicalEntry.elementsEqual(commandEntry.selections, by: {
+            $0.range == $1.range && $0.isPrimary == $1.isPrimary
+        })
+        // The primary was validated before term initialization. Requiring its
+        // exact flag, all members, affinity and Source to remain current keeps
+        // this a handoff, not a new selection step or an inferred addition.
+        guard commandEntry.selections.filter(\.isPrimary).map(\.range) == [declaredPrimary],
+              commandEntry.textEditSource == nil
+                || commandEntry.textEditSource?.utf16.elementsEqual(source.utf16) == true,
+              source.utf16.elementsEqual(string.utf16),
+              declaredPrimary.length > 0, declaredPrimary != currentRangePhysicalFirst,
+              commandEntry.selections.count > 1,
+              commandEntry.selections.allSatisfy({ $0.range.length > 0 }),
+              currentMembership, entryMembership, occurrenceTerm != nil,
+              commandEntry.affinity == current.affinity,
+              commandEntry.affinity == selectionAffinity
+        else { return false }
+        let saved = occurrenceSelectionState()
+        let savedOwner = occurrenceSelectionOwner
+        let physical = selectedRanges.map(\.rangeValue)
+        let affinity = selectionAffinity
+        let native = MultiSelectionSnapshot(
+            selections: commandEntry.selections,
+            affinity: commandEntry.affinity, usesNativeRanges: true
+        )
+        let wasApplying = occurrenceApplying
+        occurrenceApplying = true
+        defer { occurrenceApplying = wasApplying }
+        let restored = multiRestoreSelections(
+            native, restoringOccurrencePrimary: OccurrenceLogicalPrimaryProof(
+                source: source, declaredPrimary: declaredPrimary
+            )
+        )
+        guard restored,
+              validatedOccurrenceLogicalPrimary(
+                ranges: selectedRanges.map(\.rangeValue)
+              ) == declaredPrimary,
+              multiSelections.elementsEqual(commandEntry.selections, by: {
+                  $0.range == $1.range && $0.isPrimary == $1.isPrimary
+              })
+        else {
+            // A failed bounded handoff is not a new addition. Roll back the
+            // physical projection without minting or trusting a stale owner.
+            restoreOccurrencePrimitives(saved)
+            return restoreOccurrencePhysicalCheckpoint(
+                saved, owner: savedOwner, physicalRanges: physical, affinity: affinity
+            )
+        }
+        return true
+    }
+
+    private var currentRangePhysicalFirst: NSRange? {
+        multiSanitizedSelections.map(\.range).min { $0.location < $1.location }
     }
 
     /// ⇧⌘L: every match at once, using the session's matching rule or a fresh
@@ -448,7 +534,9 @@ extension NativeEditorTextView {
         let current = multiSelectionSnapshot
         let selections = commandEntrySelections.map {
             MultiSelectionSnapshot(
-                selections: $0, affinity: current.affinity, usesNativeRanges: current.usesNativeRanges
+                selections: $0, affinity: current.affinity, usesNativeRanges: current.usesNativeRanges,
+                logicalPrimaryAfterTextEdit: current.logicalPrimaryAfterTextEdit,
+                textEditSource: current.textEditSource
             )
         } ?? current
         return OccurrenceSelectionStep.State(
@@ -688,9 +776,7 @@ extension NativeEditorTextView {
             primary: declaredPrimary, ranges: Set(allActual),
             source: string, affinity: selectionAffinity
         )
-        guard validatedTextEditLogicalPrimary(ranges: actual) == declaredPrimary,
-              multiSelectionSnapshot.selections.filter(\.isPrimary).map(\.range) == [declaredPrimary]
-        else {
+        guard validatedTextEditLogicalPrimary(ranges: actual) == declaredPrimary else {
             textEditLogicalPrimary = nil
             return false
         }
@@ -1153,7 +1239,6 @@ extension NativeEditorTextView {
     /// With no open session, this also discards an unconsumed seed: two Source
     /// replacements do not resurrect a session from the first one's content.
     func occurrenceSessionEndedByExternalReplacement(seed: OccurrenceRestartSeed?) {
-        textEditLogicalPrimary = nil
         occurrenceSelectionOwner = nil
         occurrenceRestartSeed = seed
         occurrenceTerm = nil

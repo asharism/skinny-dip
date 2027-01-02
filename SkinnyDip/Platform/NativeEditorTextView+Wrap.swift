@@ -91,7 +91,7 @@ extension NativeEditorTextView {
         // Multi-Selection (#119): type at every selection.
         if multiInsertText(
             string, replacementRange: replacementRange,
-            preservingBacktickLogicalPrimary: isTypingFromKeyboard && typed == "`"
+            preservingBacktickLogicalPrimary: isTypingFromKeyboard
         ) { return }
         // An insert the Multi-Selection declined (autocorrect, marked text):
         // collapse so no stale extra caret survives a single-selection insert.
