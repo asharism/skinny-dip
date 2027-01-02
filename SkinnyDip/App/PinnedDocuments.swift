@@ -52,6 +52,11 @@ final class PinnedDocuments: ObservableObject {
     /// (key window, Tab, and document changes) asks for it.
     @Published private(set) var front = FrontTab()
     private var frontPending = false
+    #if DEBUG
+    /// Native tests distinguish a completed refresh from an unchanged published value.
+    private(set) var frontRefreshCount = 0
+    private(set) var refreshedFrontWindow: ObjectIdentifier?
+    #endif
 
     private init() {
         store = PinStore(defaults: .standard, bookmarks: SecurityScopedBookmarks())
@@ -135,25 +140,22 @@ final class PinnedDocuments: ObservableObject {
     private static func presentPinFailure(_ error: Error, on window: NSWindow) {
         let failure = pinFailure(error)
         // AppKit can select a background target's Tab when it begins a sheet.
-        // Pin Tab must not move the user to that Tab. Only undo that automatic
-        // selection while the group is still on the target, so an explicit Tab
-        // selection made while the alert is present is not overridden.
-        let group = window.tabGroup
-        let selected = group?.selectedWindow ?? window
+        // Undo that synchronous selection before another user action can run.
+        let selected = window.tabGroup?.selectedWindow ?? window
         let responder = selected.firstResponder
-        func restoreSelectionAndFocus() {
-            guard let group,
-                  selected !== window, group.selectedWindow === window,
-                  group.windows.contains(where: { $0 === selected }) else { return }
-            group.selectedWindow = selected
-            if NSApp.keyWindow === selected {
-                selected.makeFirstResponder(responder)
+        NSAlert(error: failure).beginSheetModal(for: window) { _ in
+            // AppKit can finish key-window placement after this completion returns.
+            // Re-check user intent at that boundary, never reselecting a Tab here.
+            DispatchQueue.main.async { [weak window, weak selected, weak responder] in
+                guard let window, let selected else { return }
+                restorePinFailureFocus(on: window, selected: selected, responder: responder)
             }
         }
-        NSAlert(error: failure).beginSheetModal(for: window) { _ in
-            restoreSelectionAndFocus()
+        if let group = window.tabGroup,
+           selected !== window, group.selectedWindow === window,
+           group.windows.contains(where: { $0 === selected }) {
+            group.selectedWindow = selected
         }
-        restoreSelectionAndFocus()
         let announcement = [failure.localizedDescription, failure.localizedRecoverySuggestion]
             .compactMap { $0 }
             .joined(separator: " ")
@@ -165,6 +167,27 @@ final class PinnedDocuments: ObservableObject {
                 .priority: NSAccessibilityPriorityLevel.high.rawValue,
             ]
         )
+    }
+
+    /// Dismissal restores focus only, not selection: a later target-Tab choice
+    /// to reach this sheet is intentional and must not be undone. Do not activate
+    /// an app the user left, overwrite a subsequent focus choice, or restore a view
+    /// that has since moved out of its original Window.
+    static func restorePinFailureFocus(on window: NSWindow, selected: NSWindow, responder: NSResponder?) {
+        guard NSApp.isActive,
+              selected.tabGroup === window.tabGroup,
+              (window.tabGroup?.selectedWindow ?? window) === selected,
+              selected.firstResponder === responder,
+              responder?.acceptsFirstResponder == true else { return }
+        if NSApp.keyWindow !== selected {
+            selected.makeKeyAndOrderFront(nil)
+        }
+        guard NSApp.keyWindow === selected else { return }
+        if let view = responder as? NSView,
+           let content = selected.contentView, view.window === selected,
+           view.isDescendant(of: content) {
+            selected.makeFirstResponder(view)
+        }
     }
 
     /// A Tab is closing; its document is still attached. Quit closes every
@@ -295,6 +318,10 @@ final class PinnedDocuments: ObservableObject {
                 isPinned: window.map(isPinned) ?? false
             )
             if next != front { front = next }
+            #if DEBUG
+            frontRefreshCount += 1
+            refreshedFrontWindow = window.map(ObjectIdentifier.init)
+            #endif
         }
     }
 }

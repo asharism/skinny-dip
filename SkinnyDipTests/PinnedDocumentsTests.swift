@@ -131,8 +131,7 @@ struct PinnedDocumentsTests {
         let group = try #require(hostWindow.tabGroup)
         try store.pin(first)
         try await activateAndFocus(hostWindow)
-        pins.scheduleFrontRefresh()
-        try #require(await Self.until { pins.front.isPinned }, "the foreground Pin Tab target never refreshed")
+        try await refreshForeground(hostWindow)
 
         let pinsBefore = store.urls
         let orderBefore = group.windows.map(ObjectIdentifier.init)
@@ -151,8 +150,7 @@ struct PinnedDocumentsTests {
         #expect(presentations.first?.window == ObjectIdentifier(tabWindow))
         // Returning from the seam exercises no dialog code; Captain verifies
         // actual presentation and dismissal. This branch itself changes no state.
-        pins.scheduleFrontRefresh()
-        try await Task.sleep(for: .milliseconds(20))
+        try await refreshForeground(hostWindow)
         #expect(store.urls == pinsBefore)
         #expect(group.windows.map(ObjectIdentifier.init) == orderBefore)
         #expect(group.selectedWindow === selectedBefore)
@@ -169,6 +167,13 @@ struct PinnedDocumentsTests {
         let hostID = ObjectIdentifier(hostWindow)
         let expectedOrder = [hostID] + orderBefore.filter { $0 != hostID }
         #expect(group.windows.map(ObjectIdentifier.init) == expectedOrder)
+        #expect(group.selectedWindow === tabWindow)
+
+        // A deliberate change to the alert target before completion is not an
+        // automatic selection to undo. This direct check makes no UI-pass claim.
+        let originalResponder = hostWindow.firstResponder
+        group.selectedWindow = tabWindow
+        PinnedDocuments.restorePinFailureFocus(on: tabWindow, selected: hostWindow, responder: originalResponder)
         #expect(group.selectedWindow === tabWindow)
     }
 
@@ -256,17 +261,16 @@ struct PinnedDocumentsTests {
                 #expect(group === hostWindow.tabGroup)
                 let selected = background ? hostWindow : window
                 let focusBefore = try await activateAndFocus(selected)
-                PinnedDocuments.shared.scheduleFrontRefresh()
-                try #require(await Self.until {
-                    PinnedDocuments.shared.front.isPinned == background
-                }, "the foreground Pin Tab target never refreshed")
+                try await refreshForeground(selected)
                 let model = try #require(WindowTabModel.attached(to: hostWindow))
                 let pinsBefore = store.urls
                 let orderBefore = group.windows.map(ObjectIdentifier.init)
                 let urlBefore = document.fileURL
-                #expect(group.selectedWindow === selected)
-                #expect(pinsBefore == [pinnedURL])
-                if background { #expect(orderBefore.first == ObjectIdentifier(window)) }
+                try #require(group.selectedWindow === selected, "the target Tab changed before Pin Tab was invoked")
+                try #require(pinsBefore == [pinnedURL], "the isolated pin store was not initialized")
+                if background {
+                    try #require(orderBefore.first == ObjectIdentifier(window), "the background target was not first in pin order")
+                }
                 let expectedMessage = background
                     ? "Couldn’t Pin Tab"
                     : (cause as NSError).localizedDescription
@@ -275,7 +279,24 @@ struct PinnedDocumentsTests {
                 // File's ShellCommands action calls toggleFront; TabStrip's menu
                 // invokes this shared handler with the shell-attached model.
                 // Menu-item wiring itself is outside this handler-level test.
-                @MainActor func invokePinTab() {
+                @MainActor func invokePinTab(expectedSheet: NSWindow?, expectedFocus: NSResponder? = nil) async throws {
+                    let requiredFocus = expectedFocus ?? focusBefore
+                    try #require(store.urls == pinsBefore, "the failed-Pin store changed before the next invocation")
+                    try #require(group.windows.map(ObjectIdentifier.init) == orderBefore,
+                                 "the Tab order changed before the next invocation")
+                    try #require(document.fileURL == urlBefore, "the target document moved before the next invocation")
+                    try #require(await Self.until {
+                        let correctTarget = background
+                            ? WindowTabModel.attached(to: hostWindow) === model
+                            : DocumentTabs.frontDocumentTab() === window
+                        let correctSheet = expectedSheet.map { sheet in
+                            window.attachedSheet === sheet && sheet.isVisible
+                                && sheet.sheetParent === window && window.sheets == [sheet]
+                        } ?? (window.attachedSheet == nil
+                            && NSApp.keyWindow === selected
+                            && selected.firstResponder === requiredFocus)
+                        return correctTarget && correctSheet && group.selectedWindow === selected
+                    }, "Pin Tab's exact target, sheet, selection, or focus prerequisite was not met")
                     if background {
                         model.togglePin(ObjectIdentifier(window))
                     } else {
@@ -290,9 +311,9 @@ struct PinnedDocumentsTests {
                 }
 
                 bookmarks.error = cause
-                invokePinTab()
+                try await invokePinTab(expectedSheet: nil)
 
-                #expect(await Self.until {
+                try #require(await Self.until {
                     guard let sheet = window.attachedSheet else { return false }
                     return sheet.isVisible && sheet.sheetParent === window
                 }, "the production Pin Tab error sheet did not become visible on its target")
@@ -306,7 +327,6 @@ struct PinnedDocumentsTests {
                 #expect(text.contains(expectedMessage))
                 #expect(text.contains(retryGuidance))
                 if !background {
-                    #expect(expectedMessage.contains("permission"))
                     #expect(expectedMessage != "Couldn’t Pin Tab")
                     #expect(expectedMessage == CocoaError(.fileWriteNoPermission).localizedDescription)
                 }
@@ -315,8 +335,8 @@ struct PinnedDocumentsTests {
 
                 // AppKit queues noncritical sheets; it cannot be allowed to repeat
                 // the bookmark attempt or queue a second alert behind the first.
-                if !background { #expect(DocumentTabs.frontDocumentTab() === window) }
-                invokePinTab()
+                if !background { try #require(DocumentTabs.frontDocumentTab() === window) }
+                try await invokePinTab(expectedSheet: sheet)
                 #expect(bookmarks.requests.count == attempts)
                 #expect(window.attachedSheet === sheet)
                 #expect(window.sheets == [sheet])
@@ -328,19 +348,22 @@ struct PinnedDocumentsTests {
 
                 // Use the real implicit OK control; NSAlert.buttons excludes it.
                 dismissButton.performClick(nil)
-                #expect(await Self.until {
-                    window.attachedSheet == nil && !sheet.isVisible && sheet.sheetParent == nil
+                try #require(await Self.until {
+                    window.attachedSheet == nil && !sheet.isVisible
+                        && sheet.sheetParent == nil && window.sheets.isEmpty
                 }, "Pin Tab's real alert control did not finish dismissing its sheet")
                 #expect(window.sheets.isEmpty)
-                #expect(await Self.until { NSApp.keyWindow === selected && selected.firstResponder === focusBefore })
+                try #require(await Self.until {
+                    NSApp.keyWindow === selected && selected.firstResponder === focusBefore
+                }, "the real OK control did not restore the original key window and editor")
                 expectUnchangedSelectionAndOrder()
 
                 // Only the injected bookmark failure changes. The same production
                 // command performs the persisted retry after the sheet is entirely gone.
                 bookmarks.error = nil
-                invokePinTab()
+                try await invokePinTab(expectedSheet: nil)
                 #expect(bookmarks.requests.count == attempts + 1)
-                #expect(store.urls == pinsBefore + [url])
+                try #require(store.urls == pinsBefore + [url], "the persisted retry must succeed before further Pin commands")
                 #expect(store.isPinned(url))
                 // A new store reads the isolated persisted defaults, not the live array.
                 #expect(PinStore(defaults: defaults, bookmarks: bookmarks).resolveAll() == pinsBefore + [url])
@@ -349,15 +372,78 @@ struct PinnedDocumentsTests {
                 let expectedOrder = [ObjectIdentifier(hostWindow), targetID] + orderBefore.filter {
                     $0 != ObjectIdentifier(hostWindow) && $0 != targetID
                 }
-                #expect(group.windows.map(ObjectIdentifier.init) == expectedOrder)
-                #expect(group.selectedWindow === window)
+                try #require(group.windows.map(ObjectIdentifier.init) == expectedOrder,
+                             "the retry's Tab order must be correct before further Pin commands")
+                try #require(group.selectedWindow === window,
+                             "the retry's selected Tab must be correct before further Pin commands")
                 #expect(emittedAnnouncements().count == 1)
+
+                if background {
+                    // Exercise a second real failure after the intact original
+                    // automatic-selection/focus checks and successful retry above.
+                    model.togglePin(ObjectIdentifier(window))
+                    try #require(store.urls == pinsBefore, "the second failure requires the retry's new pin to be removed")
+                    let focusForDeliberateSelection = try await activateAndFocus(selected)
+                    try await refreshForeground(selected)
+                    bookmarks.error = cause
+                    try await invokePinTab(expectedSheet: nil, expectedFocus: focusForDeliberateSelection)
+                    try #require(await Self.until {
+                        guard let sheet = window.attachedSheet else { return false }
+                        return sheet.isVisible && sheet.sheetParent === window
+                    }, "the deliberate-selection Pin error did not present on its target")
+                    let intentionalSheet = try #require(window.attachedSheet)
+                    #expect(group.selectedWindow === selected)
+                    #expect(Self.textLabels(in: intentionalSheet).contains(expectedMessage))
+                    #expect(Self.textLabels(in: intentionalSheet).contains(retryGuidance))
+
+                    // Explicitly select the target to reach and dismiss its alert.
+                    // Completion must neither reselect the original Tab nor restore
+                    // its now-stale responder over this deliberate choice.
+                    group.selectedWindow = window
+                    window.makeKeyAndOrderFront(nil)
+                    try #require(group.selectedWindow === window)
+                    #expect(window.attachedSheet === intentionalSheet)
+                    let intentionalOK: NSButton = try #require(firstHostedView(in: intentionalSheet))
+                    try #require(intentionalOK.isEnabled, "the intentional alert's OK control was not enabled")
+                    intentionalOK.performClick(nil)
+                    try #require(await Self.until {
+                        window.attachedSheet == nil && !intentionalSheet.isVisible
+                            && intentionalSheet.sheetParent == nil && window.sheets.isEmpty
+                    }, "the deliberately selected Pin alert did not finish dismissing")
+                    // Match the presenter's deferred completion, then prove neither
+                    // that work nor AppKit's final placement restores stale selection.
+                    await Self.afterDeferredPinFailureCompletion()
+                    try #require(group.selectedWindow === window, "Pin alert completion undid the deliberate Tab selection")
+                    #expect(store.urls == pinsBefore)
+                    #expect(group.windows.map(ObjectIdentifier.init) == expectedOrder)
+                    #expect(document.fileURL == urlBefore)
+                    #expect(await Self.until { emittedAnnouncements().count >= 2 })
+                    #expect(emittedAnnouncements() == [
+                        "\(expectedMessage) \(retryGuidance)",
+                        "\(expectedMessage) \(retryGuidance)",
+                    ])
+                }
             } catch {
                 await Self.cleanUpPinErrorSheet(on: window)
                 throw error
             }
             await Self.cleanUpPinErrorSheet(on: window)
         }
+    }
+
+    /// An unchanged published Bool cannot prove this scheduled refresh executed.
+    /// The DEBUG observer exposes the completed refresh's generation and exact target.
+    private func refreshForeground(_ window: NSWindow) async throws {
+        let pins = PinnedDocuments.shared
+        let generation = pins.frontRefreshCount
+        pins.scheduleFrontRefresh()
+        try #require(await Self.until {
+            pins.frontRefreshCount > generation
+                && pins.refreshedFrontWindow == ObjectIdentifier(window)
+                && DocumentTabs.frontDocumentTab() === window
+                && pins.front.canPin
+                && pins.front.isPinned == pins.isPinned(window)
+        }, "the scheduled foreground refresh did not complete for the exact target")
     }
 
     /// Establishes both native Tab selection and the File command's foreground target.
@@ -403,6 +489,14 @@ struct PinnedDocumentsTests {
             return own + view.subviews.flatMap(find)
         }
         return window.contentView.map(find)?.filter { !$0.isEmpty } ?? []
+    }
+
+    /// A marker queued after the sheet has detached runs after the presenter's
+    /// already-enqueued main-queue completion check.
+    private static func afterDeferredPinFailureCompletion() async {
+        await withCheckedContinuation { continuation in
+            DispatchQueue.main.async { continuation.resume() }
+        }
     }
 
     /// All UI waits are bounded and return a failure instead of passing on timeout.
