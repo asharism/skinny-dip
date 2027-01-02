@@ -45,6 +45,8 @@ final class PinnedDocuments: ObservableObject {
     /// Tests swap in a store with its own defaults, so they never touch the
     /// app's real pins.
     var store: PinStore
+    /// Tests replace the Window's sheet presenter so failure needs no AppKit dialog.
+    var pinErrorPresenter: @MainActor (Error, NSWindow) -> Void = PinnedDocuments.presentPinFailure(_:on:)
     /// The front Tab, for File ▸ Pin Tab. Commands don't re-read the key window
     /// by themselves, so this publishes when it changes. `WindowTabModel.refresh`
     /// (key window, Tab, and document changes) asks for it.
@@ -86,7 +88,9 @@ final class PinnedDocuments: ObservableObject {
             do {
                 try store.pin(url)
             } catch {
-                NSSound.beep()
+                // A failed new pin has not changed the store or Tab strip. The
+                // sheet's dismissal path likewise performs no mutation.
+                pinErrorPresenter(error, window)
                 return
             }
         }
@@ -100,6 +104,46 @@ final class PinnedDocuments: ObservableObject {
     func toggleFront() {
         guard let window = DocumentTabs.frontDocumentTab() else { return }
         toggle(window)
+    }
+
+    static func pinFailure(_ error: Error) -> NSError {
+        let source = error as NSError
+        var userInfo = source.userInfo
+        let description = source.localizedDescription
+        let bareDescription = NSError(domain: source.domain, code: source.code).localizedDescription
+        // Foundation domains can supply useful text outside userInfo. Replace
+        // only NSError's generic "domain error code" fallback, not that text.
+        let isGeneric = description == bareDescription
+            && description.contains(String(source.code))
+        if description.isEmpty || isGeneric {
+            userInfo[NSLocalizedDescriptionKey] = NSLocalizedString(
+                "Couldn’t Pin Tab",
+                comment: "Pin Tab failure alert title when the bookmark error has no description"
+            )
+        } else {
+            userInfo[NSLocalizedDescriptionKey] = description
+        }
+        userInfo[NSLocalizedRecoverySuggestionErrorKey] = NSLocalizedString(
+            "Choose Pin Tab again to retry.",
+            comment: "Pin Tab failure alert recovery suggestion"
+        )
+        return NSError(domain: source.domain, code: source.code, userInfo: userInfo)
+    }
+
+    private static func presentPinFailure(_ error: Error, on window: NSWindow) {
+        let failure = pinFailure(error)
+        NSAlert(error: failure).beginSheetModal(for: window)
+        let announcement = [failure.localizedDescription, failure.localizedRecoverySuggestion]
+            .compactMap { $0 }
+            .joined(separator: " ")
+        NSAccessibility.post(
+            element: NSApp as Any,
+            notification: .announcementRequested,
+            userInfo: [
+                .announcement: announcement,
+                .priority: NSAccessibilityPriorityLevel.high.rawValue,
+            ]
+        )
     }
 
     /// A Tab is closing; its document is still attached. Quit closes every

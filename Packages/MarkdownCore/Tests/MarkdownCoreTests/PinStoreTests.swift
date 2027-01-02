@@ -19,6 +19,25 @@ struct PinStoreTests {
         #expect(reloaded.resolveAll() == [a, b])
     }
 
+    @Test func failedNewPinDoesNotAppendAndSameURLCanRetry() throws {
+        let (defaults, fake) = Self.make()
+        let store = PinStore(defaults: defaults, bookmarks: fake)
+        let existing = URL(fileURLWithPath: "/docs/existing.md")
+        let new = URL(fileURLWithPath: "/docs/new.md")
+        try store.pin(existing)
+        let storedBefore = defaults.array(forKey: PinStore.defaultsKey) as? [Data]
+
+        fake.bookmarkError = CocoaError(.fileWriteNoPermission)
+        #expect(throws: CocoaError.self) { try store.pin(new) }
+        #expect(store.urls == [existing])
+        #expect((defaults.array(forKey: PinStore.defaultsKey) as? [Data]) == storedBefore)
+
+        fake.bookmarkError = nil
+        try store.pin(new)
+        #expect(store.urls == [existing, new])
+        #expect(store.isPinned(new))
+    }
+
     @Test func unpinRemovesOnlyThatFile() throws {
         let (defaults, fake) = Self.make()
         let store = PinStore(defaults: defaults, bookmarks: fake)
@@ -162,10 +181,14 @@ struct PinStoreTests {
 private final class FakeBookmarks: PinBookmarking {
     private var moves: [String: String] = [:]
     private var deleted: Set<String> = []
+    var bookmarkError: Error?
 
     func bookmarkData(for url: URL) -> Data { Data(url.path.utf8) }
 
-    func bookmark(for url: URL) throws -> Data { bookmarkData(for: url) }
+    func bookmark(for url: URL) throws -> Data {
+        if let bookmarkError { throw bookmarkError }
+        return bookmarkData(for: url)
+    }
 
     func resolve(_ bookmark: Data) throws -> (url: URL, isStale: Bool) {
         let path = String(decoding: bookmark, as: UTF8.self)
