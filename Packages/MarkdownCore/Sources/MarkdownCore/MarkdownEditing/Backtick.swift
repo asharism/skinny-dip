@@ -129,7 +129,7 @@ extension MarkdownEditing {
         let rawCode = MarkdownRawCode(state.text)
         let source = state.text as NSString
         var special = false
-        let combined = combine({ selection in
+        let combined = combineBacktick({ selection in
             guard let edit = typeBacktick(selection, rawCode: rawCode) else {
                 let range = selection.selection
                 guard isInBounds(range, source: source) else { return nil }
@@ -141,7 +141,7 @@ extension MarkdownEditing {
             }
             special = true
             return edit
-        }, in: state)
+        }, in: state, rawCode: rawCode)
         return special ? combined : nil
     }
 

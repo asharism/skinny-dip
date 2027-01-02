@@ -996,6 +996,88 @@ struct OccurrenceEditorTests {
         #expect(textView.undoManager?.canUndo == false)
     }
 
+    @Test func ordinaryBacktickRetainsRestoredOccurrencePrimaryAcrossTextUndoRedo() throws {
+        let harness = NativeEditorHarness(text: "cat one cat cat", debugManagedInputHistory: true)
+        defer { harness.teardown() }
+        let textView = try harness.focus()
+        let cat0 = NSRange(location: 0, length: 3)
+        let cat8 = NSRange(location: 8, length: 3)
+        let cat12 = NSRange(location: 12, length: 3)
+        textView.setSelectedRange(NSRange(location: 0, length: 0))
+        harness.press("d", .command, keyCode: 2)
+        textView.multiRestoreSelections(NativeEditorTextView.MultiSelectionSnapshot(
+            selections: [(cat0, false), (cat8, true)], affinity: .upstream
+        ))
+        textView.setSelectedRanges(
+            [cat8, cat0].map { NSValue(range: $0) },
+            affinity: .upstream, stillSelecting: false
+        )
+        harness.press("d", .command, keyCode: 2)
+        #expect(textView.occurrenceAdded == [cat0, cat12])
+
+        // Start from the actual restored predecessor, not a document-first
+        // reconstruction: cat8 is semantic primary while native remains cat0.
+        harness.press("u", .command, keyCode: 32)
+        #expect(textView.occurrenceTerm == "cat")
+        #expect(textView.occurrenceSearchCursor == NSRange(location: 0, length: 0))
+        #expect(textView.occurrenceAdded == [cat0])
+        #expect(!textView.occurrenceSelectionHistory.isEmpty)
+        #expect(textView.multiSelections.first(where: \.isPrimary)?.range == cat8)
+        #expect(textView.selectedRange() == cat0)
+        #expect(textView.selectedRanges.map(\.rangeValue) == [cat0, cat8])
+
+        // Core's salient primary cat8 must map forward to cat11, while the
+        // physical native primary remains cat0. Press the real Backtick key.
+        let state = EditorState(
+            text: textView.string, selections: [0..<3, 8..<11], primaryIndex: 1
+        )
+        let coreAfter = try #require(MarkdownEditing.typeBacktick(in: state)).applied(to: state)
+        #expect(coreAfter == EditorState(
+            text: "`cat` one `cat` cat", selections: [1..<4, 11..<14], primaryIndex: 1
+        ))
+        harness.press("`", [], keyCode: 50)
+        let wrapped0 = NSRange(location: 1, length: 3)
+        let wrapped8 = NSRange(location: 11, length: 3)
+        let assertForward = {
+            // Wrapping preserves the three selected UTF-16 units, so the
+            // delimiters are outside both ranges and the second cat moves to 11.
+            #expect(textView.string == "`cat` one `cat` cat")
+            #expect(textView.selectedRanges.map(\.rangeValue) == [wrapped0, wrapped8])
+            #expect(textView.selectedRange() == wrapped0)
+            #expect(textView.multiSelections.first(where: \.isPrimary)?.range == wrapped8)
+            #expect(textView.validatedTextEditLogicalPrimary(
+                ranges: textView.selectedRanges.map(\.rangeValue)
+            ) == wrapped8)
+            #expect(textView.occurrenceTerm == nil)
+            #expect(textView.occurrenceSelectionOwner == nil)
+            #expect(textView.occurrenceRestartSeed == nil)
+            #expect(textView.occurrenceSearchCursor == nil)
+            #expect(textView.occurrenceSelectionHistory.isEmpty)
+            #expect(textView.occurrenceSelectAllHistory == nil)
+            #expect(textView.occurrenceAdded.isEmpty)
+        }
+        assertForward()
+
+        harness.press("z", .command, keyCode: 6)
+        #expect(textView.string == "cat one cat cat")
+        #expect(textView.selectedRanges.map(\.rangeValue) == [cat0, cat8])
+        #expect(textView.selectedRange() == cat0)
+        #expect(textView.multiSelections.first(where: \.isPrimary)?.range == cat8)
+        #expect(textView.validatedTextEditLogicalPrimary(
+            ranges: textView.selectedRanges.map(\.rangeValue)
+        ) == cat8)
+        #expect(textView.occurrenceTerm == nil)
+        #expect(textView.occurrenceSelectionOwner == nil)
+        #expect(textView.occurrenceRestartSeed == nil)
+        #expect(textView.occurrenceSearchCursor == nil)
+        #expect(textView.occurrenceSelectionHistory.isEmpty)
+        #expect(textView.occurrenceSelectAllHistory == nil)
+        #expect(textView.occurrenceAdded.isEmpty)
+
+        harness.press("z", [.command, .shift], keyCode: 6)
+        assertForward()
+    }
+
     @Test func splitUndoRestoresOrdinaryNativeRangesWithoutOccurrenceTerm() throws {
         let harness = NativeEditorHarness(text: "a\nb c", debugManagedInputHistory: true)
         defer { harness.teardown() }

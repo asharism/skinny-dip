@@ -61,6 +61,8 @@ final class NativeEditorTextView: NSTextView, EditorResponder {
         let wholeWord: Bool
     }
     var occurrenceSelectionOwner: OccurrenceSelectionOwner?
+    /// Selection identity from a committed Core text edit, never a session.
+    var textEditLogicalPrimary: TextEditLogicalPrimaryDeclaration?
     /// The exact marked-key transaction accepted at the native boundary.
     var isHandlingKeyDown = false
     @MainActor var markedKeyboardBacktickEvent: MarkedKeyboardBacktickEvent?

@@ -167,13 +167,38 @@ extension NativeEditorTextView {
         let after = edit.selections.enumerated().map {
             (NSRange(location: $0.element.lowerBound, length: $0.element.count), $0.offset == edit.primaryIndex)
         }
+        var destination: MultiSelectionSnapshot?
+        if acceptedMarkedBacktick == nil, !edit.isSelectionOnly,
+           let liveSemanticPrimary = validatedOccurrenceLogicalPrimary(ranges: selectedRanges.map(\.rangeValue))
+                ?? validatedTextEditLogicalPrimary(ranges: selectedRanges.map(\.rangeValue)) {
+            // Opt in only when this exact input already has one validated
+            // nonfirst, nonempty semantic primary. Native document-first ranges
+            // alone cannot authorize a declaration in its text-Undo history.
+            let before = multiSelectionSnapshot
+            let state = EditorState(
+                text: string,
+                selections: before.selections.map { $0.range.location..<NSMaxRange($0.range) },
+                primaryIndex: before.selections.firstIndex(where: \.isPrimary) ?? max(before.selections.count - 1, 0)
+            )
+            var logical: NSRange?
+            for (range, isPrimary) in after where isPrimary && range.length > 0 {
+                logical = range
+            }
+            destination = MultiSelectionSnapshot(
+                selections: after.map { (range: $0.0, isPrimary: $0.1) }, affinity: before.affinity,
+                usesNativeRanges: before.usesNativeRanges,
+                logicalPrimaryAfterTextEdit: logical,
+                textEditSource: edit.applied(to: state).text
+            )
+        }
         // One Backtick edit is still a native input transaction, even when it
         // has one span. multiApply keeps NSTextView's native inverse out of its
         // explicit source/selection transaction, preserving the exact primary
         // and affinity. Its marker-only branch handles every skipped closer.
         multiApply(
             spans, after: after, skipPrimaryAffinity: edit.isSelectionOnly,
-            acceptedMarkedBacktick: acceptedMarkedBacktick
+            afterSnapshot: destination, acceptedMarkedBacktick: acceptedMarkedBacktick,
+            preservingBacktickLogicalPrimary: acceptedMarkedBacktick == nil
         )
 #if DEBUG
         nativeEditorTrace("BACKTICK performed selection-only:\(edit.isSelectionOnly) spans:\(spans.count) text:\(string.debugDescription) selections:\(multiSelections) group:\(undoManager?.groupingLevel ?? -1)")

@@ -28,7 +28,11 @@ extension NativeEditorTextView {
         if ranges.count > 1 {
             // AppKit's native primary is document-first. Only the separately
             // validated live occurrence owner may override its semantic flag.
-            let primary = validatedOccurrenceLogicalPrimary(ranges: ranges) ?? selectedRange()
+            // A Core Backtick edit and its inverse may preserve the same
+            // nonfirst primary without reviving occurrence session ownership.
+            let primary = validatedOccurrenceLogicalPrimary(ranges: ranges)
+                ?? validatedTextEditLogicalPrimary(ranges: ranges)
+                ?? selectedRange()
             var flagged = ranges.map { (range: $0, isPrimary: false) }
             // Only the first match is primary, even if AppKit ever hands us
             // duplicate ranges.
@@ -109,6 +113,12 @@ extension NativeEditorTextView {
         var selections: [(range: NSRange, isPrimary: Bool)]
         var affinity: NSSelectionAffinity
         var usesNativeRanges = false
+        // An ordinary Core text edit can serialize a verified occurrence
+        // primary without also declaring occurrence session membership.
+        // Its exact destination Source is captured with the edit, never read
+        // back from unrelated native text later.
+        var logicalPrimaryAfterTextEdit: NSRange?
+        var textEditSource: String?
 
         func mapped(toUTF16Length length: Int) -> Self {
             let clamped = selections.map { selection -> (range: NSRange, isPrimary: Bool) in
@@ -116,24 +126,34 @@ extension NativeEditorTextView {
                 let end = min(max(NSMaxRange(selection.range), start), length)
                 return (NSRange(location: start, length: end - start), selection.isPrimary)
             }
-            return Self(
-                selections: clamped,
-                affinity: affinity,
-                usesNativeRanges: usesNativeRanges
-            )
+            // Mapping to unrelated Source cannot preserve a logical identity.
+            return Self(selections: clamped, affinity: affinity, usesNativeRanges: usesNativeRanges)
         }
     }
 
     var multiSelectionSnapshot: MultiSelectionSnapshot {
-        MultiSelectionSnapshot(
+        let ranges = selectedRanges.map(\.rangeValue)
+        let primary = validatedTextEditLogicalPrimary(ranges: ranges)
+        return MultiSelectionSnapshot(
             selections: multiSanitizedSelections,
             affinity: selectionAffinity,
-            usesNativeRanges: selectedRanges.count > 1
+            usesNativeRanges: selectedRanges.count > 1,
+            logicalPrimaryAfterTextEdit: primary,
+            textEditSource: primary == nil ? nil : string
         )
     }
 
     func multiSelectionSnapshotsEqual(_ lhs: MultiSelectionSnapshot, _ rhs: MultiSelectionSnapshot) -> Bool {
-        lhs.affinity == rhs.affinity && lhs.usesNativeRanges == rhs.usesNativeRanges
+        let sourceMatches: Bool = {
+            switch (lhs.textEditSource, rhs.textEditSource) {
+            case (nil, nil): return true
+            case let (before?, after?): return before.utf16.elementsEqual(after.utf16)
+            default: return false
+            }
+        }()
+        return lhs.affinity == rhs.affinity && lhs.usesNativeRanges == rhs.usesNativeRanges
+            && lhs.logicalPrimaryAfterTextEdit == rhs.logicalPrimaryAfterTextEdit
+            && sourceMatches
             && lhs.selections.elementsEqual(rhs.selections) {
                 $0.range == $1.range && $0.isPrimary == $1.isPrimary
             }
@@ -149,6 +169,7 @@ extension NativeEditorTextView {
     ) -> Bool {
         let merged = multiClampedSelections(snapshot.selections)
         let primary = merged.first(where: { $0.isPrimary }) ?? merged.last ?? (range: NSRange(location: 0, length: 0), isPrimary: true)
+        textEditLogicalPrimary = nil
         if let proof {
             guard !skipPrimaryAffinity, !hasMarkedText(), !isWritingToolsActive,
                   proof.source.utf16.elementsEqual(string.utf16), proof.declaredPrimary.length > 0,
@@ -213,8 +234,15 @@ extension NativeEditorTextView {
             else { return false }
         }
 
-        guard let proof else { return true }
-        return restoreOccurrenceLogicalPrimary(from: snapshot, declaredPrimary: proof.declaredPrimary)
+        if let proof {
+            return restoreOccurrenceLogicalPrimary(from: snapshot, declaredPrimary: proof.declaredPrimary)
+        }
+        if let primary = snapshot.logicalPrimaryAfterTextEdit {
+            // Source/session cleanup happened in didChangeText. This is now a
+            // selection-only handoff of one exact Core primary, never a session.
+            return restoreTextEditLogicalPrimary(from: snapshot, declaredPrimary: primary)
+        }
+        return true
     }
 
     private func markedBacktickSkipsAffinity(for range: NSRange) -> Bool {
@@ -301,13 +329,15 @@ extension NativeEditorTextView {
         usesNativeRanges: Bool? = nil,
         redo: MultiSelectionSnapshot? = nil,
         afterSnapshot: MultiSelectionSnapshot? = nil,
-        acceptedMarkedBacktick: AcceptedMarkedBacktick? = nil
+        acceptedMarkedBacktick: AcceptedMarkedBacktick? = nil,
+        preservingBacktickLogicalPrimary: Bool = false
     ) -> Bool {
         let outcome = performMultiApply(
             spans, after: after, undoable: undoable, coalesce: coalesce,
             skipPrimaryAffinity: skipPrimaryAffinity,
             usesNativeRanges: usesNativeRanges, redo: redo,
-            afterSnapshot: afterSnapshot, acceptedMarkedBacktick: acceptedMarkedBacktick
+            afterSnapshot: afterSnapshot, acceptedMarkedBacktick: acceptedMarkedBacktick,
+            preservingBacktickLogicalPrimary: preservingBacktickLogicalPrimary
         )
         // performMultiApply has closed its suppression/application scope. An
         // immediately invoked test inverse therefore has its own operation.
@@ -317,7 +347,9 @@ extension NativeEditorTextView {
             undoManager?.registerUndo(withTarget: self) { targetView in
                 targetView.multiApply(
                     inverse.spans, after: target.selections,
-                    redo: redo, afterSnapshot: target
+                    redo: redo, afterSnapshot: target,
+                    preservingBacktickLogicalPrimary: redo.logicalPrimaryAfterTextEdit != nil
+                        || target.logicalPrimaryAfterTextEdit != nil
                 )
             }
         }
@@ -338,9 +370,19 @@ extension NativeEditorTextView {
         usesNativeRanges: Bool?,
         redo: MultiSelectionSnapshot?,
         afterSnapshot: MultiSelectionSnapshot?,
-        acceptedMarkedBacktick: AcceptedMarkedBacktick?
+        acceptedMarkedBacktick: AcceptedMarkedBacktick?,
+        preservingBacktickLogicalPrimary: Bool
     ) -> MultiApplyOutcome {
-        let before = multiSelectionSnapshot
+        var before = multiSelectionSnapshot
+        let ranges = selectedRanges.map(\.rangeValue)
+        let livePrimary = validatedOccurrenceLogicalPrimary(ranges: ranges)
+            ?? validatedTextEditLogicalPrimary(ranges: ranges)
+        if preservingBacktickLogicalPrimary, let livePrimary {
+            // Read the semantic primary BEFORE ordinary text-change lifecycle
+            // cleanup erases its occurrence owner. This is not a session proof.
+            before.logicalPrimaryAfterTextEdit = livePrimary
+            before.textEditSource = string
+        }
         var destination = afterSnapshot ?? MultiSelectionSnapshot(
             selections: after, affinity: before.affinity,
             usesNativeRanges: usesNativeRanges ?? before.usesNativeRanges
@@ -348,6 +390,10 @@ extension NativeEditorTextView {
         if acceptedMarkedBacktick != nil {
             destination.affinity = before.affinity
             destination.usesNativeRanges = before.usesNativeRanges
+        }
+        if afterSnapshot == nil, preservingBacktickLogicalPrimary {
+            destination.logicalPrimaryAfterTextEdit = livePrimary
+            destination.textEditSource = string
         }
         let isMarker = { (span: MultiSpan) in span.range.length == 0 && span.replacement.isEmpty }
         let markersOnly = spans.allSatisfy(isMarker)
@@ -358,6 +404,8 @@ extension NativeEditorTextView {
         if let acceptedMarkedBacktick, !markedBacktickPreconditionIsCurrent(acceptedMarkedBacktick) {
             return MultiApplyOutcome()
         }
+        // Ordinary textDidChange still ends occurrence session ownership.
+        // Only the Core edit's serialized primary rides its exact restoration.
         let priorApplying = multiApplying
         let allowedUndo = allowsUndo
         let wasSuppressing = editorCoordinator?.multiSuppressAppKitUndo ?? false

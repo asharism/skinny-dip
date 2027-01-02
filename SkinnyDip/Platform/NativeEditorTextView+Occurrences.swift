@@ -464,17 +464,18 @@ extension NativeEditorTextView {
     }
 
     func exactOccurrenceSnapshotsEqual(_ lhs: MultiSelectionSnapshot, _ rhs: MultiSelectionSnapshot) -> Bool {
+        let leftPrimary = lhs.selections.filter(\.isPrimary)
+        let rightPrimary = rhs.selections.filter(\.isPrimary)
         guard lhs.affinity == rhs.affinity,
               lhs.usesNativeRanges == rhs.usesNativeRanges,
               lhs.selections.count == rhs.selections.count,
               Set(lhs.selections.map(\.range)).count == lhs.selections.count,
               Set(rhs.selections.map(\.range)).count == rhs.selections.count,
-              lhs.selections.filter(\.isPrimary).count == 1,
-              rhs.selections.filter(\.isPrimary).count == 1,
+              leftPrimary.count == 1,
+              rightPrimary.count == 1,
               Set(lhs.selections.map(\.range)) == Set(rhs.selections.map(\.range))
         else { return false }
-        return lhs.selections.first(where: \.isPrimary)?.range == rhs.selections.first(where: \.isPrimary)?.range
-            && lhs.selections.first(where: \.isPrimary)?.isPrimary == rhs.selections.first(where: \.isPrimary)?.isPrimary
+        return leftPrimary[0].range == rightPrimary[0].range
     }
 
     /// Lazily derive one verified Select All prefix only when Undo needs it.
@@ -590,6 +591,67 @@ extension NativeEditorTextView {
     struct OccurrenceLogicalPrimaryProof {
         let source: String
         let declaredPrimary: NSRange
+    }
+
+    struct TextEditLogicalPrimaryDeclaration {
+        let primary: NSRange
+        let ranges: Set<NSRange>
+        let source: String
+        let affinity: NSSelectionAffinity
+    }
+
+    func validatedTextEditLogicalPrimary(ranges: [NSRange]) -> NSRange? {
+        guard let declaration = textEditLogicalPrimary,
+              occurrenceSelectionOwner == nil, occurrenceTerm == nil,
+              occurrenceAdded.isEmpty, occurrenceSearchCursor == nil,
+              occurrenceSelectionHistory.isEmpty, occurrenceSelectAllHistory == nil,
+              occurrenceRestartSeed == nil, multiExtras.isEmpty,
+              ranges.count > 1, ranges.count == declaration.ranges.count,
+              Set(ranges) == declaration.ranges,
+              declaration.source.utf16.elementsEqual(string.utf16),
+              declaration.affinity == selectionAffinity,
+              declaration.primary.length > 0,
+              declaration.ranges.contains(declaration.primary),
+              selectedRange() != declaration.primary
+        else { return nil }
+        return declaration.primary
+    }
+
+    /// A serialized Core selection identity, not an occurrence session proof.
+    /// Every member and the new Source are read back before this is admitted.
+    func restoreTextEditLogicalPrimary(
+        from snapshot: MultiSelectionSnapshot, declaredPrimary: NSRange
+    ) -> Bool {
+        let actual = selectedRanges.map(\.rangeValue)
+        guard snapshot.usesNativeRanges, declaredPrimary.length > 0,
+              declaredPrimary != selectedRange(),
+              snapshot.selections.filter(\.isPrimary).map(\.range) == [declaredPrimary],
+              snapshot.textEditSource?.utf16.elementsEqual(string.utf16) == true,
+              actual.count > 1, actual.count == snapshot.selections.count,
+              Set(actual) == Set(snapshot.selections.map(\.range)),
+              snapshot.selections.allSatisfy { $0.range.length > 0 },
+              multiExtras.isEmpty, selectionAffinity == snapshot.affinity
+        else { return false }
+        // End the exact session explicitly, even while the Backtick
+        // transaction suppresses the coordinator's ordinary selection cleanup.
+        occurrenceRestartSeed = nil
+        occurrenceSelectionOwner = nil
+        textEditLogicalPrimary = nil
+        occurrenceTerm = nil
+        occurrenceAdded = []
+        occurrenceSearchCursor = nil
+        clearOccurrenceSelectionHistory()
+        textEditLogicalPrimary = TextEditLogicalPrimaryDeclaration(
+            primary: declaredPrimary, ranges: Set(actual),
+            source: string, affinity: selectionAffinity
+        )
+        guard validatedTextEditLogicalPrimary(ranges: actual) == declaredPrimary,
+              multiSelectionSnapshot.selections.filter(\.isPrimary).map(\.range) == [declaredPrimary]
+        else {
+            textEditLogicalPrimary = nil
+            return false
+        }
+        return true
     }
 
     struct LogicalOccurrenceSnapshot {
@@ -891,6 +953,7 @@ extension NativeEditorTextView {
             return
         }
         if !occurrenceApplying {
+            textEditLogicalPrimary = nil
             if affinity != selectionAffinity { clearOccurrenceSelectionHistory() }
             // Invalidate from the original request before a mixed projection.
             occurrenceSelectionOwner = nil
@@ -924,6 +987,7 @@ extension NativeEditorTextView {
     override func setSelectedRange(_ range: NSRange, affinity: NSSelectionAffinity, stillSelecting: Bool) {
         let unchanged = occurrenceSelectionsAreUnchanged([(range, true)], affinity: affinity)
         if !occurrenceApplying, !unchanged {
+            textEditLogicalPrimary = nil
             if affinity != selectionAffinity { clearOccurrenceSelectionHistory() }
             occurrenceSelectionOwner = nil
             occurrenceSessionEndedByExternalSelection()
@@ -1046,6 +1110,7 @@ extension NativeEditorTextView {
     /// With no open session, this also discards an unconsumed seed: two Source
     /// replacements do not resurrect a session from the first one's content.
     func occurrenceSessionEndedByExternalReplacement(seed: OccurrenceRestartSeed?) {
+        textEditLogicalPrimary = nil
         occurrenceSelectionOwner = nil
         occurrenceRestartSeed = seed
         occurrenceTerm = nil
@@ -1059,6 +1124,7 @@ extension NativeEditorTextView {
     func occurrenceSessionEndedByExternalSelection() {
         guard !occurrenceApplying else { return }
         occurrenceRestartSeed = nil
+        textEditLogicalPrimary = nil
         occurrenceSelectionOwner = nil
         occurrenceTerm = nil
         occurrenceAdded = []

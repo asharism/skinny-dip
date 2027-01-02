@@ -46,6 +46,109 @@ struct BacktickTypingTests {
         #expect(exact.selections[exact.primaryIndex] == 11..<16)
     }
 
+    @Test(arguments: [0, 1]) func adjacentCaretSkipAndLiteralCollideOnce(_ primaryIndex: Int) throws {
+        let state = EditorState(text: "x ``y", selections: [3..<3, 4..<4], primaryIndex: primaryIndex)
+        let skip = try #require(MarkdownEditing.typeBacktick(EditorState(text: state.text, selection: 3..<3)))
+        #expect(skip.spans == [TextEdit.Span(range: 4..<4, replacement: "")])
+        let edit = try #require(MarkdownEditing.typeBacktick(in: state))
+        // One real insertion lands at 4. The skip retains its own destination.
+        #expect(edit.spans == [TextEdit.Span(range: 4..<4, replacement: "`")])
+        #expect(edit.selections == [4..<4, 5..<5])
+        #expect(edit.primaryIndex == primaryIndex)
+        let after = edit.applied(to: state)
+        #expect(after == EditorState(
+            text: "x ```y", selections: [4..<4, 5..<5], primaryIndex: primaryIndex
+        ))
+        #expect(edit.inverse(from: state).applied(to: after) == state)
+    }
+
+    @Test(arguments: [0, 1]) func skipAndNonemptySelectionWrapRetainCasePreservation(_ primaryIndex: Int) throws {
+        let state = EditorState(text: "x ``y", selections: [3..<3, 4..<5], primaryIndex: primaryIndex)
+        let edit = try #require(MarkdownEditing.typeBacktick(in: state))
+        // This is still an ordinary wrap, not a replacement of the selected y.
+        #expect(edit.spans == [
+            TextEdit.Span(range: 4..<4, replacement: "`"),
+            TextEdit.Span(range: 5..<5, replacement: "`"),
+        ])
+        #expect(edit.selections == [4..<4, 5..<6])
+        #expect(edit.primaryIndex == primaryIndex)
+        let after = edit.applied(to: state)
+        #expect(after == EditorState(
+            text: "x ```y`", selections: [4..<4, 5..<6], primaryIndex: primaryIndex
+        ))
+        #expect(edit.inverse(from: state).applied(to: after) == state)
+        #expect(MarkdownEditing.combine(MarkdownEditing.typeBacktick, in: state) == nil)
+    }
+
+    @Test(arguments: [0, 1, 2]) func precedingInsertionRebasesCollidedDestinationsAndInverse(_ primaryIndex: Int) throws {
+        let state = EditorState(
+            text: "a , x ``y", selections: [1..<1, 7..<7, 8..<8], primaryIndex: primaryIndex
+        )
+        let edit = try #require(MarkdownEditing.typeBacktick(in: state))
+        #expect(edit.spans == [
+            TextEdit.Span(range: 1..<1, replacement: "`"),
+            TextEdit.Span(range: 8..<8, replacement: "`"),
+        ])
+        let after = edit.applied(to: state)
+        #expect(after == EditorState(
+            text: "a` , x ```y", selections: [2..<2, 9..<9, 10..<10], primaryIndex: primaryIndex
+        ))
+        #expect(edit.inverse(from: state).applied(to: after) == state)
+    }
+
+    @Test func nonemptySkipAndSameByteReplacementRemainOverlappingWrites() {
+        let state = EditorState(text: "x ``y", selections: [3..<3, 4..<5], primaryIndex: 1)
+        let command = { (selection: EditorState) in
+            selection.selection == 3..<3
+                ? TextEdit(range: 4..<5, replacement: "", selection: 4..<5)
+                : TextEdit(range: 4..<5, replacement: "y", selection: 5..<6)
+        }
+        #expect(MarkdownEditing.combine(command, in: state) == nil)
+        #expect(MarkdownEditing.combineBacktick(command, in: state, rawCode: MarkdownRawCode(state.text)) == nil)
+    }
+
+    @Test func ordinaryCombineRetainsAllRealOverlapDeclines() {
+        let state = EditorState(text: "x ``y", selections: [3..<3, 4..<4], primaryIndex: 0)
+        #expect(MarkdownEditing.combine({ selection in
+            selection.selection == 3..<3 ? TextEdit.select(4..<4) :
+                TextEdit(range: 4..<4, replacement: "x", selection: 5..<5)
+        }, in: state) == nil)
+        #expect(MarkdownEditing.combineBacktick({ selection in
+            selection.selection == 3..<3 ? TextEdit.select(4..<4) :
+                TextEdit(range: 4..<4, replacement: "x", selection: 5..<5)
+        }, in: state, rawCode: MarkdownRawCode(state.text)) == nil)
+        #expect(MarkdownEditing.combineBacktick({ selection in
+            selection.selection == 3..<3 ? TextEdit.select(4..<4) :
+                TextEdit(range: 4..<4, replacement: "`", selection: 5..<5)
+        }, in: state, rawCode: MarkdownRawCode(state.text)) != nil) // The actual Backtick skip and literal may combine.
+        #expect(MarkdownEditing.combineBacktick({ selection in
+            selection.selection == 3..<3 ? TextEdit(range: 4..<5, replacement: "`", selection: 5..<5) :
+                TextEdit(range: 4..<4, replacement: "`", selection: 5..<5)
+        }, in: state, rawCode: MarkdownRawCode(state.text)) == nil)
+        #expect(MarkdownEditing.combineBacktick({ selection in
+            selection.selection == 3..<3 ? TextEdit(range: 3..<5, replacement: "`", selection: 4..<4) :
+                TextEdit(range: 4..<4, replacement: "`", selection: 5..<5)
+        }, in: state, rawCode: MarkdownRawCode(state.text)) == nil)
+        #expect(MarkdownEditing.combine({ _ in .select(4..<4) }, in: state) == nil)
+        #expect(MarkdownEditing.combineBacktick({ _ in
+            TextEdit(range: 4..<4, replacement: "`", selection: 5..<5)
+        }, in: state, rawCode: MarkdownRawCode(state.text)) == nil)
+        #expect(MarkdownEditing.typeBacktick(EditorState(
+            text: "x a", selections: [2..<2, 3..<3], primaryIndex: 0
+        )) == nil)
+    }
+
+    @Test func duplicateCloserCaretsCannotCoalesceAroundOneLiteral() {
+        let state = EditorState(text: "x ``y", selections: [3..<3, 3..<3, 4..<4], primaryIndex: 2)
+        let command = { (selection: EditorState) in
+            selection.selection == 3..<3
+                ? TextEdit.select(4..<4)
+                : TextEdit(range: 4..<4, replacement: "`", selection: 5..<5)
+        }
+        #expect(MarkdownEditing.combineBacktick(command, in: state, rawCode: MarkdownRawCode(state.text)) == nil)
+        #expect(MarkdownEditing.typeBacktick(in: state) == nil)
+    }
+
     @Test func multiLineSelectionWrapsLiterally() {
         fixture("one ‹two\nthree› four", "one `‹two\nthree›` four")
         fixture("‹café›", "`‹café›`")

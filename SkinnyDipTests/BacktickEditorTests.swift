@@ -688,6 +688,92 @@ struct BacktickEditorTests {
         #expect(!textView.multiApplying)
     }
 
+    @Test(arguments: [0, 1]) func adjacentCaretSkipAndLiteralCollisionUsesOneNativeProposal(_ primaryIndex: Int) async throws {
+        let harness = makeHarness(text: "x ``y")
+        defer { harness.teardown() }
+        let textView = try harness.focus()
+        let primary = primaryIndex == 0 ? 3 : 4
+        textView.setSelectedRange(NSRange(location: primary, length: 0))
+        textView.multiExtras = [NSRange(location: primaryIndex == 0 ? 4 : 3, length: 0)]
+        let before = textView.multiSelectionSnapshot
+        let core = coreState(textView)
+        #expect(core.selections == [3..<3, 4..<4])
+        #expect(core.primaryIndex == primaryIndex)
+        let edit = try #require(MarkdownEditing.typeBacktick(in: core))
+        #expect(edit.spans == [TextEdit.Span(range: 4..<4, replacement: "`")])
+        #expect(edit.selections == [4..<4, 5..<5])
+        #expect(edit.primaryIndex == primaryIndex)
+        let proposals = harness.coordinator.nativeLiteralDelegateCallCount
+        let registrations = try #require(harness.undoRegistrationCount)
+        let expectedPrimary = NSRange(location: primaryIndex == 0 ? 4 : 5, length: 0)
+        let expectedExtra = NSRange(location: primaryIndex == 0 ? 5 : 4, length: 0)
+        let assertForward = {
+            #expect(textView.string == "x ```y")
+            #expect(carets(textView) == [4, 5])
+            #expect(textView.selectedRange() == expectedPrimary)
+            #expect(textView.multiExtras == [expectedExtra])
+            #expect(textView.multiSelections.filter(\.isPrimary).map(\.range) == [expectedPrimary])
+        }
+
+        try type("`", harness)
+        assertForward()
+        #expect(harness.coordinator.nativeLiteralDelegateCallCount == proposals + 1)
+        #expect(textView.debugBacktickOneTickLiteralProposalCount == 0)
+        #expect(harness.undoRegistrationCount == registrations + 1)
+
+        textView.undoManager?.undo()
+        #expect(textView.string == "x ``y")
+        #expect(textView.multiSelectionSnapshotsEqual(textView.multiSelectionSnapshot, before))
+        textView.undoManager?.redo()
+        assertForward()
+    }
+
+    @Test(arguments: [0, 1]) func skipBesideNonemptyRangeRetainsBothWrapProposals(_ primaryIndex: Int) async throws {
+        let harness = makeHarness(text: "x ``y")
+        defer { harness.teardown() }
+        let textView = try harness.focus()
+        let selected = NSRange(location: 4, length: 1)
+        let caret = NSRange(location: 3, length: 0)
+        textView.setSelectedRange(primaryIndex == 0 ? caret : selected)
+        textView.multiExtras = [primaryIndex == 0 ? selected : caret]
+        let before = textView.multiSelectionSnapshot
+        let core = coreState(textView)
+        #expect(core.selections == [3..<3, 4..<5])
+        #expect(core.primaryIndex == primaryIndex)
+        let edit = try #require(MarkdownEditing.typeBacktick(in: core))
+        #expect(edit.spans == [
+            TextEdit.Span(range: 4..<4, replacement: "`"),
+            TextEdit.Span(range: 5..<5, replacement: "`"),
+        ])
+        #expect(edit.selections == [4..<4, 5..<6])
+        #expect(edit.primaryIndex == primaryIndex)
+        let proposals = harness.coordinator.nativeLiteralDelegateCallCount
+        let registrations = try #require(harness.undoRegistrationCount)
+        let expectedPrimary = primaryIndex == 0
+            ? NSRange(location: 4, length: 0) : NSRange(location: 5, length: 1)
+        let expectedExtra = primaryIndex == 0
+            ? NSRange(location: 5, length: 1) : NSRange(location: 4, length: 0)
+        let assertForward = {
+            #expect(textView.string == "x ```y`")
+            #expect(textView.selectedRange() == expectedPrimary)
+            #expect(textView.multiExtras == [expectedExtra])
+            #expect(textView.multiSelections.map {
+                [$0.range.location, $0.range.length, $0.isPrimary ? 1 : 0]
+            } == (primaryIndex == 0 ? [[4, 0, 1], [5, 1, 0]] : [[4, 0, 0], [5, 1, 1]]))
+        }
+
+        try type("`", harness)
+        assertForward()
+        #expect(harness.coordinator.nativeLiteralDelegateCallCount == proposals + 2)
+        #expect(harness.undoRegistrationCount == registrations + 1)
+
+        textView.undoManager?.undo()
+        #expect(textView.string == "x ``y")
+        #expect(textView.multiSelectionSnapshotsEqual(textView.multiSelectionSnapshot, before))
+        textView.undoManager?.redo()
+        assertForward()
+    }
+
     @Test func oneHundredMixedNativeLinesRoundTripEveryRangeInOneUndo() throws {
         var originals = (0..<100).map { "item \($0)" }
         // The terminal pair caret is after this space, at EOF. Every other
