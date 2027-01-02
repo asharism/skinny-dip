@@ -1161,6 +1161,9 @@ extension NativeEditorTextView {
         let wasOccurrenceApplying = occurrenceApplying
         if unchanged { occurrenceApplying = true }
         super.setSelectedRange(range, affinity: affinity, stillSelecting: stillSelecting)
+#if DEBUG
+        nativeEditorTrace("AFFINITY phase:setter-readback requested:\(range) requestedAffinity:\(affinity.rawValue) stillSelecting:\(stillSelecting) \(debugNativeTraceState)")
+#endif
         occurrenceApplying = wasOccurrenceApplying
         if !multiApplying {
             _ = requestUpstreamHardLFProjectionAfterSetter(
@@ -1182,35 +1185,74 @@ extension NativeEditorTextView {
         range requested: NSRange, affinity: NSSelectionAffinity,
         stillSelecting: Bool, admittingOwnedSnapshot: Bool = false
     ) -> HardLFAffinityProjectionOutcome {
+#if DEBUG
+        nativeEditorTrace("AFFINITY phase:entry requested:\(requested) requestedAffinity:\(affinity.rawValue) stillSelecting:\(stillSelecting) admitsOwnedSnapshot:\(admittingOwnedSnapshot) correcting:\(correctingHardLFUpstreamAffinity) occurrenceApplying:\(occurrenceApplying) \(debugNativeTraceState)")
+#endif
         guard affinity == .upstream, !stillSelecting,
               !correctingHardLFUpstreamAffinity, !hasMarkedText(), !isWritingToolsActive,
               requested.length == 0, selectedRange() == requested
-        else { return .notEligible }
+        else {
+#if DEBUG
+            nativeEditorTrace("AFFINITY phase:return-notEligible:admission requested:\(requested) affinity:\(affinity.rawValue) \(debugNativeTraceState)")
+#endif
+            return .notEligible
+        }
         // Extra carets or non-LF text do not undo an already-correct affinity.
         if selectionAffinity == .upstream {
+#if DEBUG
+            nativeEditorTrace("AFFINITY phase:return-existing-upstream outcome:\(selectedRanges.map(\.rangeValue) == [requested] ? "retained" : "nativeMismatch") \(debugNativeTraceState)")
+#endif
             return selectedRanges.map(\.rangeValue) == [requested] ? .retained : .nativeMismatch
         }
         guard requested.location > 0,
               requested.location <= (string as NSString).length,
               (string as NSString).character(at: requested.location - 1) == 0x0A,
               multiExtras.isEmpty, selectedRanges.map(\.rangeValue) == [requested]
-        else { return .notEligible }
+        else {
+#if DEBUG
+            nativeEditorTrace("AFFINITY phase:return-notEligible:hardLF \(debugNativeTraceState)")
+#endif
+            return .notEligible
+        }
         if !admittingOwnedSnapshot {
-            guard !multiApplying, !occurrenceApplying else { return .notEligible }
+            guard !multiApplying, !occurrenceApplying else {
+#if DEBUG
+                nativeEditorTrace("AFFINITY phase:return-notEligible:applying \(debugNativeTraceState)")
+#endif
+                return .notEligible
+            }
         }
         // A selected-range setter already proves correct affinity where it has
         // one native range. Extra-caret snapshots are checked by their caller.
-        if !admittingOwnedSnapshot, selectionAffinity == .upstream { return .retained }
+        if !admittingOwnedSnapshot, selectionAffinity == .upstream {
+#if DEBUG
+            nativeEditorTrace("AFFINITY phase:return-retained:setter-upstream \(debugNativeTraceState)")
+#endif
+            return .retained
+        }
         guard selectionAffinity == .downstream,
               let layout = textLayoutManager, layout.textSelections.count == 1,
               let content = layout.textContentManager
-        else { return .nativeMismatch }
+        else {
+#if DEBUG
+            nativeEditorTrace("AFFINITY phase:return-nativeMismatch:layout \(debugNativeTraceState)")
+#endif
+            return .nativeMismatch
+        }
         let current = layout.textSelections[0]
         guard !current.isTransient, current.secondarySelectionLocation == nil,
               current.affinity == .downstream, current.textRanges.count == 1,
               content.offset(from: layout.documentRange.location, to: current.textRanges[0].location) == requested.location,
               content.offset(from: current.textRanges[0].location, to: current.textRanges[0].endLocation) == 0
-        else { return .nativeMismatch }
+        else {
+#if DEBUG
+            nativeEditorTrace("AFFINITY phase:return-nativeMismatch:current currentAffinity:\(current.affinity.rawValue) transient:\(current.isTransient) secondary:\(String(describing: current.secondarySelectionLocation)) ranges:\(current.textRanges.count) \(debugNativeTraceState)")
+#endif
+            return .nativeMismatch
+        }
+#if DEBUG
+        nativeEditorTrace("AFFINITY phase:pre-projection admittedGuards:true requested:\(requested) currentAffinity:\(current.affinity.rawValue) transient:\(current.isTransient) secondaryNil:\(current.secondarySelectionLocation == nil) ranges:\(current.textRanges.count) granularity:\(current.granularity.rawValue) logical:\(current.isLogical) anchor:\(current.anchorPositionOffset) \(debugNativeTraceState)")
+#endif
 
         // Reuse the one real TextKit range and preserve selection navigation
         // and typing metadata. Public SDK evidence does not guarantee that this
@@ -1224,8 +1266,14 @@ extension NativeEditorTextView {
         candidate.isLogical = current.isLogical
         candidate.secondarySelectionLocation = nil
         candidate.typingAttributes = selectionTypingAttributes
+#if DEBUG
+        nativeEditorTrace("AFFINITY phase:candidate affinity:\(candidate.affinity.rawValue) transient:\(candidate.isTransient) ranges:\(candidate.textRanges.count) granularity:\(candidate.granularity.rawValue) logical:\(candidate.isLogical) anchor:\(candidate.anchorPositionOffset)")
+#endif
         correctingHardLFUpstreamAffinity = true
         layout.textSelections = [candidate]
+#if DEBUG
+        nativeEditorTrace("AFFINITY phase:assignment-readback after0Affinity:\(layout.textSelections.first?.affinity.rawValue ?? -1) after0Transient:\(layout.textSelections.first?.isTransient == true) selectedRange:\(selectedRange()) selectionAffinity:\(selectionAffinity.rawValue) correcting:\(correctingHardLFUpstreamAffinity) \(debugNativeTraceState)")
+#endif
         correctingHardLFUpstreamAffinity = false
         if !NSDictionary(dictionary: viewTypingAttributes).isEqual(to: typingAttributes) {
             typingAttributes = viewTypingAttributes
@@ -1245,7 +1293,15 @@ extension NativeEditorTextView {
               content.offset(from: after[0].textRanges[0].location, to: after[0].textRanges[0].endLocation) == 0,
               NSDictionary(dictionary: after[0].typingAttributes).isEqual(to: selectionTypingAttributes),
               NSDictionary(dictionary: viewTypingAttributes).isEqual(to: typingAttributes)
-        else { return .nativeMismatch }
+        else {
+#if DEBUG
+            nativeEditorTrace("AFFINITY phase:return-nativeMismatch:projection after0Affinity:\(after.first?.affinity.rawValue ?? -1) after0Transient:\(after.first?.isTransient == true) \(debugNativeTraceState)")
+#endif
+            return .nativeMismatch
+        }
+#if DEBUG
+        nativeEditorTrace("AFFINITY phase:return-retained:projection after0Affinity:\(after[0].affinity.rawValue) \(debugNativeTraceState)")
+#endif
         return .retained
     }
 
@@ -1341,11 +1397,32 @@ extension NativeEditorTextView {
     }
 }
 #if DEBUG
-/// Opt-in native-owner checkpoints. Ordinary input and tests do no logging
-/// or event spinning; the Captain enables this for the exact-head trace.
+extension NativeEditorTextView {
+    /// Complete native readback, identical for every phase of one event.
+    /// This temporary diagnostic head deliberately includes full short Source
+    /// fixtures rather than a prefix that could hide a marker transition.
+    var debugNativeTraceState: String {
+        "source:\(string.debugDescription) marked:\(hasMarkedText()) markedRange:\(markedRange()) selectedRanges:\(selectedRanges.map(\.rangeValue)) extras:\(multiExtras) affinity:\(selectionAffinity.rawValue) layoutCount:\(textLayoutManager?.textSelections.count ?? -1) layoutAffinity:\(textLayoutManager?.textSelections.first?.affinity.rawValue ?? -1) applying:\(multiApplying) tools:\(isWritingToolsActive) undoGroup:\(undoManager?.groupingLevel ?? -1) canUndo:\(undoManager?.canUndo ?? false) canRedo:\(undoManager?.canRedo ?? false)"
+    }
+}
+
+/// Temporary observability revision: unconditional for this DEBUG-only head.
+/// The final repair must restore opt-in/no-routine-log behavior. No stdout,
+/// environment, or xcresult retention is assumed by this sink.
 func nativeEditorTrace(_ message: String) {
-    guard ProcessInfo.processInfo.environment["SKINNYDIP_BACKTICK_TRACE"] == "1" else { return }
-    FileHandle.standardError.write(Data((message + "\n").utf8))
+    let line = "SKINNYDIP_BACKTICK_EVENT pid:\(ProcessInfo.processInfo.processIdentifier) timestamp:\(ISO8601DateFormatter().string(from: Date())) \(message)"
+    let data = Data((line + "\n").utf8)
+    NSLog("%@", line)
+    FileHandle.standardError.write(data)
+    let url = FileManager.default.temporaryDirectory.appendingPathComponent("SkinnyDipBacktickTrace.log")
+    if !FileManager.default.fileExists(atPath: url.path) {
+        FileManager.default.createFile(atPath: url.path, contents: nil)
+    }
+    if let handle = try? FileHandle(forWritingTo: url) {
+        try? handle.seekToEnd()
+        try? handle.write(contentsOf: data)
+        try? handle.close()
+    }
 }
 #endif
 #endif

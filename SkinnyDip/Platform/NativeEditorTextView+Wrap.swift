@@ -13,6 +13,12 @@ extension NativeEditorTextView {
     /// Only a key press wraps. Paste and other programmatic inserts call
     /// `insertText` too, but never inside `keyDown`, so they replace as usual.
     override func keyDown(with event: NSEvent) {
+#if DEBUG
+        if event.type == .keyDown, event.characters == "`" {
+            let environment = ProcessInfo.processInfo.environment
+            nativeEditorTrace("MARKED phase:keyDown-entry typed:\(event.characters.debugDescription) ignoringModifiers:\(event.charactersIgnoringModifiers.debugDescription) modifiers:\(event.modifierFlags.rawValue) env_BACKTICK:\(environment["SKINNYDIP_BACKTICK_TRACE"].debugDescription) env_NATIVE:\(environment["SKINNY_NATIVE_TRACE"].debugDescription) env_DIP:\(environment["SKINNYDIP_TRACE"].debugDescription) \(debugNativeTraceState)")
+        }
+#endif
         let outer = isTypingFromKeyboard
         isTypingFromKeyboard = true
         let wasHandlingKeyDown = isHandlingKeyDown
@@ -36,6 +42,9 @@ extension NativeEditorTextView {
             guard let accepted = performMarkedKeyboardBacktickIfApplicable({
                 MarkdownEditing.typeBacktick(in: $0)
             }) else {
+#if DEBUG
+                nativeEditorTrace("MARKED phase:admission-declined \(debugNativeTraceState)")
+#endif
                 // Admission declines before Core or this wrapper can mutate
                 // Source. Only this event resumes, through AppKit exactly once.
                 pendingMarkedBacktick = nil
@@ -53,9 +62,17 @@ extension NativeEditorTextView {
 
     override func insertText(_ string: Any, replacementRange: NSRange) {
         let typed = (string as? String) ?? (string as? NSAttributedString)?.string
+#if DEBUG
+        if isTypingFromKeyboard, typed == "`" {
+            nativeEditorTrace("MARKED phase:insertText-entry replacement:\(replacementRange) event:\(String(describing: markedKeyboardBacktickEvent)) \(debugNativeTraceState)")
+        }
+#endif
         if isTypingFromKeyboard, typed == "`" {
             switch markedKeyboardBacktickEvent {
             case .owned:
+#if DEBUG
+                nativeEditorTrace("MARKED phase:owned-insertText-swallowed typed:\(typed.debugDescription) replacement:\(replacementRange) \(debugNativeTraceState)")
+#endif
                 // The native commit has returned; a re-entrant composition
                 // callback must not create another edit.
                 return
@@ -109,6 +126,11 @@ extension NativeEditorTextView {
 
     override func doCommand(by selector: Selector) {
         if selector == #selector(insertText(_:)), markedKeyboardBacktickEvent != nil {
+#if DEBUG
+            if markedKeyboardBacktickEvent == .owned {
+                nativeEditorTrace("MARKED phase:owned-doCommand-swallowed selector:\(NSStringFromSelector(selector)) \(debugNativeTraceState)")
+            }
+#endif
             guard markedKeyboardBacktickEvent != .declined else {
                 super.doCommand(by: selector)
                 return
@@ -120,6 +142,9 @@ extension NativeEditorTextView {
     }
 
     private func insertLiteralBacktick(replacementRange: NSRange) {
+#if DEBUG
+        nativeEditorTrace("BACKTICK phase:literal-entry replacement:\(replacementRange) \(debugNativeTraceState)")
+#endif
         let before = multiSelectionSnapshot
         let range = replacementRange.location == NSNotFound ? selectedRange() : replacementRange
         // Compute the caret from the replacement's UTF-16 size, never the
@@ -131,6 +156,9 @@ extension NativeEditorTextView {
             after: [after],
             usesNativeRanges: before.usesNativeRanges
         )
+#if DEBUG
+        nativeEditorTrace("BACKTICK phase:literal-exit \(debugNativeTraceState)")
+#endif
     }
 
     @objc func skinnyDipToggleBold(_ sender: Any?) {

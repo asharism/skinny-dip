@@ -178,6 +178,9 @@ extension NativeEditorTextView {
         _ snapshot: MultiSelectionSnapshot, skipPrimaryAffinity: Bool = false,
         restoringOccurrencePrimary proof: OccurrenceLogicalPrimaryProof? = nil
     ) -> Bool {
+#if DEBUG
+        nativeEditorTrace("MULTI phase:restore-entry requestedAffinity:\(snapshot.affinity.rawValue) requested:\(snapshot.selections) skipPrimaryAffinity:\(skipPrimaryAffinity) native:\(snapshot.usesNativeRanges) \(debugNativeTraceState)")
+#endif
         let merged = multiClampedSelections(snapshot.selections)
         let primaryIndex = merged.firstIndex(where: { $0.isPrimary }) ?? merged.indices.last
         let primary = primaryIndex.map { merged[$0] }
@@ -211,6 +214,9 @@ extension NativeEditorTextView {
                     Notification(name: NSTextView.didChangeSelectionNotification, object: self)
                 )
             }
+#if DEBUG
+            nativeEditorTrace("MULTI phase:restore-exit requestedAffinity:\(snapshot.affinity.rawValue) requested:\(snapshot.selections) snapshotEqual:\(multiSelectionSnapshotsEqual(multiSelectionSnapshot, snapshot)) \(debugNativeTraceState)")
+#endif
         }
         if snapshot.usesNativeRanges && merged.allSatisfy({ $0.range.length > 0 })
             // Empty custom selections are restored through their physical
@@ -223,6 +229,9 @@ extension NativeEditorTextView {
                 canonical.map { NSValue(range: $0.range) },
                 affinity: snapshot.affinity, stillSelecting: false
             )
+#if DEBUG
+            nativeEditorTrace("MULTI phase:native-plural-readback \(debugNativeTraceState)")
+#endif
             multiExtras = []
             guard selectedRanges.map(\.rangeValue) == canonical.map(\.range),
                   selectionAffinity == snapshot.affinity
@@ -233,12 +242,18 @@ extension NativeEditorTextView {
                   (pendingMarkedBacktick == nil || markedBacktickSkipsAffinity(for: primary.range)) {
             setSelectedRange(primary.range)
             multiExtras = extras
+#if DEBUG
+            nativeEditorTrace("MULTI phase:skip-affinity-readback \(debugNativeTraceState)")
+#endif
             guard selectedRange() == primary.range,
                   multiExtras == extras
             else { return false }
         } else {
             setSelectedRange(primary.range, affinity: snapshot.affinity, stillSelecting: false)
             multiExtras = extras
+#if DEBUG
+            nativeEditorTrace("MULTI phase:requested-affinity-readback requested:\(snapshot.affinity.rawValue) \(debugNativeTraceState)")
+#endif
             if snapshot.affinity == .upstream && primary.range.length == 0,
                (selectedRange() != primary.range || selectionAffinity != .upstream) {
                 // A matching range and affinity are already correct, even
@@ -354,6 +369,11 @@ extension NativeEditorTextView {
         acceptedMarkedBacktick: AcceptedMarkedBacktick? = nil,
         preservingBacktickLogicalPrimary: Bool = false
     ) -> Bool {
+#if DEBUG
+        defer {
+            nativeEditorTrace("MULTI phase:multiApply-exit \(debugNativeTraceState)")
+        }
+#endif
         let outcome = performMultiApply(
             spans, after: after, undoable: undoable, coalesce: coalesce,
             skipPrimaryAffinity: skipPrimaryAffinity,
@@ -378,8 +398,14 @@ extension NativeEditorTextView {
         if let acceptedMarkedBacktick {
             // Text Undo is already registered above. Do not report exact
             // success for a marked edit whose destination failed readback.
+#if DEBUG
+            nativeEditorTrace("MARKED phase:multiApply-return result:\(outcome.changed && outcome.destinationRestored == true) changed:\(outcome.changed) destinationRestored:\(String(describing: outcome.destinationRestored)) inverseRegistered:\(outcome.inverse != nil) markerOnly:\(acceptedMarkedBacktick.markerOnly) \(debugNativeTraceState)")
+#endif
             return outcome.changed && outcome.destinationRestored == true
         }
+#if DEBUG
+        nativeEditorTrace("MULTI phase:multiApply-return result:\(outcome.changed) destinationRestored:\(String(describing: outcome.destinationRestored)) inverseRegistered:\(outcome.inverse != nil) \(debugNativeTraceState)")
+#endif
         return outcome.changed
     }
 
@@ -444,9 +470,15 @@ extension NativeEditorTextView {
         // these fields empty.
         guard !markersOnly || acceptedMarkedBacktick != nil else {
             multiRestoreSelections(destination, skipPrimaryAffinity: skipPrimaryAffinity)
+#if DEBUG
+            nativeEditorTrace("MULTI phase:return:selection-only \(debugNativeTraceState)")
+#endif
             return MultiApplyOutcome()
         }
         if let acceptedMarkedBacktick, !markedBacktickPreconditionIsCurrent(acceptedMarkedBacktick) {
+#if DEBUG
+            nativeEditorTrace("MARKED phase:precondition-refused-before-apply expected:\(acceptedMarkedBacktick.snapshot) marked:\(acceptedMarkedBacktick.markedRange) \(debugNativeTraceState)")
+#endif
             return MultiApplyOutcome()
         }
         // Ordinary textDidChange still ends occurrence session ownership.
@@ -465,6 +497,9 @@ extension NativeEditorTextView {
             editorCoordinator?.textViewDidChangeSelection(
                 Notification(name: NSTextView.didChangeSelectionNotification, object: self)
             )
+#if DEBUG
+            nativeEditorTrace("MULTI phase:perform-return changed:\(outcome.changed) destinationRestored:\(String(describing: outcome.destinationRestored)) inverseRegistered:\(outcome.inverse != nil) \(debugNativeTraceState)")
+#endif
         }
         let ordered = spans.enumerated()
             .sorted { ($0.element.range.location, $0.offset) > ($1.element.range.location, $1.offset) }
@@ -489,7 +524,10 @@ extension NativeEditorTextView {
         if let acceptedMarkedBacktick {
             let beforeSelection = multiSelectionSnapshot
             guard multiSelectionSnapshotsEqual(beforeSelection, acceptedMarkedBacktick.snapshot)
-            else { return outcome }
+            else {
+                nativeEditorTrace("MARKED phase:preflight-snapshot-refused expected:\(acceptedMarkedBacktick.snapshot) \(debugNativeTraceState)")
+                return outcome
+            }
             debugBacktickOneTickNoOpMarkerCount += ordered.filter(isMarker).count
             debugBacktickOneTickLiteralProposalCount += proposals.count
         }
@@ -501,20 +539,27 @@ extension NativeEditorTextView {
         editorCoordinator?.debugBeginTextProposalBatch()
 #endif
         let accepted = proposals.map {
-            shouldChangeText(in: $0.range, replacementString: $0.replacement)
+#if DEBUG
+            nativeEditorTrace("MARKED phase:proposal-before range:\($0.range) replacement:\($0.replacement.debugDescription) \(debugNativeTraceState)")
+#endif
+            let accepted = shouldChangeText(in: $0.range, replacementString: $0.replacement)
+#if DEBUG
+            nativeEditorTrace("MARKED phase:proposal-after range:\($0.range) replacement:\($0.replacement.debugDescription) accepted:\(accepted) \(debugNativeTraceState)")
+#endif
+            return accepted
         }
 #if DEBUG
         editorCoordinator?.debugEndTextProposalBatch()
 #endif
         guard accepted.allSatisfy({ $0 }) else {
 #if DEBUG
-            nativeEditorTrace("MARKED phase:delegate-refused accepted:\(accepted) marked:\(markedRange()) selected:\(selectedRanges.map(\.rangeValue)) extras:\(multiExtras)")
+            nativeEditorTrace("MARKED phase:delegate-refused accepted:\(accepted) \(debugNativeTraceState)")
 #endif
             return outcome
         }
         if let acceptedMarkedBacktick {
 #if DEBUG
-            nativeEditorTrace("MARKED phase:before-unmark current:\(markedBacktickPreconditionIsCurrent(acceptedMarkedBacktick)) handling:\(isHandlingKeyDown) owned:\(markedKeyboardBacktickEvent == .owned)")
+            nativeEditorTrace("MARKED phase:before-unmark current:\(markedBacktickPreconditionIsCurrent(acceptedMarkedBacktick)) handling:\(isHandlingKeyDown) owned:\(markedKeyboardBacktickEvent == .owned) \(debugNativeTraceState)")
 #endif
             guard markedBacktickPreconditionIsCurrent(acceptedMarkedBacktick),
                   isHandlingKeyDown, markedKeyboardBacktickEvent == .owned
@@ -528,7 +573,7 @@ extension NativeEditorTextView {
             // captured primary/extras/affinity before their Source mutation.
             let unmarkedCurrent = markedBacktickPreconditionIsCurrent(acceptedMarkedBacktick, unmarked: true)
 #if DEBUG
-            nativeEditorTrace("MARKED phase:unmarked sourceCurrent:\(unmarkedCurrent) marked:\(markedRange()) selected:\(selectedRanges.map(\.rangeValue)) extras:\(multiExtras) affinity:\(selectionAffinity.rawValue)")
+            nativeEditorTrace("MARKED phase:unmarked sourceCurrent:\(unmarkedCurrent) \(debugNativeTraceState)")
 #endif
             guard unmarkedCurrent,
                   acceptedMarkedBacktick.markerOnly || multiRestoreSelections(acceptedMarkedBacktick.snapshot)
@@ -539,7 +584,7 @@ extension NativeEditorTextView {
                 return outcome
             }
 #if DEBUG
-            nativeEditorTrace("MARKED phase:restored snapshotEqual:\(multiSelectionSnapshotsEqual(multiSelectionSnapshot, acceptedMarkedBacktick.snapshot)) validSource:\(markedBacktickPreconditionIsCurrent(acceptedMarkedBacktick, unmarked: true)) live:\(multiSelections) native:\(selectedRanges.map(\.rangeValue)) extras:\(multiExtras)")
+            nativeEditorTrace("MARKED phase:restored snapshotEqual:\(multiSelectionSnapshotsEqual(multiSelectionSnapshot, acceptedMarkedBacktick.snapshot)) validSource:\(markedBacktickPreconditionIsCurrent(acceptedMarkedBacktick, unmarked: true)) \(debugNativeTraceState)")
 #endif
             if !acceptedMarkedBacktick.markerOnly {
                 guard multiSelectionSnapshotsEqual(multiSelectionSnapshot, acceptedMarkedBacktick.snapshot),
@@ -581,6 +626,9 @@ extension NativeEditorTextView {
             outcome.changed = true
         }
         didChangeText()
+#if DEBUG
+        nativeEditorTrace("MULTI phase:proposals-applied accepted:\(accepted) markedAccepted:\(acceptedMarkedBacktick != nil) \(debugNativeTraceState)")
+#endif
         if !coalesce { breakUndoCoalescing() }
         if allowedUndo && undoable {
             var delta = 0

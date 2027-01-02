@@ -111,7 +111,12 @@ extension NativeEditorTextView {
         guard marked.location != NSNotFound, marked.length > 0,
               marked.location <= primary.location,
               NSMaxRange(primary) <= NSMaxRange(marked)
-        else { return nil }
+        else {
+#if DEBUG
+            nativeEditorTrace("MARKED phase:admission-mark-refused primary:\(primary) \(debugNativeTraceState)")
+#endif
+            return nil
+        }
         let snapshot = multiSelectionSnapshot
         let end = (string as NSString).length
         guard snapshot.affinity == selectionAffinity,
@@ -139,6 +144,9 @@ extension NativeEditorTextView {
             return nil
         }
         let markerDestinations = markedBacktickDestinations(edit)
+#if DEBUG
+        nativeEditorTrace("MARKED phase:admitted destinations:\(markerDestinations) markerOnly:\(edit.spans.allSatisfy { $0.range.isEmpty && $0.replacement.isEmpty }) editSpans:\(edit.spans) editSelections:\(edit.selections) \(debugNativeTraceState)")
+#endif
         return AcceptedMarkedBacktick(
             edit: edit, source: string, snapshot: snapshot, markedRange: marked,
             storage: ObjectIdentifier(storage), coordinator: ObjectIdentifier(coordinator),
@@ -177,6 +185,9 @@ extension NativeEditorTextView {
     }
 
     func applyBacktick(_ edit: TextEdit, acceptedMarkedBacktick: AcceptedMarkedBacktick? = nil) {
+#if DEBUG
+        nativeEditorTrace("BACKTICK phase:apply-entry acceptedMarked:\(acceptedMarkedBacktick != nil) markerOnly:\(acceptedMarkedBacktick?.markerOnly == true) editSpans:\(edit.spans) editSelections:\(edit.selections) \(debugNativeTraceState)")
+#endif
         let spans = edit.spans.map {
             MultiSpan(range: NSRange(location: $0.range.lowerBound, length: $0.range.count), replacement: $0.replacement)
         }
@@ -220,7 +231,7 @@ extension NativeEditorTextView {
         )
 #if DEBUG
         if let acceptedMarkedBacktick {
-            nativeEditorTrace("MARKED phase:apply-return markerOnly:\(acceptedMarkedBacktick.markerOnly) marked:\(markedRange()) selected:\(selectedRanges.map(\.rangeValue)) extras:\(multiExtras) affinity:\(selectionAffinity.rawValue) text:\(string.debugDescription)")
+            nativeEditorTrace("MARKED phase:apply-return markerOnly:\(acceptedMarkedBacktick.markerOnly) \(debugNativeTraceState)")
         }
 #endif
 #if DEBUG
