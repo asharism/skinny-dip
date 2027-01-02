@@ -130,12 +130,9 @@ struct PinnedDocumentsTests {
         let tabWindow = try #require(tab.windowControllers.first?.window)
         let group = try #require(hostWindow.tabGroup)
         try store.pin(first)
-        group.selectedWindow = hostWindow
-        hostWindow.makeKeyAndOrderFront(nil)
+        try await activateAndFocus(hostWindow)
         pins.scheduleFrontRefresh()
-        try await Task.sleep(for: .milliseconds(20))
-        #expect(group.selectedWindow === hostWindow)
-        #expect(pins.front.isPinned)
+        try #require(await Self.until { pins.front.isPinned }, "the foreground Pin Tab target never refreshed")
 
         let pinsBefore = store.urls
         let orderBefore = group.windows.map(ObjectIdentifier.init)
@@ -258,20 +255,11 @@ struct PinnedDocumentsTests {
                 let group = try #require(window.tabGroup)
                 #expect(group === hostWindow.tabGroup)
                 let selected = background ? hostWindow : window
-                group.selectedWindow = selected
-                selected.makeKeyAndOrderFront(nil)
-                #expect(await Self.until { DocumentTabs.frontDocumentTab() === selected })
-                var focusedEditor: NativeEditorTextView?
-                #expect(await Self.until {
-                    focusedEditor = firstHostedView(in: selected)
-                    return focusedEditor != nil
-                })
-                let editor = try #require(focusedEditor)
-                #expect(selected.makeFirstResponder(editor))
-                let focusBefore = selected.firstResponder
-                #expect(focusBefore === editor)
+                let focusBefore = try await activateAndFocus(selected)
                 PinnedDocuments.shared.scheduleFrontRefresh()
-                #expect(await Self.until { PinnedDocuments.shared.front.isPinned == background })
+                try #require(await Self.until {
+                    PinnedDocuments.shared.front.isPinned == background
+                }, "the foreground Pin Tab target never refreshed")
                 let model = try #require(WindowTabModel.attached(to: hostWindow))
                 let pinsBefore = store.urls
                 let orderBefore = group.windows.map(ObjectIdentifier.init)
@@ -370,6 +358,26 @@ struct PinnedDocumentsTests {
             }
             await Self.cleanUpPinErrorSheet(on: window)
         }
+    }
+
+    /// Establishes both native Tab selection and the File command's foreground target.
+    /// A failed prerequisite throws instead of sending a Pin command to another Tab.
+    @discardableResult
+    private func activateAndFocus(_ window: NSWindow) async throws -> NSResponder? {
+        let group = try #require(window.tabGroup)
+        var focusedEditor: NativeEditorTextView?
+        try #require(await Self.until {
+            NSApp.activate(ignoringOtherApps: true)
+            group.selectedWindow = window
+            window.makeKeyAndOrderFront(nil)
+            focusedEditor = firstHostedView(in: window)
+            guard let focusedEditor else { return false }
+            _ = window.makeFirstResponder(focusedEditor)
+            return DocumentTabs.frontDocumentTab() === window
+                && NSApp.keyWindow === window
+                && window.firstResponder === focusedEditor
+        }, "the target Tab or editor could not become the foreground focus")
+        return focusedEditor
     }
 
     /// Failure-path cleanup also uses the real control and waits for the sheet

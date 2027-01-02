@@ -134,7 +134,26 @@ final class PinnedDocuments: ObservableObject {
 
     private static func presentPinFailure(_ error: Error, on window: NSWindow) {
         let failure = pinFailure(error)
-        NSAlert(error: failure).beginSheetModal(for: window)
+        // AppKit can select a background target's Tab when it begins a sheet.
+        // Pin Tab must not move the user to that Tab. Only undo that automatic
+        // selection while the group is still on the target, so an explicit Tab
+        // selection made while the alert is present is not overridden.
+        let group = window.tabGroup
+        let selected = group?.selectedWindow ?? window
+        let responder = selected.firstResponder
+        func restoreSelectionAndFocus() {
+            guard let group,
+                  selected !== window, group.selectedWindow === window,
+                  group.windows.contains(where: { $0 === selected }) else { return }
+            group.selectedWindow = selected
+            if NSApp.keyWindow === selected {
+                selected.makeFirstResponder(responder)
+            }
+        }
+        NSAlert(error: failure).beginSheetModal(for: window) { _ in
+            restoreSelectionAndFocus()
+        }
+        restoreSelectionAndFocus()
         let announcement = [failure.localizedDescription, failure.localizedRecoverySuggestion]
             .compactMap { $0 }
             .joined(separator: " ")
