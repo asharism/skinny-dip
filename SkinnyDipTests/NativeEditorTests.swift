@@ -844,6 +844,35 @@ struct NativeEditorTests {
         #expect(Data(harness.model.text.utf8) == Data(source.utf8))
     }
 
+    /// ADR-0002: canonical Unicode equality must not hide a normalization-only reload.
+    @Test func undoPreservesANormalizationOnlyExternalSource() throws {
+        let original = "Cafe\u{0301}"
+        let draft = " draft"
+        let committedSource = original + draft
+        let externalSource = "Caf\u{00E9}" + draft
+        try #require(committedSource == externalSource)
+        try #require(Data(committedSource.utf8) != Data(externalSource.utf8))
+
+        let harness = NativeEditorHarness(text: original)
+        defer { harness.teardown() }
+        let textView = harness.textView!
+        let undoManager = try #require(textView.undoManager)
+        textView.setSelectedRange(NSRange(location: (original as NSString).length, length: 0))
+        harness.event { textView.insertText(draft, replacementRange: textView.selectedRange()) }
+        harness.coordinator.flushPendingEdit()
+        try #require(Data(harness.model.text.utf8) == Data(committedSource.utf8))
+        try #require(undoManager.canUndo)
+
+        // Leave the reload pending in the native view when its Undo notification arrives.
+        harness.coordinator.replaceBindingFromOutside(externalSource)
+        try #require(Data(harness.model.text.utf8) == Data(externalSource.utf8))
+        undoManager.undo()
+        try #require(Data(textView.string.utf8) == Data(original.utf8))
+
+        harness.coordinator.flushPendingEdit()
+        #expect(Data(harness.model.text.utf8) == Data(externalSource.utf8))
+    }
+
     @Test func servicesWriteSelectionReturnsSuccessAndPreservesMarkdown() {
         let source = "one **two** three"
         let pasteboard = NSPasteboard(name: .init("SkinnyDipTests.services.\(UUID().uuidString)"))

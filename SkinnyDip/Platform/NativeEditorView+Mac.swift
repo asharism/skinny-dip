@@ -470,11 +470,11 @@ struct NativeEditorView: NSViewRepresentable {
 
         @objc private func undoStateChanged(_ notification: Notification) {
             // Reconcile a real history edit whose delegate notification is late
-            // or absent. Binding equality leaves a moved external Source alone.
+            // or absent. Exact bytes leave a normalization-only reload alone.
             // This records no edit and adds no Undo/Redo registration.
             if notification.name == .NSUndoManagerDidUndoChange || notification.name == .NSUndoManagerDidRedoChange,
                let textView, !isApplyingRemoteEdit, !isBindingSyncPending,
-               parent.text == lastEditorText, textView.string != lastEditorText {
+               parent.text.utf8.elementsEqual(lastEditorText.utf8), textView.string != lastEditorText {
                 recordLocalChange(in: textView)
             }
             // AppKit posts these mid-group; read the state once the edit is done.
