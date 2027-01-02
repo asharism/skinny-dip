@@ -268,7 +268,8 @@ struct OccurrenceEditorTests {
             NSRange(location: 0, length: 3), NSRange(location: 3, length: 3),
         ])
         #expect(textView.occurrenceSearchCursor == NSRange(location: 3, length: 3))
-        #expect(textView.occurrenceSelectionHistory.count == 1)
+        #expect(textView.occurrenceSelectionHistory.isEmpty)
+        #expect(textView.occurrenceSelectAllHistory?.matches == textView.occurrenceAdded)
         let count = try #require(harness.undoRegistrationCount)
 
         harness.press("u", .command, keyCode: 32)
@@ -280,6 +281,7 @@ struct OccurrenceEditorTests {
         #expect(textView.occurrenceSearchCursor == NSRange(location: 0, length: 3))
         #expect(textView.occurrenceTerm == "cat")
         #expect(textView.occurrenceSelectionHistory.isEmpty)
+        #expect(textView.occurrenceSelectAllHistory == nil)
         #expect(textView.multiSelectionSnapshot.selections.map(\.isPrimary) == [true])
         #expect(textView.multiSelectionSnapshot.affinity == .downstream)
         #expect(textView.multiSelectionSnapshot.usesNativeRanges == false)
@@ -300,6 +302,196 @@ struct OccurrenceEditorTests {
         #expect(textView.occurrenceTerm == nil)
         #expect(textView.string == "catcat")
         #expect(textView.undoManager?.canUndo == false)
+        #expect(harness.undoRegistrationCount == count)
+    }
+
+    @Test func selectAllUndoSeparatesMixedDisjointAndAdjacentMatches() throws {
+        let harness = NativeEditorHarness(text: "cat catcat", debugManagedInputHistory: true)
+        defer { harness.teardown() }
+        let editor = try harness.focus()
+        editor.setSelectedRange(NSRange(location: 0, length: 3))
+        harness.press("l", [.command, .shift], keyCode: 37)
+        #expect(editor.occurrenceAdded == [
+            NSRange(location: 0, length: 3),
+            NSRange(location: 4, length: 3),
+            NSRange(location: 7, length: 3),
+        ])
+        #expect(ranges(editor) == [NSRange(location: 0, length: 3), NSRange(location: 4, length: 6)])
+        #expect(editor.selectedRange() == NSRange(location: 0, length: 3))
+        #expect(editor.multiSelectionSnapshot.selections.map(\.isPrimary) == [true, false])
+        #expect(editor.selectionAffinity == .downstream)
+        #expect(editor.occurrenceSearchCursor == NSRange(location: 7, length: 3))
+        #expect(editor.occurrenceSelectionHistory.isEmpty)
+        #expect(editor.occurrenceSelectAllHistory?.matches == editor.occurrenceAdded)
+        let count = try #require(harness.undoRegistrationCount)
+
+        harness.press("u", .command, keyCode: 32)
+        #expect(editor.occurrenceAdded == [
+            NSRange(location: 0, length: 3), NSRange(location: 4, length: 3),
+        ])
+        #expect(ranges(editor) == [NSRange(location: 0, length: 3), NSRange(location: 4, length: 3)])
+        #expect(editor.selectedRange() == NSRange(location: 0, length: 3))
+        #expect(editor.multiSelectionSnapshot.selections.map(\.isPrimary) == [true, false])
+        #expect(editor.multiSelectionSnapshot.usesNativeRanges)
+        #expect(editor.multiSelectionSnapshot.affinity == .downstream)
+        #expect(editor.occurrenceSearchCursor == NSRange(location: 4, length: 3))
+
+        harness.press("u", .command, keyCode: 32)
+        #expect(editor.occurrenceAdded == [NSRange(location: 0, length: 3)])
+        #expect(ranges(editor) == [NSRange(location: 0, length: 3)])
+        #expect(editor.occurrenceSearchCursor == NSRange(location: 0, length: 3))
+        harness.press("u", .command, keyCode: 32)
+        #expect(ranges(editor) == [NSRange(location: 0, length: 0)])
+        #expect(editor.occurrenceAdded.isEmpty)
+        #expect(editor.occurrenceTerm == nil)
+        #expect(editor.occurrenceSearchCursor == nil)
+        #expect(editor.occurrenceSelectAllHistory == nil)
+        #expect(editor.string == "cat catcat")
+        #expect(harness.undoRegistrationCount == count)
+    }
+
+    @Test func selectAllRetainsOneMatchSequenceNotEveryPrefix() throws {
+        let source = String(repeating: "a", count: 1_000)
+        let harness = NativeEditorHarness(text: source, debugManagedInputHistory: true)
+        defer { harness.teardown() }
+        let editor = try harness.focus()
+        editor.setSelectedRange(NSRange(location: 0, length: 1))
+        harness.press("l", [.command, .shift], keyCode: 37)
+        #expect(editor.occurrenceAdded.count == 1_000)
+        #expect(ranges(editor) == [NSRange(location: 0, length: 1_000)])
+        #expect(editor.occurrenceSelectionHistory.isEmpty)
+        #expect(editor.occurrenceSelectAllHistory?.matches.count == 1_000)
+        let count = try #require(harness.undoRegistrationCount)
+
+        // Each Undo derives only its anchored prefix, never all prior prefixes
+        // or a whole-command predecessor. This is structural, not a timing gate.
+        harness.press("u", .command, keyCode: 32)
+        #expect(editor.occurrenceAdded.count == 999)
+        #expect(editor.occurrenceSelectionHistory.isEmpty)
+        #expect(editor.occurrenceSelectAllHistory?.matches.count == 1_000)
+        #expect(ranges(editor) == [NSRange(location: 0, length: 999)])
+        #expect(editor.selectedRange() == NSRange(location: 0, length: 999))
+        #expect(editor.occurrenceSearchCursor == NSRange(location: 998, length: 1))
+        #expect(editor.string == source)
+        #expect(harness.undoRegistrationCount == count)
+    }
+
+    @Test func exactSplitRestoreHandsBackMergedOccurrenceHistory() throws {
+        let harness = NativeEditorHarness(text: "a\na\n", debugManagedInputHistory: true)
+        // Two real LF terminators, not the literal backslash+n characters below.
+        defer { harness.teardown() }
+        let editor = try harness.focus()
+        editor.setSelectedRange(NSRange(location: 0, length: 2))
+        harness.press("d", .command, keyCode: 2)
+        #expect(editor.occurrenceAdded == [
+            NSRange(location: 0, length: 2), NSRange(location: 2, length: 2),
+        ])
+        #expect(editor.occurrenceSearchCursor == NSRange(location: 2, length: 2))
+        #expect(ranges(editor) == [NSRange(location: 0, length: 4)])
+        #expect(editor.occurrenceSelectionHistory.count == 1)
+        let before = editor.multiSelectionSnapshot
+        let count = try #require(harness.undoRegistrationCount)
+
+        editor.skinnyDipSplitSelectionIntoLines(nil)
+        #expect(editor.splitSelectionHistory != nil)
+        #expect(editor.splitSelectionHistory?.occurrenceSelectionHistory.count == 1)
+        #expect(editor.occurrenceSelectionHistory.isEmpty)
+        #expect(editor.occurrenceTerm == nil)
+        #expect(editor.multiSanitizedSelections.map { [$0.range.location, $0.range.length, $0.isPrimary ? 1 : 0] } == [
+            [0, 1, 0], [2, 1, 0], [4, 0, 1],
+        ])
+
+        harness.press("u", .command, keyCode: 32)
+        #expect(editor.splitSelectionHistory == nil)
+        #expect(ranges(editor) == [NSRange(location: 0, length: 4)])
+        #expect(editor.occurrenceAdded.map { [$0.location, $0.length] } == [[0, 2], [2, 2]])
+        #expect(editor.occurrenceSearchCursor == NSRange(location: 2, length: 2))
+        #expect(editor.occurrenceSelectionHistory.count == 1)
+        #expect(editor.multiSelectionSnapshot.selections.map { [$0.range.location, $0.range.length, $0.isPrimary ? 1 : 0] }
+            == before.selections.map { [$0.range.location, $0.range.length, $0.isPrimary ? 1 : 0] })
+        #expect(editor.multiSelectionSnapshot.affinity == before.affinity)
+
+        harness.press("u", .command, keyCode: 32)
+        #expect(editor.occurrenceAdded == [NSRange(location: 0, length: 2)])
+        #expect(editor.occurrenceSearchCursor == NSRange(location: 0, length: 2))
+        #expect(ranges(editor) == [NSRange(location: 0, length: 2)])
+        #expect(editor.occurrenceSelectionHistory.isEmpty)
+        harness.press("u", .command, keyCode: 32)
+        #expect(ranges(editor) == [NSRange(location: 0, length: 0)])
+        #expect(editor.occurrenceAdded.isEmpty)
+        #expect(editor.occurrenceTerm == nil)
+        #expect(editor.occurrenceSearchCursor == nil)
+        #expect(editor.string == "a\na\n")
+        #expect(harness.undoRegistrationCount == count)
+        #expect(editor.undoManager?.canUndo == false)
+    }
+
+    @Test func secondMergedActualLFSourceRestoresItsExactOccurrencePredecessor() throws {
+        let harness = NativeEditorHarness(text: "a\nba\nb", debugManagedInputHistory: true)
+        defer { harness.teardown() }
+        let editor = try harness.focus()
+        editor.setSelectedRange(NSRange(location: 0, length: 3))
+        harness.press("d", .command, keyCode: 2)
+        #expect(editor.occurrenceAdded.map { [$0.location, $0.length] } == [[0, 3], [3, 3]])
+        #expect(editor.occurrenceSearchCursor == NSRange(location: 3, length: 3))
+        #expect(ranges(editor) == [NSRange(location: 0, length: 6)])
+        let count = try #require(harness.undoRegistrationCount)
+
+        editor.skinnyDipSplitSelectionIntoLines(nil)
+        #expect(editor.splitSelectionHistory?.occurrenceSelectionHistory.count == 1)
+        #expect(editor.splitSelectionHistory?.occurrenceSearchCursor == NSRange(location: 3, length: 3))
+        #expect(editor.occurrenceSelectionHistory.isEmpty)
+        #expect(editor.occurrenceSearchCursor == nil)
+        #expect(editor.multiSanitizedSelections.map { [$0.range.location, $0.range.length, $0.isPrimary ? 1 : 0] } == [
+            [0, 1, 0], [2, 2, 0], [5, 1, 1],
+        ])
+        harness.press("u", .command, keyCode: 32)
+        #expect(ranges(editor) == [NSRange(location: 0, length: 6)])
+        #expect(editor.occurrenceAdded.map { [$0.location, $0.length] } == [[0, 3], [3, 3]])
+        #expect(editor.occurrenceSearchCursor == NSRange(location: 3, length: 3))
+        #expect(editor.occurrenceSelectionHistory.count == 1)
+        #expect(editor.occurrenceTerm == "a\nb")
+        #expect(editor.splitSelectionHistory == nil)
+
+        harness.press("u", .command, keyCode: 32)
+        #expect(editor.occurrenceAdded == [NSRange(location: 0, length: 3)])
+        #expect(editor.occurrenceSearchCursor == NSRange(location: 0, length: 3))
+        #expect(ranges(editor) == [NSRange(location: 0, length: 3)])
+        #expect(editor.occurrenceSelectionHistory.isEmpty)
+        harness.press("u", .command, keyCode: 32)
+        #expect(ranges(editor) == [NSRange(location: 0, length: 0)])
+        #expect(editor.occurrenceAdded.isEmpty)
+        #expect(editor.occurrenceTerm == nil)
+        #expect(editor.occurrenceSearchCursor == nil)
+        #expect(editor.string == "a\nba\nb")
+        #expect(harness.undoRegistrationCount == count)
+    }
+
+    @Test func literalBackslashNSplitIsANoOpAndPreservesMergedOccurrenceUndo() throws {
+        // Actual characters a, backslash, n, b, a, backslash, n, b. There are
+        // no LF Source lines to split; these are not embedded-newline escapes.
+        let harness = NativeEditorHarness(text: "a\\nba\\nb", debugManagedInputHistory: true)
+        defer { harness.teardown() }
+        let editor = try harness.focus()
+        editor.setSelectedRange(NSRange(location: 0, length: 3))
+        harness.press("d", .command, keyCode: 2)
+        #expect(editor.occurrenceAdded == [
+            NSRange(location: 0, length: 3), NSRange(location: 3, length: 3),
+        ])
+        #expect(ranges(editor) == [NSRange(location: 0, length: 6)])
+        let count = try #require(harness.undoRegistrationCount)
+        editor.skinnyDipSplitSelectionIntoLines(nil)
+        #expect(editor.splitSelectionHistory == nil)
+        #expect(editor.occurrenceSelectionHistory.count == 1)
+        harness.press("u", .command, keyCode: 32)
+        #expect(editor.occurrenceAdded == [NSRange(location: 0, length: 3)])
+        #expect(ranges(editor) == [NSRange(location: 0, length: 3)])
+        #expect(editor.occurrenceSearchCursor == NSRange(location: 0, length: 3))
+        harness.press("u", .command, keyCode: 32)
+        #expect(editor.occurrenceAdded.isEmpty)
+        #expect(editor.occurrenceTerm == nil)
+        #expect(ranges(editor) == [NSRange(location: 0, length: 0)])
+        #expect(editor.string == "a\\nba\\nb")
         #expect(harness.undoRegistrationCount == count)
     }
 
