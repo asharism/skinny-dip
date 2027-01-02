@@ -2049,7 +2049,7 @@ struct OccurrenceEditorTests {
                 textEditSource: source
             )
         ))
-        #expect(editor.validatedBacktickLogicalPrimary(ranges: [cats[1]]) == cats[1])
+        #expect(editor.validatedBacktickLogicalPrimary() == cats[1])
         #expect(editor.occurrenceSelectionOwner == nil)
         harness.press("d", .command, keyCode: 2)
         #expect(editor.occurrenceAdded == cats + [third])
