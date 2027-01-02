@@ -15,7 +15,7 @@ struct CopyRoutingTests {
     @Test func copyWriterRichTextPasteboardFlavorsMatchAcceptance() throws {
         let markdown = "# Notes\n\n- [x] done ☑\n"
         let source = CopySource(markdown: markdown, selection: nil)
-        CopyWriter.writeRichText(from: source, clipboard: MacClipboard(pasteboard: pasteboard))
+        #expect(CopyWriter.writeRichText(from: source, clipboard: MacClipboard(pasteboard: pasteboard)))
         defer { pasteboard.releaseGlobally() }
 
         let payload = CopyWriter.richTextPayload(for: source)
@@ -51,7 +51,7 @@ struct CopyRoutingTests {
         defer { pasteboard.releaseGlobally() }
         let markdown = "Some **text**\n"
         let clipboard = MacClipboard(pasteboard: pasteboard)
-        clipboard.write(plainText: "before")
+        #expect(clipboard.write(plainText: "before"))
 
         #expect(!CopyWriter.writePlainSelection(markdown: markdown, selection: nil, clipboard: clipboard))
         #expect(pasteboard.string(forType: .string) == "before")
@@ -65,7 +65,7 @@ struct CopyRoutingTests {
     @Test func richTextCopyWithNoSelectionCopiesWholeDocument() throws {
         defer { pasteboard.releaseGlobally() }
         let markdown = "# Title\n\nHello **bold** world.\n"
-        CopyWriter.write(.richText, markdown: markdown, selection: nil, clipboard: MacClipboard(pasteboard: pasteboard))
+        #expect(CopyWriter.write(.richText, markdown: markdown, selection: nil, clipboard: MacClipboard(pasteboard: pasteboard)))
 
         let html = try #require(pasteboard.data(forType: .html)).utf8String
         #expect(html.contains("<strong>bold</strong>"))

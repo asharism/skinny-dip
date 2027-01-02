@@ -5,9 +5,10 @@ import MarkdownCore
 /// content always comes from MarkdownCore.
 protocol Clipboard {
     /// Copy as Rich Text: Bare HTML plus the Markdown Source, never RTF (ADR-0001).
-    func write(_ payload: CopyPayload)
-    /// Copy as Markdown and Copy as HTML: plain text only.
-    func write(plainText: String)
+    /// False means any flavor or the overall pasteboard write failed.
+    func write(_ payload: CopyPayload) -> Bool
+    /// Copy as Markdown and Copy as HTML: plain text only; returns the write result.
+    func write(plainText: String) -> Bool
 }
 
 enum ClipboardType {

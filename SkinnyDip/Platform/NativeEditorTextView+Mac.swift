@@ -178,29 +178,17 @@ final class NativeEditorTextView: NSTextView, EditorResponder {
         let selections = multiSanitizedSelections
         if selections.count > 1 {
             let ranges = selections.map { $0.range.location..<NSMaxRange($0.range) }.filter { !$0.isEmpty }.sorted { $0.lowerBound < $1.lowerBound }
-            let joined = MarkdownEditing.joinedCopy(selections: ranges, in: string)
-            guard !joined.isEmpty else { return false }
-            let clipboard = MacClipboard(pasteboard: pasteboard)
-            let options = RenderSettings.options()
-            switch command {
-            case .plain:
-                clipboard.write(plainText: joined)
-                CopyFeedback.post(.markdown, documentID: documentID)
-            case .richText:
-                let payload = CopyAsRichText.payload(forJoined: joined, in: string, options: options, selections: ranges)
-                clipboard.write(payload)
-                CopyFeedback.post(.richText, documentID: documentID, omissions: payload.omissions)
-            case .html:
-                let output = CopyAsHTML.output(forJoined: joined, in: string, options: options, selections: ranges)
-                clipboard.write(plainText: output.html)
-                CopyFeedback.post(.html, documentID: documentID, omissions: output.omissions)
-            }
-            return true
+            return CopyWriter.writeMultiSelection(
+                command,
+                ranges: ranges,
+                in: string,
+                documentID: documentID,
+                clipboard: MacClipboard(pasteboard: pasteboard)
+            )
         }
         let source = copySource()
         if command == .plain, source.selection == nil { return false }
-        CopyWriter.write(command, markdown: source.markdown, selection: source.selection, documentID: documentID, clipboard: MacClipboard(pasteboard: pasteboard))
-        return true
+        return CopyWriter.write(command, markdown: source.markdown, selection: source.selection, documentID: documentID, clipboard: MacClipboard(pasteboard: pasteboard))
     }
 
     /// Drags and Services read the selection through here: the selected Markdown
@@ -208,8 +196,7 @@ final class NativeEditorTextView: NSTextView, EditorResponder {
     override func writeSelection(to pboard: NSPasteboard, types: [NSPasteboard.PasteboardType]) -> Bool {
         let source = copySource()
         guard let selection = source.selection else { return false }
-        MacClipboard(pasteboard: pboard).write(plainText: CopyAsMarkdown.text(for: source.markdown, selection: selection))
-        return true
+        return MacClipboard(pasteboard: pboard).write(plainText: CopyAsMarkdown.text(for: source.markdown, selection: selection))
     }
 
     override var writablePasteboardTypes: [NSPasteboard.PasteboardType] {

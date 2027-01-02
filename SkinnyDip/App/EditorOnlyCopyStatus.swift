@@ -11,6 +11,7 @@ final class EditorOnlyCopyStatusModel: ObservableObject {
     private let documentID: () -> UUID
     private let acceptsHTML: Bool
     private var subscription: AnyCancellable?
+    private var failureSubscription: AnyCancellable?
     private var clearTask: Task<Void, Never>?
     /// A binding flush that belongs to the copy about to be written is not an
     /// independent later edit. Consume its invalidation once, whether it arrives
@@ -23,6 +24,19 @@ final class EditorOnlyCopyStatusModel: ObservableObject {
         subscription = NotificationCenter.default.publisher(for: .skinnyDipDidCopy)
             .receive(on: DispatchQueue.main)
             .sink { [weak self] note in self?.receive(note) }
+        failureSubscription = NotificationCenter.default.publisher(for: .skinnyDipCopyFailed)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] note in self?.receiveCopyFailure(note) }
+    }
+
+    private func receiveCopyFailure(_ notification: Notification) {
+        // A failed retry must not leave a previous success or its omissions on
+        // screen. A failure for another document, or a paste failure, changes none.
+        guard notification.object as? UUID == documentID() else { return }
+        confirmation = nil
+        omissions = nil
+        omissionsExpanded = false
+        clearTask?.cancel()
     }
 
     private func receive(_ notification: Notification) {
