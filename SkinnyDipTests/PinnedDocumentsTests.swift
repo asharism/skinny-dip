@@ -525,6 +525,7 @@ struct PinnedDocumentsTests {
                 "firstResponder=\(identity(window.firstResponder))",
                 "editor=\(identity(focusedEditor))",
             ].joined(separator: ";"))
+            guard let focusedEditor else { return false }
             return frontTab === window
                 && NSApp.keyWindow === window
                 && window.firstResponder === focusedEditor
