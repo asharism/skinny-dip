@@ -788,6 +788,81 @@ struct NativeEditorTests {
         #expect(harness.textView.string == text)
     }
 
+    @Test func failedCutPreservesSourceSelectionAndExistingUndoRedo() {
+        let original = "Cafe\u{0301}"
+        let draft = " draft"
+        let id = UUID()
+        let harness = NativeEditorHarness(text: original, documentID: id)
+        defer { harness.teardown() }
+        let textView = harness.textView!
+        textView.setSelectedRange(NSRange(location: (original as NSString).length, length: 0))
+        harness.event { textView.insertText(draft, replacementRange: textView.selectedRange()) }
+        harness.coordinator.flushPendingEdit()
+
+        // The failed command must not replace or destroy this earlier edit's history.
+        #expect(textView.undoManager?.canUndo == true)
+        #expect(textView.undoManager?.canRedo == false)
+        let source = original + draft
+        let selectedRange = (source as NSString).range(of: draft)
+        textView.setSelectedRange(selectedRange)
+        textView.multiBreakTyping()
+        let selectionsBefore = textView.multiSelections.map { (range: $0.range, isPrimary: $0.isPrimary) }
+        let appKitSelectionsBefore = textView.selectedRanges.map(\.rangeValue)
+        let affinityBefore = textView.selectionAffinity
+        let clipboard = RecordingClipboard()
+        clipboard.writeResult = false
+        textView.copyClipboardOverride = clipboard
+        let recorder = CopyFeedbackRecorder(documentID: id)
+
+        harness.event { textView.cut(nil) }
+
+        #expect(clipboard.attempts == 1)
+        #expect(clipboard.plainText == draft)
+        #expect(recorder.successKinds.isEmpty)
+        #expect(recorder.failureMessages == [CopyFailureStatus.message])
+        #expect(recorder.failureDocuments == [id])
+        #expect(textView.string == source)
+        #expect(harness.model.text == source)
+        #expect(textView.multiSelections.map(\.range) == selectionsBefore.map(\.range))
+        #expect(textView.multiSelections.map(\.isPrimary) == selectionsBefore.map(\.isPrimary))
+        #expect(textView.selectedRanges.map(\.rangeValue) == appKitSelectionsBefore)
+        #expect(textView.selectionAffinity == affinityBefore)
+        #expect(textView.undoManager?.canUndo == true)
+        #expect(textView.undoManager?.canRedo == false)
+
+        // These are the prior typing operation, not a deletion or phantom failed-cut step.
+        textView.undoManager?.undo()
+        #expect(textView.string == original)
+        harness.coordinator.flushPendingEdit()
+        #expect(harness.model.text == original)
+        textView.undoManager?.redo()
+        #expect(textView.string == source)
+        harness.coordinator.flushPendingEdit()
+        #expect(harness.model.text == source)
+    }
+
+    @Test func servicesWriteSelectionReturnsSuccessAndPreservesMarkdown() {
+        let source = "one **two** three"
+        let pasteboard = NSPasteboard(name: .init("SkinnyDipTests.services.\(UUID().uuidString)"))
+        defer { pasteboard.releaseGlobally() }
+        let harness = NativeEditorHarness(text: source)
+        defer { harness.teardown() }
+        harness.textView.setSelectedRange(NSRange(location: 4, length: 7))
+        let selectionBefore = harness.textView.selectedRange()
+        let recorder = CopyFeedbackRecorder(documentID: harness.documentID)
+
+        // This is AppKit's real destination-backed override, not native Services UI.
+        #expect(harness.textView.writeSelection(to: pasteboard, types: [.string]))
+        #expect(pasteboard.onlyFlavors == [.string])
+        #expect(pasteboard.string(forType: .string) == "**two**")
+        #expect(harness.textView.string == source)
+        #expect(harness.model.text == source)
+        #expect(harness.textView.selectedRange() == selectionBefore)
+        #expect(harness.textView.undoManager?.canUndo == false)
+        #expect(recorder.successKinds.isEmpty)
+        #expect(recorder.failureMessages.isEmpty)
+    }
+
     /// The context menu's Copy is the plain Copy, followed by Copy as Rich Text and Copy as HTML.
     @Test func contextMenuOffersPlainCopyRichTextAndHTML() throws {
         let harness = NativeEditorHarness(text: "one **two** three")

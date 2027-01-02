@@ -11,6 +11,17 @@ final class NativeEditorTextView: NSTextView, EditorResponder {
     var headingPicker: GoToHeadingViewController?
     /// Tests point this at a private pasteboard.
     var pasteboard: NSPasteboard = .general
+#if DEBUG
+    /// Per-view dependency override for hosted copy-failure tests. The ordinary
+    /// command path below is unchanged, including its private-pasteboard tests.
+    var copyClipboardOverride: Clipboard?
+#endif
+    private var copyClipboard: Clipboard {
+#if DEBUG
+        if let override = copyClipboardOverride { return override }
+#endif
+        return MacClipboard(pasteboard: pasteboard)
+    }
 
     /// Multi-Selection (#119): extra carets/ranges AppKit cannot hold (it drops
     /// empty ranges); the primary stays in `selectedRange`.
@@ -183,12 +194,12 @@ final class NativeEditorTextView: NSTextView, EditorResponder {
                 ranges: ranges,
                 in: string,
                 documentID: documentID,
-                clipboard: MacClipboard(pasteboard: pasteboard)
+                clipboard: copyClipboard
             )
         }
         let source = copySource()
         if command == .plain, source.selection == nil { return false }
-        return CopyWriter.write(command, markdown: source.markdown, selection: source.selection, documentID: documentID, clipboard: MacClipboard(pasteboard: pasteboard))
+        return CopyWriter.write(command, markdown: source.markdown, selection: source.selection, documentID: documentID, clipboard: copyClipboard)
     }
 
     /// Drags and Services read the selection through here: the selected Markdown

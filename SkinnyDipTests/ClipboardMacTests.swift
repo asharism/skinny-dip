@@ -321,7 +321,7 @@ struct ClipboardMacTests {
 /// Records the synchronous notifications sent by main-actor copy commands.
 /// The explicit bridge avoids mutating captured locals in @Sendable observer blocks.
 @MainActor
-private final class CopyFeedbackRecorder {
+final class CopyFeedbackRecorder {
     let documentID: UUID
     var successKinds: [String] = []
     var failureDocuments: [UUID?] = []
@@ -365,7 +365,7 @@ private final class CopyFeedbackRecorder {
     }
 }
 
-private final class RecordingClipboard: Clipboard {
+final class RecordingClipboard: Clipboard {
     var payload: CopyPayload?
     var plainText: String?
     var writeResult = true
